@@ -43,6 +43,7 @@ function isCsrfExempt(pathname: string): boolean {
 const PUBLIC_PATHS = [
   '/explore',            // Public certificate explorer — no auth required
   '/verify',             // Public certificate verifier
+  '/invite',             // Cooperative invitation acceptance (token is the credential)
 ]
 
 function isPublicPath(pathname: string): boolean {
