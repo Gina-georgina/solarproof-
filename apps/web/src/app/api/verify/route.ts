@@ -45,7 +45,13 @@ export async function GET(req: NextRequest) {
     if (!rate.allowed) {
       return NextResponse.json(
         { error: 'Too many requests' },
-        { status: 429, headers: { 'Retry-After': String(Math.ceil(rate.resetMs / 1000)) } },
+        {
+          status: 429,
+          headers: {
+            'Retry-After': String(Math.ceil(rate.resetMs / 1000)),
+            'Cache-Control': 'no-store',
+          },
+        },
       )
     }
 
@@ -56,14 +62,20 @@ export async function GET(req: NextRequest) {
       undefined
     const botOk = await verifyBotToken(botToken, ip)
     if (!botOk) {
-      return NextResponse.json({ error: 'Bot verification failed' }, { status: 403 })
+      return NextResponse.json(
+        { error: 'Bot verification failed' },
+        { status: 403, headers: { 'Cache-Control': 'no-store' } },
+      )
     }
   }
 
   const queryParams = Object.fromEntries(req.nextUrl.searchParams.entries())
   const parsed = VerifyQuerySchema.safeParse(queryParams)
   if (!parsed.success) {
-    return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 })
+    return NextResponse.json(
+      { error: parsed.error.flatten() },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } },
+    )
   }
   const { id } = parsed.data
 
@@ -72,7 +84,7 @@ export async function GET(req: NextRequest) {
   if (cached) {
     return NextResponse.json(cached, {
       headers: {
-        'Cache-Control': 'public, max-age=60, stale-while-revalidate=30',
+        'Cache-Control': 'public, s-maxage=60, stale-while-revalidate=30',
         'X-Cache': 'HIT',
       },
     })
@@ -90,7 +102,7 @@ export async function GET(req: NextRequest) {
   if (!cert) {
     return NextResponse.json(
       { error: 'Certificate not found', message: `No certificate found for "${id}".` },
-      { status: 404 },
+      { status: 404, headers: { 'Cache-Control': 'no-store' } },
     )
   }
 
@@ -138,7 +150,7 @@ export async function GET(req: NextRequest) {
 
   return NextResponse.json(chain, {
     headers: {
-      'Cache-Control': 'public, max-age=60, stale-while-revalidate=30',
+      'Cache-Control': 'public, s-maxage=60, stale-while-revalidate=30',
       'X-Cache': 'MISS',
     },
   })

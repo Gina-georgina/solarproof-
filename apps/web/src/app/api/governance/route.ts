@@ -20,6 +20,13 @@ export async function GET(req: NextRequest) {
   // See docs/adr/007-supabase-service-role-usage.md
   const db = createServiceClient()
 
+  // Scope strictly to the authenticated session's cooperative so proposals
+  // from other cooperatives are never returned, even with the service role.
+  const cooperativeId = auth.cooperativeId
+  if (!cooperativeId) {
+    return NextResponse.json({ error: 'No cooperative in session' }, { status: 403 })
+  }
+
   // Fetch proposals and their vote counts
   const { data, error } = await db
     .from('proposals')
@@ -29,7 +36,7 @@ export async function GET(req: NextRequest) {
         choice
       )
     `)
-    .eq('cooperative_id', auth.cooperativeId)
+    .eq('cooperative_id', cooperativeId)
     .order('created_at', { ascending: false })
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
@@ -64,6 +71,13 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 })
   }
 
+  // cooperative_id always comes from the authenticated session, never from
+  // request input, so a caller cannot create proposals in another cooperative.
+  const cooperativeId = auth.cooperativeId
+  if (!cooperativeId) {
+    return NextResponse.json({ error: 'No cooperative in session' }, { status: 403 })
+  }
+
   // Service role required: insert needs to write cooperative_id FK without
   // triggering anon-key RLS write restriction. See docs/adr/007-supabase-service-role-usage.md
   const db = createServiceClient()
@@ -74,7 +88,7 @@ export async function POST(req: NextRequest) {
   const { data, error } = await db
     .from('proposals')
     .insert({
-      cooperative_id: auth.cooperativeId,
+      cooperative_id: cooperativeId,
       title: parsed.data.title,
       description: parsed.data.description,
       action: parsed.data.action,

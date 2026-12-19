@@ -3,8 +3,52 @@ import { z } from 'zod'
 import { createServiceClient } from '@/lib/supabase'
 import { mintCertificates } from '@/lib/stellar'
 import { mintEvmNft } from '@/lib/bridge'
+import { getRedis } from '@/lib/redis'
 
 const MAX_PAGE_SIZE = 100
+const CERTIFICATES_CACHE_TTL_SECONDS = 30
+const CERTIFICATES_CACHE_PREFIX = 'certificates:list:'
+
+/**
+ * Builds a deterministic cache key from the cooperative id and the normalized
+ * query parameters. Undefined/empty values are omitted so equivalent requests
+ * (e.g. `?limit=20` vs no `limit`) map to the same key.
+ */
+export function buildCertificatesCacheKey(
+  cooperativeId: string,
+  params: Record<string, unknown>
+): string {
+  const normalized = Object.keys(params)
+    .filter((key) => params[key] !== undefined && params[key] !== null && params[key] !== '')
+    .sort()
+    .map((key) => `${key}=${String(params[key])}`)
+    .join('&')
+  return `${CERTIFICATES_CACHE_PREFIX}${cooperativeId}:${normalized}`
+}
+
+/**
+ * Invalidates all cached certificate list responses for a cooperative.
+ * Cache failures are swallowed so callers never fail because of Redis.
+ */
+export async function invalidateCertificatesCache(cooperativeId: string): Promise<void> {
+  try {
+    const redis = getRedis()
+    if (!redis) return
+    const pattern = `${CERTIFICATES_CACHE_PREFIX}${cooperativeId}:*`
+    if (typeof redis.scanIterator === 'function') {
+      const keys: string[] = []
+      for await (const key of redis.scanIterator({ MATCH: pattern, COUNT: 100 })) {
+        keys.push(typeof key === 'string' ? key : String(key))
+      }
+      if (keys.length > 0) await redis.del(keys)
+    } else if (typeof redis.keys === 'function') {
+      const keys = await redis.keys(pattern)
+      if (keys.length > 0) await redis.del(keys)
+    }
+  } catch {
+    // Redis unavailable — cache will expire naturally via TTL
+  }
+}
 
 // Allowlist for free-text search input. Supabase's `.or()` builds a raw
 // PostgREST filter string, so any interpolated value must be strictly
@@ -77,6 +121,33 @@ export async function GET(req: NextRequest) {
     max_kwh: maxKwh,
   } = parsedQuery.data
 
+  const cooperativeId = searchParams.get('cooperative_id') ?? 'all'
+  const cacheKey = buildCertificatesCacheKey(cooperativeId, {
+    limit,
+    cursor,
+    page,
+    q,
+    status,
+    date_from: dateFrom,
+    date_to: dateTo,
+    min_kwh: minKwh,
+    max_kwh: maxKwh,
+  })
+
+  // Try Redis cache first; any failure degrades transparently to Supabase.
+  try {
+    const redis = getRedis()
+    if (redis) {
+      const cached = await redis.get(cacheKey)
+      if (cached) {
+        const payload = typeof cached === 'string' ? JSON.parse(cached) : cached
+        return NextResponse.json(payload, { headers: { 'X-Cache': 'HIT' } })
+      }
+    }
+  } catch {
+    // Cache read failed — fall through to Supabase
+  }
+
   const db = createServiceClient()
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -137,12 +208,26 @@ export async function GET(req: NextRequest) {
     meter_id: Array.isArray(readings) ? readings[0]?.meter_id : readings?.meter_id ?? null,
   }))
 
-  return NextResponse.json({
+  const responseBody = {
     data: normalized,
     next_cursor,
     has_more: hasMore,
     total: count ?? 0,
-  })
+  }
+
+  // Populate cache (best-effort; failures must not affect the response).
+  try {
+    const redis = getRedis()
+    if (redis) {
+      await redis.set(cacheKey, JSON.stringify(responseBody), {
+        EX: CERTIFICATES_CACHE_TTL_SECONDS,
+      })
+    }
+  } catch {
+    // Cache write failed — response still returned normally
+  }
+
+  return NextResponse.json(responseBody, { headers: { 'X-Cache': 'MISS' } })
 }
 
 const IssueSchema = z.object({
@@ -254,6 +339,9 @@ export async function POST(req: NextRequest) {
       evm_issuance_status: evmStatus,
     })
   }
+
+  // Invalidate cached certificate lists for this cooperative after minting
+  await invalidateCertificatesCache(cooperativeId)
 
   return NextResponse.json({ data: results }, { status: 201 })
 }
