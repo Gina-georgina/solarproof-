@@ -29,6 +29,70 @@ import { createClient } from '@supabase/supabase-js'
 const ROTATION_GRACE_MS = 24 * 60 * 60 * 1000 // 24 hours
 
 /**
+ * Comma-separated list of retired minter public keys (G...). Any signature
+ * produced by one of these keys after rotation triggers a canary alert.
+ */
+function getRetiredMinterPublicKeys(): string[] {
+  return (process.env.RETIRED_MINTER_PUBLIC_KEYS ?? '')
+    .split(',')
+    .map((k) => k.trim())
+    .filter(Boolean)
+}
+
+async function sendSlackAlert(text: string): Promise<void> {
+  const webhook = process.env.SLACK_ALERT_WEBHOOK_URL
+  if (!webhook) {
+    console.error('[secrets] SLACK_ALERT_WEBHOOK_URL not set; alert dropped', { text })
+    return
+  }
+  try {
+    await fetch(webhook, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    })
+  } catch {
+    console.error('[secrets] failed to send Slack alert', { text })
+  }
+}
+
+export interface RetiredMinterCheckResult {
+  retired: boolean
+  publicKey: string
+}
+
+/**
+ * Canary check: returns whether `publicKey` is a retired minter key. When it
+ * is, emits a Slack alert and writes an audit log entry.
+ */
+export async function checkRetiredMinterSignature(
+  publicKey: string,
+  context: Record<string, unknown> = {},
+): Promise<RetiredMinterCheckResult> {
+  const retired = getRetiredMinterPublicKeys().includes(publicKey)
+  if (retired) {
+    await auditLog('retired_minter_key_used', { publicKey, ...context })
+    await sendSlackAlert(
+      `:rotating_light: Retired Stellar minter key ${publicKey} signed a transaction after rotation. ${JSON.stringify(context)}`,
+    )
+  }
+  return { retired, publicKey }
+}
+
+/**
+ * Throws if `publicKey` is a retired minter key (after alerting + auditing).
+ */
+export async function assertNotRetiredMinter(
+  publicKey: string,
+  context: Record<string, unknown> = {},
+): Promise<void> {
+  const { retired } = await checkRetiredMinterSignature(publicKey, context)
+  if (retired) {
+    throw new Error(`Retired minter key ${publicKey} must not sign transactions`)
+  }
+}
+
+/**
  * Service-role credentials are long-lived and bypass RLS, so they must be
  * rotated on a fixed schedule. Alerting fires once the credential is within
  * SERVICE_ROLE_ALERT_WINDOW_MS of its expiry.
@@ -176,13 +240,25 @@ export async function getValidMinterKeypairs(): Promise<Keypair[]> {
   try {
     const prev = await fetchSecret(prevArn)
     const age = Date.now() - new Date(prev.rotatedAt).getTime()
+    const prevKeypair = Keypair.fromSecret(prev.key)
     if (age < ROTATION_GRACE_MS) {
-      keypairs.push(Keypair.fromSecret(prev.key))
+      keypairs.push(prevKeypair)
       await auditLog('previous_key_still_valid', {
-        publicKey: Keypair.fromSecret(prev.key).publicKey(),
+        publicKey: prevKeypair.publicKey(),
         rotatedAt: prev.rotatedAt,
         ageMs: age,
       })
+    } else {
+      // Grace window elapsed: retire the previous key immediately so it can
+      // never be accepted again, and record it for canary detection.
+      await auditLog('previous_key_retired', {
+        publicKey: prevKeypair.publicKey(),
+        rotatedAt: prev.rotatedAt,
+        ageMs: age,
+      })
+      await sendSlackAlert(
+        `Stellar minter previous key ${prevKeypair.publicKey()} retired after grace window; remove MINTER_PREVIOUS_SECRET_ARN.`,
+      )
     }
   } catch {
     // previous secret may have been deleted after grace window — that's fine

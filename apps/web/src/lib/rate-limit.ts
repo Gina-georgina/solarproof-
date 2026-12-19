@@ -65,6 +65,123 @@ export function checkUnverifiedVerifyRateLimit(ip: string): RateLimitResult {
 }
 
 /**
+ * Login endpoint policy: 10 attempts / 15 minutes per IP.
+ */
+export const LOGIN_RATE_LIMIT = {
+  limit: 10,
+  windowMs: 15 * 60_000,
+} as const
+
+const LOGIN_KEY_PREFIX = 'ip:login:'
+
+function loginKey(ip: string): string {
+  return `${LOGIN_KEY_PREFIX}${ip}`
+}
+
+/**
+ * Lazily resolve the Redis connection so tests can mock the module before
+ * the client is created. Returns null when Redis is unavailable.
+ */
+async function getLoginRedis(): Promise<{
+  incr: (key: string) => Promise<number>
+  expire: (key: string, seconds: number) => Promise<number>
+  ttl: (key: string) => Promise<number>
+  del: (key: string) => Promise<number>
+} | null> {
+  try {
+    const mod = await import('./redis')
+    const conn = mod.getRedisConnection?.()
+    if (!conn) return null
+    return conn as unknown as {
+      incr: (key: string) => Promise<number>
+      expire: (key: string, seconds: number) => Promise<number>
+      ttl: (key: string) => Promise<number>
+      del: (key: string) => Promise<number>
+    }
+  } catch {
+    return null
+  }
+}
+
+export interface LoginRateLimitResult extends RateLimitResult {
+  /** Seconds until the client may retry (0 when allowed). */
+  retryAfter: number
+}
+
+/**
+ * Atomically increments the per-IP login attempt counter and ensures the
+ * 15-minute TTL is set. Returns whether the attempt is allowed along with
+ * the remaining attempts and a Retry-After value derived from the key TTL.
+ */
+export async function checkLoginRateLimit(ip: string): Promise<LoginRateLimitResult> {
+  const key = loginKey(ip)
+  const windowSeconds = Math.ceil(LOGIN_RATE_LIMIT.windowMs / 1000)
+  const redis = await getLoginRedis()
+
+  if (!redis) {
+    // Fall back to the in-memory limiter when Redis is unavailable.
+    const result = checkRateLimit(key, LOGIN_RATE_LIMIT.limit, LOGIN_RATE_LIMIT.windowMs)
+    const retryAfter = result.allowed
+      ? 0
+      : Math.max(1, Math.ceil((result.resetAt - Date.now()) / 1000))
+    return { ...result, retryAfter }
+  }
+
+  const count = await redis.incr(key)
+  if (count === 1) {
+    await redis.expire(key, windowSeconds)
+  }
+
+  const ttl = await redis.ttl(key)
+  const effectiveTtl = ttl > 0 ? ttl : windowSeconds
+  const allowed = count <= LOGIN_RATE_LIMIT.limit
+  const remaining = Math.max(0, LOGIN_RATE_LIMIT.limit - count)
+  const resetAt = Date.now() + effectiveTtl * 1000
+
+  return {
+    allowed,
+    remaining,
+    resetAt,
+    retryAfter: allowed ? 0 : Math.max(1, effectiveTtl),
+  }
+}
+
+/**
+ * Records a failed login attempt for the given IP, incrementing the counter
+ * and (re)applying the 15-minute TTL on first write.
+ */
+export async function recordLoginFailure(ip: string): Promise<void> {
+  const key = loginKey(ip)
+  const windowSeconds = Math.ceil(LOGIN_RATE_LIMIT.windowMs / 1000)
+  const redis = await getLoginRedis()
+
+  if (!redis) {
+    checkRateLimit(key, LOGIN_RATE_LIMIT.limit, LOGIN_RATE_LIMIT.windowMs)
+    return
+  }
+
+  const count = await redis.incr(key)
+  if (count === 1) {
+    await redis.expire(key, windowSeconds)
+  }
+}
+
+/**
+ * Clears the login attempt counter for the given IP after a successful login.
+ */
+export async function resetLoginRateLimit(ip: string): Promise<void> {
+  const key = loginKey(ip)
+  const redis = await getLoginRedis()
+
+  if (!redis) {
+    store.delete(key)
+    return
+  }
+
+  await redis.del(key)
+}
+
+/**
  * Returns true when the request carries a valid internal admin token,
  * allowing verification (bot challenge + rate limit) to be bypassed for
  * trusted service-to-service calls.
