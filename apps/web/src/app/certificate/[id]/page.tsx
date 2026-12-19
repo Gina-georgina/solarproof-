@@ -21,6 +21,7 @@ import { TransferHistoryTimeline } from '@/components/transfer-history-timeline'
 import { TransferHistoryTimelineSkeleton } from '@/components/skeleton'
 import { CertificateQRCode } from '@/components/certificate-qr-code'
 import { PrintButton } from '@/components/print-button'
+import { IrecExportButton } from '@/components/irec-export-button'
 
 // ---------------------------------------------------------------------------
 // Data fetching (server-side, no auth required)
@@ -254,6 +255,7 @@ export default async function CertificatePage({
         >
           Dashboard
         </Link>
+        <IrecExportButton certificateId={id} anchored={Boolean(cert.anchor_tx_hash)} />
         <PrintButton />
       </div>
     </div>
