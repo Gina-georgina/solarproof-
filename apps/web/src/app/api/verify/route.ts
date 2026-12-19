@@ -6,6 +6,7 @@ import { stellarExplorerUrl, type NetworkName } from '@solarproof/stellar'
 import { env } from '@/env'
 import { verifyBotToken } from '@/lib/bot-protection'
 import { checkRateLimit } from '@/lib/rate-limit'
+import { createRequestLogger } from '@/lib/logger'
 
 const UNVERIFIED_RATE_LIMIT = 5
 const RATE_LIMIT_WINDOW_MS = 60_000
@@ -28,6 +29,11 @@ const VerifyQuerySchema = z.object({
   id: z.string().trim().regex(/^[0-9a-f]{64}$|^[0-9a-f-]{36}$/i, 'id must be a UUID or 64-char hex hash'),
 })
 
+// 64-char hex reading hash
+const ReadingVerifyQuerySchema = z.object({
+  reading: z.string().trim().regex(/^[0-9a-f]{64}$/i, 'reading must be a 64-char hex hash'),
+})
+
 /**
  * GET /api/verify?id=<certificate_id_or_reading_hash_or_tx_hash>
  *
@@ -36,6 +42,9 @@ const VerifyQuerySchema = z.object({
  * Results are cached in Redis for 60 s (TTL defined in cache.ts).
  */
 export async function GET(req: NextRequest) {
+  const logger = createRequestLogger(req)
+  const correlationHeaders = { 'X-Correlation-Id': logger.correlationId }
+
   // Internal service calls (admin token) bypass bot protection and rate limiting
   const isAdmin = isAdminRequest(req)
 
@@ -43,9 +52,16 @@ export async function GET(req: NextRequest) {
     const ip = getClientIp(req)
     const rate = await checkRateLimit(`verify:${ip}`, UNVERIFIED_RATE_LIMIT, RATE_LIMIT_WINDOW_MS)
     if (!rate.allowed) {
+      logger.warn('verify rate limit exceeded', { ip })
       return NextResponse.json(
         { error: 'Too many requests' },
-        { status: 429, headers: { 'Retry-After': String(Math.ceil(rate.resetMs / 1000)) } },
+        {
+          status: 429,
+          headers: {
+            ...correlationHeaders,
+            'Retry-After': String(Math.ceil(rate.resetMs / 1000)),
+          },
+        },
       )
     }
 
@@ -56,22 +72,114 @@ export async function GET(req: NextRequest) {
       undefined
     const botOk = await verifyBotToken(botToken, ip)
     if (!botOk) {
-      return NextResponse.json({ error: 'Bot verification failed' }, { status: 403 })
+      logger.warn('verify bot verification failed', { ip })
+      return NextResponse.json(
+        { error: 'Bot verification failed' },
+        { status: 403, headers: correlationHeaders },
+      )
     }
   }
 
   const queryParams = Object.fromEntries(req.nextUrl.searchParams.entries())
+
+  // Reading-level verification: /api/verify?reading=<64_hex>
+  if (queryParams.reading !== undefined) {
+    const parsedReading = ReadingVerifyQuerySchema.safeParse(queryParams)
+    if (!parsedReading.success) {
+      logger.warn('verify invalid reading param', { errors: parsedReading.error.flatten() })
+      return NextResponse.json(
+        { error: parsedReading.error.flatten() },
+        { status: 400, headers: correlationHeaders },
+      )
+    }
+    const readingHash = parsedReading.data.reading
+
+    const db = createAnonClient()
+    const { data: reading } = await db
+      .from('readings')
+      .select('*')
+      .eq('reading_hash', readingHash)
+      .maybeSingle()
+
+    if (!reading) {
+      logger.info('verify reading not found', { readingHash })
+      return NextResponse.json(
+        { error: 'Reading not found', message: `No reading found for "${readingHash}".` },
+        { status: 404, headers: correlationHeaders },
+      )
+    }
+
+    const { data: cert } = await db
+      .from('certificates')
+      .select('*')
+      .eq('reading_id', reading.id)
+      .maybeSingle()
+
+    const network = (env.NEXT_PUBLIC_STELLAR_NETWORK ?? 'testnet') as NetworkName
+    const anchorTx: string | null = cert?.anchor_tx_hash ?? reading.anchor_tx_hash ?? null
+    const anchorLedger: number | null = cert?.anchor_ledger ?? reading.anchor_ledger ?? null
+    const anchored = Boolean(anchorTx || anchorLedger)
+
+    logger.info('verify reading resolved', {
+      readingHash,
+      anchored,
+      certificateId: cert?.id ?? null,
+    })
+
+    return NextResponse.json(
+      {
+        reading: {
+          id: reading.id,
+          meter_id: reading.meter_id,
+          meter_name: reading.meter_name ?? null,
+          reading_hash: reading.reading_hash,
+          kwh: reading.kwh,
+          timestamp: reading.timestamp,
+          signature_hex: reading.signature_hex,
+        },
+        anchored,
+        anchor_status: anchored ? 'anchored' : 'not_yet_anchored',
+        anchor_ledger: anchorLedger,
+        anchor_tx: anchorTx,
+        anchor_explorer: anchorTx ? stellarExplorerUrl('tx', anchorTx, network) : null,
+        certificate_id: cert?.id ?? null,
+        certificate: cert
+          ? {
+              id: cert.id,
+              kwh: cert.kwh,
+              issued_at: cert.issued_at,
+              retired: cert.retired,
+              retired_at: cert.retired_at,
+              retired_by: cert.retired_by,
+            }
+          : null,
+      },
+      {
+        headers: {
+          ...correlationHeaders,
+          'Cache-Control': 'public, max-age=60, stale-while-revalidate=30',
+        },
+      },
+    )
+  }
+
   const parsed = VerifyQuerySchema.safeParse(queryParams)
   if (!parsed.success) {
-    return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 })
+    logger.warn('verify invalid query', { errors: parsed.error.flatten() })
+    return NextResponse.json(
+      { error: parsed.error.flatten() },
+      { status: 400, headers: correlationHeaders },
+    )
   }
   const { id } = parsed.data
 
   // Cache lookup
   const cached = await getCachedCert<unknown>(id)
   if (cached) {
+    logger.info('verify cache hit', { id })
     return NextResponse.json(cached, {
       headers: {
+        ...correlationHeaders,
         'Cache-Control': 'public, max-age=60, stale-while-revalidate=30',
         'X-Cache': 'HIT',
       },
@@ -88,9 +196,10 @@ export async function GET(req: NextRequest) {
   }
 
   if (!cert) {
+    logger.info('verify certificate not found', { id })
     return NextResponse.json(
       { error: 'Certificate not found', message: `No certificate found for "${id}".` },
-      { status: 404 },
+      { status: 404, headers: correlationHeaders },
     )
   }
 
@@ -136,8 +245,10 @@ export async function GET(req: NextRequest) {
 
   await setCachedCert(id, chain)
 
+  logger.info('verify cache miss', { id })
   return NextResponse.json(chain, {
     headers: {
+      ...correlationHeaders,
       'Cache-Control': 'public, max-age=60, stale-while-revalidate=30',
       'X-Cache': 'MISS',
     },
