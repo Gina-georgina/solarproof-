@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import dynamic from 'next/dynamic'
 import { Wifi, WifiOff, Radio } from 'lucide-react'
 import { ErrorBoundary } from '@/components/error-boundary'
 
@@ -31,6 +31,21 @@ async function fetchRecentReadings(): Promise<ChartPoint[]> {
 }
 
 type ConnectionStatus = 'connecting' | 'live' | 'polling' | 'error'
+
+// Recharts is heavy; load it on demand so it stays out of the initial bundle.
+// The fixed-height fallback matches the chart region (h-72 / 18rem) to avoid layout shift.
+const LazyAreaChart = dynamic(
+  () => import('@/components/DashboardChartArea').then((m) => m.DashboardChartArea),
+  {
+    ssr: false,
+    loading: () => (
+      <div
+        className="h-72 min-h-[18rem] w-full animate-pulse rounded bg-gray-100 dark:bg-gray-800"
+        aria-hidden="true"
+      />
+    ),
+  },
+)
 
 function DashboardChartContent() {
   const [data, setData] = useState<ChartPoint[]>([])
@@ -228,47 +243,7 @@ function DashboardChartContent() {
               onKeyDown={handleChartKeyDown}
               onBlur={() => setFocusedIndex(null)}
             >
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={data} margin={{ top: 10, right: 0, left: 0, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="energyGradient" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor={CHART_COLORS.energy} stopOpacity={0.4} />
-                      <stop offset="95%" stopColor={CHART_COLORS.energy} stopOpacity={0.05} />
-                    </linearGradient>
-                    {/* Pattern fills act as a secondary differentiator alongside color */}
-                    <pattern id="energyPattern" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-                      <rect width="8" height="8" fill={CHART_COLORS.energy} fillOpacity={0.12} />
-                      <line x1="0" y1="0" x2="0" y2="8" stroke={CHART_COLORS.energyPattern} strokeWidth={2} strokeOpacity={0.55} />
-                    </pattern>
-                  </defs>
-                  <CartesianGrid stroke="#e5e7eb" strokeDasharray="3 3" vertical={false} />
-                  <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fill: CHART_COLORS.axis }} />
-                  <YAxis axisLine={false} tickLine={false} tick={{ fill: CHART_COLORS.axis }} />
-                  <Tooltip wrapperStyle={{ borderRadius: 12, border: 'none', boxShadow: '0 10px 30px rgba(15, 23, 42, 0.08)' }} />
-                  <Area
-                    type="monotone"
-                    dataKey="energy"
-                    stroke={CHART_COLORS.energy}
-                    fill="url(#energyGradient)"
-                    strokeWidth={3}
-                    isAnimationActive={false}
-                    name="Energy (kWh)"
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="energy"
-                    stroke="none"
-                    fill="url(#energyPattern)"
-                    strokeWidth={0}
-                    isAnimationActive={false}
-                    name="Energy pattern"
-                    legendType="none"
-                    tooltipType="none"
-                    activeDot={false}
-                    dot={false}
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
+              <LazyAreaChart data={data} colors={CHART_COLORS} />
             </div>
 
             {/* Visually hidden data table fallback for screen readers */}
@@ -377,3 +352,5 @@ export function DashboardChart() {
     </ErrorBoundary>
   )
 }
+
+export default DashboardChart

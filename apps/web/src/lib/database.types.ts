@@ -35,16 +35,19 @@ export interface Database {
           name: string; pubkey_hex: string; active: boolean; created_at: string
           api_key: string; meter_group: string | null; tags: string[]
           revoked_at: string | null; revocation_reason: string | null
+          location_lat: number | null; location_lon: number | null
         }
         Insert: {
           cooperative_id: string; serial_number: string; name: string; pubkey_hex: string
           active: boolean; api_key?: string; meter_group?: string | null; tags?: string[]
           revoked_at?: string | null; revocation_reason?: string | null
+          location_lat?: number | null; location_lon?: number | null
         }
         Update: Partial<{
           cooperative_id: string; serial_number: string; name: string; pubkey_hex: string
           active: boolean; api_key: string; meter_group: string | null; tags: string[]
           revoked_at: string | null; revocation_reason: string | null
+          location_lat: number | null; location_lon: number | null
         }>
         Relationships: []
       }
