@@ -13,6 +13,7 @@
     "e2e": "pnpm --filter @solarproof/web exec playwright test",
     "storybook": "pnpm --filter @solarproof/web storybook",
     "integration:test": "node scripts/local-soroban-integration.mjs",
+    "chaos:redis": "docker compose --profile chaos up -d --wait && node scripts/chaos-redis-fallback.mjs",
     "lighthouse": "lhci autorun",
     "bridge:dev": "pnpm --filter @solarproof/bridge dev",
     "bridge:build": "pnpm --filter @solarproof/bridge build",

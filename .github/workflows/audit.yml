@@ -12,6 +12,7 @@ permissions:
   contents: read
   pull-requests: write
   issues: write
+  security-events: write
 
 jobs:
   npm-audit:
@@ -27,7 +28,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Run pnpm audit
         id: npm_audit
-        run: pnpm audit --audit-level=high 2>&1 | tee /tmp/npm-audit.txt; exit ${PIPESTATUS[0]}
+        run: |
+          set +e
+          pnpm audit --audit-level=high --json > /tmp/npm-audit.json 2>/tmp/npm-audit.txt
+          status=$?
+          pnpm audit --audit-level=high > /tmp/npm-audit.txt 2>&1 || true
+          exit $status
         continue-on-error: true
       - name: Post audit results as PR comment
         if: github.event_name == 'pull_request'
@@ -43,22 +49,109 @@ jobs:
               repo: context.repo.repo,
               body: `### ${status} pnpm audit\n\`\`\`\n${output.slice(0, 6000)}\n\`\`\``
             });
-      - name: Create Issue on failure (Scheduled)
-        if: github.event_name == 'schedule' && steps.npm_audit.outcome == 'failure'
+      - name: Parse audit findings (Scheduled)
+        id: parse_audit
+        if: github.event_name == 'schedule'
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7
         with:
           script: |
             const fs = require('fs');
+            let report = {};
+            try {
+              report = JSON.parse(fs.readFileSync('/tmp/npm-audit.json', 'utf8'));
+            } catch (e) {
+              core.warning(`Could not parse pnpm audit JSON output: ${e.message}`);
+            }
+            const advisories = report.advisories ? Object.values(report.advisories) : [];
+            const severe = advisories.filter(a => ['critical', 'high'].includes(String(a.severity).toLowerCase()));
+            const summary = severe.map(a => ({
+              id: a.id,
+              module: a.module_name,
+              severity: a.severity,
+              title: a.title,
+              url: a.url,
+              vulnerable_versions: a.vulnerable_versions,
+              patched_versions: a.patched_versions
+            }));
+            core.setOutput('severe_count', String(summary.length));
+            core.setOutput('severe_json', JSON.stringify(summary));
+            core.setOutput('has_severe', summary.length > 0 ? 'true' : 'false');
+            core.info(`Found ${summary.length} critical/high advisories`);
+      - name: Upload SARIF to code scanning (Scheduled)
+        if: github.event_name == 'schedule' && steps.parse_audit.outputs.has_severe == 'true'
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7
+        with:
+          script: |
+            const fs = require('fs');
+            const severe = JSON.parse('${{ steps.parse_audit.outputs.severe_json }}' || '[]');
+            const sarif = {
+              version: '2.1.0',
+              $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+              runs: [{
+                tool: { driver: { name: 'pnpm-audit', informationUri: 'https://pnpm.io/cli/audit' } },
+                results: severe.map(a => ({
+                  ruleId: `npm-audit-${a.id}`,
+                  level: a.severity === 'critical' ? 'error' : 'warning',
+                  message: { text: `${a.module}: ${a.title} (vulnerable: ${a.vulnerable_versions}, patched: ${a.patched_versions})` },
+                  locations: [{ physicalLocation: { artifactLocation: { uri: 'pnpm-lock.yaml' } } }],
+                  properties: { severity: a.severity, url: a.url }
+                }))
+              }]
+            };
+            fs.writeFileSync('/tmp/npm-audit.sarif', JSON.stringify(sarif, null, 2));
+      - name: Upload SARIF file
+        if: github.event_name == 'schedule' && steps.parse_audit.outputs.has_severe == 'true'
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: /tmp/npm-audit.sarif
+          category: pnpm-audit
+      - name: Record findings in GitHub security advisory (Scheduled)
+        if: github.event_name == 'schedule' && steps.parse_audit.outputs.has_severe == 'true'
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7
+        with:
+          script: |
+            const fs = require('fs');
+            const severe = JSON.parse('${{ steps.parse_audit.outputs.severe_json }}' || '[]');
             const output = fs.readFileSync('/tmp/npm-audit.txt', 'utf8');
-            github.rest.issues.create({
+            const body = [
+              'The weekly pnpm audit found critical/high-severity vulnerabilities in JS dependencies.',
+              '',
+              '### Findings:',
+              ...severe.map(a => `- **${a.severity.toUpperCase()}** \`${a.module}\` — ${a.title} (vulnerable: ${a.vulnerable_versions}, patched: ${a.patched_versions}) ${a.url || ''}`),
+              '',
+              '### Audit Output:',
+              '```',
+              output.slice(0, 6000),
+              '```'
+            ].join('\n');
+            await github.rest.issues.create({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              title: '🚨 Weekly pnpm audit failed: High-severity vulnerabilities detected',
-              body: `The weekly pnpm audit found high-severity vulnerabilities in JS dependencies.\n\n### Audit Output:\n\`\`\`\n${output.slice(0, 6000)}\n\`\`\``,
+              title: `🚨 Weekly pnpm audit: ${severe.length} critical/high vulnerabilities detected`,
+              body,
               labels: ['security', 'devops']
             });
-      - name: Fail if audit found high/critical issues
-        if: steps.npm_audit.outcome == 'failure'
+      - name: Notify Slack (Scheduled)
+        if: github.event_name == 'schedule' && steps.parse_audit.outputs.has_severe == 'true' && secrets.SLACK_WEBHOOK_URL != ''
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          payload=$(jq -n --arg text "🚨 Weekly pnpm audit found ${{ steps.parse_audit.outputs.severe_count }} critical/high vulnerabilities in JS dependencies. See the GitHub security advisory / issue for details." '{text: $text}')
+          curl -sS -X POST -H 'Content-type: application/json' --data "$payload" "$SLACK_WEBHOOK_URL"
+      - name: Notify email (Scheduled)
+        if: github.event_name == 'schedule' && steps.parse_audit.outputs.has_severe == 'true' && secrets.AUDIT_NOTIFY_EMAIL != ''
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: ${{ secrets.SMTP_PORT }}
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: "🚨 Weekly pnpm audit: ${{ steps.parse_audit.outputs.severe_count }} critical/high vulnerabilities"
+          to: ${{ secrets.AUDIT_NOTIFY_EMAIL }}
+          from: ${{ secrets.SMTP_FROM || 'ci@example.com' }}
+          body: "The weekly pnpm audit found critical/high vulnerabilities in JS dependencies. See the GitHub security advisory / issue for details."
+      - name: Fail if audit found high/critical issues (PR/push only)
+        if: github.event_name != 'schedule' && steps.npm_audit.outcome == 'failure'
         run: exit 1
 
   contracts-tests:
