@@ -23,6 +23,18 @@ const DEFAULT_PREFERENCES: NotificationPreferences = {
   webhookSecret: ''
 }
 
+type MeterHealthSettings = {
+  expectedReadingIntervalMinutes: number
+  amberThresholdMultiplier: number
+  redThresholdMultiplier: number
+}
+
+const DEFAULT_METER_HEALTH_SETTINGS: MeterHealthSettings = {
+  expectedReadingIntervalMinutes: 60,
+  amberThresholdMultiplier: 1.5,
+  redThresholdMultiplier: 2
+}
+
 export default function SettingsPage() {
   const { resolvedTheme, setTheme } = useTheme()
   const [mounted, setMounted] = useState(false)
@@ -43,6 +55,8 @@ export default function SettingsPage() {
   const queryClient = useQueryClient()
   const [preferences, setPreferences] = useState<NotificationPreferences>(DEFAULT_PREFERENCES)
   const [savedMessage, setSavedMessage] = useState<string | null>(null)
+  const [meterHealth, setMeterHealth] = useState<MeterHealthSettings>(DEFAULT_METER_HEALTH_SETTINGS)
+  const [meterHealthMessage, setMeterHealthMessage] = useState<string | null>(null)
 
   const { data: notificationPrefs, isLoading: isLoadingPrefs } = useQuery({
     queryKey: ['notification-preferences'],
@@ -58,6 +72,46 @@ export default function SettingsPage() {
       setPreferences({ ...DEFAULT_PREFERENCES, ...notificationPrefs })
     }
   }, [notificationPrefs])
+
+  const { data: meterHealthSettings, isLoading: isLoadingMeterHealth } = useQuery({
+    queryKey: ['meter-health-settings'],
+    queryFn: async () => {
+      const res = await fetch('/api/cooperative/me/meter-health-settings')
+      if (!res.ok) throw new Error('Failed to load meter health settings')
+      return res.json()
+    }
+  })
+
+  useEffect(() => {
+    if (meterHealthSettings) {
+      setMeterHealth({ ...DEFAULT_METER_HEALTH_SETTINGS, ...meterHealthSettings })
+    }
+  }, [meterHealthSettings])
+
+  const saveMeterHealth = useMutation({
+    mutationFn: async (next: MeterHealthSettings) => {
+      const res = await fetch('/api/cooperative/me/meter-health-settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next)
+      })
+      if (!res.ok) throw new Error('Failed to save meter health settings')
+      return res.json()
+    },
+    onSuccess: (data) => {
+      if (data) setMeterHealth({ ...DEFAULT_METER_HEALTH_SETTINGS, ...data })
+      queryClient.invalidateQueries({ queryKey: ['meter-health-settings'] })
+      setMeterHealthMessage('Meter health alert settings saved.')
+    },
+    onError: () => {
+      setMeterHealthMessage('Failed to save meter health alert settings. Please try again.')
+    }
+  })
+
+  function updateMeterHealth<K extends keyof MeterHealthSettings>(key: K, value: MeterHealthSettings[K]) {
+    setMeterHealthMessage(null)
+    setMeterHealth((prev) => ({ ...prev, [key]: value }))
+  }
 
   const savePreferences = useMutation({
     mutationFn: async (next: NotificationPreferences) => {
@@ -292,6 +346,114 @@ export default function SettingsPage() {
                   className="rounded-md bg-yellow-400 px-4 py-2 text-sm font-medium text-gray-900 hover:bg-yellow-500 disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   {savePreferences.isPending ? 'Saving...' : 'Save preferences'}
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Meter health alerts - Issue #915: Alert on reading gaps */}
+        <section className="rounded-xl border border-gray-200 bg-white p-6 dark:border-gray-800 dark:bg-gray-950">
+          <div className="mb-4 flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-yellow-100 dark:bg-yellow-900/30">
+              <Bell className="h-5 w-5 text-yellow-600 dark:text-yellow-400" aria-hidden="true" />
+            </div>
+            <div>
+              <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Meter health alerts</h2>
+              <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">
+                Configure when meters are flagged as amber or red on the meters page and when operators are alerted about reading gaps.
+              </p>
+            </div>
+          </div>
+
+          {isLoadingMeterHealth ? (
+            <p className="text-sm text-gray-500 dark:text-gray-400">Loading meter health settings...</p>
+          ) : (
+            <div className="space-y-5">
+              <div className="space-y-2">
+                <label
+                  htmlFor="expected-reading-interval"
+                  className="block text-sm font-medium text-gray-900 dark:text-gray-100"
+                >
+                  Expected reading interval (minutes)
+                </label>
+                <p className="text-xs text-gray-500 dark:text-gray-400">
+                  Default interval used when a meter has no custom interval configured. Defaults to 60 minutes (1 hour).
+                </p>
+                <input
+                  id="expected-reading-interval"
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={meterHealth.expectedReadingIntervalMinutes}
+                  onChange={(e) =>
+                    updateMeterHealth('expectedReadingIntervalMinutes', Math.max(1, Number(e.target.value) || 1))
+                  }
+                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 placeholder:text-gray-400 focus:border-yellow-400 focus:outline-none focus:ring-1 focus:ring-yellow-400 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
+                />
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-2">
+                  <label
+                    htmlFor="amber-threshold-multiplier"
+                    className="block text-sm font-medium text-gray-900 dark:text-gray-100"
+                  >
+                    Amber threshold (× interval)
+                  </label>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">
+                    Flag a meter amber when no reading arrives after this multiple of its interval.
+                  </p>
+                  <input
+                    id="amber-threshold-multiplier"
+                    type="number"
+                    min={1}
+                    step={0.1}
+                    value={meterHealth.amberThresholdMultiplier}
+                    onChange={(e) =>
+                      updateMeterHealth('amberThresholdMultiplier', Math.max(1, Number(e.target.value) || 1))
+                    }
+                    className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 placeholder:text-gray-400 focus:border-yellow-400 focus:outline-none focus:ring-1 focus:ring-yellow-400 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <label
+                    htmlFor="red-threshold-multiplier"
+                    className="block text-sm font-medium text-gray-900 dark:text-gray-100"
+                  >
+                    Red threshold (× interval)
+                  </label>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">
+                    Flag a meter red and alert operators when no reading arrives after this multiple of its interval.
+                  </p>
+                  <input
+                    id="red-threshold-multiplier"
+                    type="number"
+                    min={1}
+                    step={0.1}
+                    value={meterHealth.redThresholdMultiplier}
+                    onChange={(e) =>
+                      updateMeterHealth('redThresholdMultiplier', Math.max(1, Number(e.target.value) || 1))
+                    }
+                    className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 placeholder:text-gray-400 focus:border-yellow-400 focus:outline-none focus:ring-1 focus:ring-yellow-400 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-4">
+                {meterHealthMessage ? (
+                  <p className="text-xs text-gray-600 dark:text-gray-400">{meterHealthMessage}</p>
+                ) : (
+                  <span />
+                )}
+                <button
+                  type="button"
+                  onClick={() => saveMeterHealth.mutate(meterHealth)}
+                  disabled={saveMeterHealth.isPending}
+                  className="rounded-md bg-yellow-400 px-4 py-2 text-sm font-medium text-gray-900 hover:bg-yellow-500 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {saveMeterHealth.isPending ? 'Saving...' : 'Save meter health settings'}
                 </button>
               </div>
             </div>

@@ -98,6 +98,12 @@ tags:
     description: Public certificate explorer (no auth required)
   - name: cooperative
     description: Cooperative-level reporting and summaries
+  - name: notifications
+    description: Operator notification preferences and inbox
+  - name: governance
+    description: Cooperative governance proposals and voting
+  - name: webhooks
+    description: Webhook subscription management and delivery logs
   - name: health
     description: Service health check
 
@@ -649,6 +655,795 @@ paths:
           $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+
+  /api/v1/auth/refresh:
+    post:
+      operationId: refreshTokenV1
+      tags: [auth]
+      summary: Rotate refresh token and return a new token pair (v1)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+            example:
+              refresh_token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.example.refresh
+      responses:
+        '200':
+          description: Token rotated successfully
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          description: Invalid or expired refresh token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/auth/logout:
+    post:
+      operationId: logoutV1
+      tags: [auth]
+      summary: Invalidate the current session (v1)
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Session invalidated
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/readings:
+    get:
+      operationId: listReadingsV1
+      tags: [readings]
+      summary: List meter readings (cursor-based pagination) (v1)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - name: cursor
+          in: query
+          description: ISO timestamp of the last seen row (for pagination)
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Paginated list of readings
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadingListResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      operationId: submitReadingV1
+      tags: [readings]
+      summary: Submit a signed meter reading (v1)
+      description: |
+        Verifies the Ed25519 signature, anchors the reading hash on Stellar,
+        and mints energy certificates (1 token = 1 kWh).
+
+        Returns `202 Accepted` immediately with `{ reading_id, job_id }`.
+        Poll `GET /api/v1/jobs/{id}` for completion status.
+
+        **Replay protection:** include a unique `nonce` per request. Duplicate
+        nonces within 24 hours return the cached response.
+
+        **Timestamp window:** readings older than 5 minutes or more than 1 minute
+        in the future are rejected.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReadingRequest'
+            example:
+              meter_id: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+              kwh: 12.5
+              timestamp: 1745366400
+              signature_hex: "4b3e9f0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f09a"
+              nonce: "unique-nonce-abc123"
+      x-rate-limit-limit: 10
+      x-rate-limit-window-seconds: 60
+      x-rate-limit-scope: ip
+      responses:
+        '202':
+          description: Reading accepted for asynchronous anchoring and minting
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadingAcceptedResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          description: Ed25519 signature invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Invalid meter signature
+        '404':
+          description: Meter not registered or inactive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Meter not found or inactive
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/readings/batch:
+    post:
+      operationId: submitReadingsBatchV1
+      tags: [readings]
+      summary: Submit up to 100 signed meter readings in one request (v1)
+      description: |
+        Each reading is validated, anchored, and minted independently.
+        Returns per-reading status. HTTP 207 Multi-Status when at least one
+        reading succeeded; HTTP 400 when all failed.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: '#/components/schemas/ReadingRequest'
+              minItems: 1
+              maxItems: 100
+      responses:
+        '207':
+          description: Partial or full success — check per-reading status
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchReadingResponse'
+        '400':
+          description: All readings failed or request body invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchReadingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/certificates:
+    get:
+      operationId: listCertificatesV1
+      tags: [certificates]
+      summary: List certificates (cursor-based pagination) (v1)
+      description: |
+        Supports filtering by status, date range, and text search.
+        No authentication required.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - name: cursor
+          in: query
+          description: Opaque cursor from `next_cursor` in a previous response
+          schema:
+            type: string
+            format: date-time
+        - name: q
+          in: query
+          description: Prefix search on certificate ID or meter ID
+          schema:
+            type: string
+        - name: status
+          in: query
+          description: Filter by retirement status
+          schema:
+            type: string
+            enum: [active, retired]
+        - name: date_from
+          in: query
+          description: Inclusive lower bound on `issued_at` (ISO date)
+          schema:
+            type: string
+            format: date
+        - name: date_to
+          in: query
+          description: Inclusive upper bound on `issued_at` (ISO date)
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Paginated list of certificates
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CertificateListResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/certificates/{id}/retire:
+    post:
+      operationId: retireCertificateV1
+      tags: [certificates]
+      summary: Retire a certificate permanently (v1)
+      description: |
+        Calls `energy_token.retire` on-chain. A retired certificate cannot be
+        used again. The retirement is recorded on Stellar and in the database.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Certificate UUID
+          schema:
+            type: string
+            format: uuid
+          example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RetireRequest'
+            example:
+              wallet_address: GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUV
+      responses:
+        '200':
+          description: Certificate retired successfully
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RetireResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Certificate already retired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Certificate already retired
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/certificates/{id}/transfer:
+    post:
+      operationId: transferCertificateV1
+      tags: [certificates]
+      summary: Transfer a certificate to another cooperative (v1)
+      description: |
+        Transfers ownership of a certificate to a recipient cooperative. When
+        the certificate was acquired through the marketplace, the transfer is
+        recorded in `transfer_history` and the associated listing is marked
+        `completed`.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Certificate UUID
+          schema:
+            type: string
+            format: uuid
+          example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransferRequest'
+            example:
+              recipient_cooperative_id: c0e1f2a3-b4c5-6789-abcd-ef0123456789
+              listing_id: 7f3a1b2c-4d5e-6f70-8192-a3b4c5d6e7f8
+      responses:
+        '200':
+          description: Certificate transferred
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Certificate retired or already transferred
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/certificates/{id}/irec-export:
+    get:
+      operationId: exportIrecCertificateV1
+      tags: [certificates]
+      summary: Export a certificate as an I-REC compatible JSON document (v1)
+      description: |
+        Produces an I-REC (International REC Standard) compatible export of the
+        certificate, including production device metadata and the on-chain
+        anchor and mint transaction hashes.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Certificate UUID
+          schema:
+            type: string
+            format: uuid
+          example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+      responses:
+        '200':
+          description: I-REC export document
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+            Content-Disposition:
+              schema:
+                type: string
+              example: 'attachment; filename="irec_a1b2c3d4.json"'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IrecExport'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/meters:
+    get:
+      operationId: listMetersV1
+      tags: [meters]
+      summary: List all registered meters (v1)
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Array of meter records
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Meter'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      operationId: registerMeterV1
+      tags: [meters]
+      summary: Register a new meter (v1)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterMeterRequest'
+            example:
+              name: Rooftop Meter 001
+              cooperative_id: c0e1f2a3-b4c5-6789-abcd-ef0123456789
+              serial_number: SN-000123
+              pubkey_hex: 3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29
+      responses:
+        '201':
+          description: Meter registered
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Meter'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: A meter with this public key already exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/meters/{id}:
+    get:
+      operationId: getMeterV1
+      tags: [meters]
+      summary: Retrieve a single meter (v1)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+      responses:
+        '200':
+          description: Meter record
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Meter'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    patch:
+      operationId: updateMeterV1
+      tags: [meters]
+      summary: Update a meter's metadata (v1)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateMeterRequest'
+            example:
+              name: Rooftop Meter 001 (renamed)
+      responses:
+        '200':
+          description: Meter updated
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Meter'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/meters/{id}/revoke:
+    patch:
+      operationId: revokeMeterV1
+      tags: [meters]
+      summary: Deactivate a meter (set active=false) (v1)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+      responses:
+        '200':
+          description: Meter deactivated
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Meter'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/jobs/{id}:
+    get:
+      operationId: getJobV1
+      tags: [jobs]
+      summary: Poll background job status (v1)
+      description: |
+        Poll this endpoint after `POST /api/v1/readings` to check whether the
+        Stellar anchor and mint have completed.
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          example: 9d8c7b6a-5f4e-3d2c-1b0a-9f8e7d6c5b4a
+      responses:
+        '200':
+          description: Job record
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/audit-log:
+    get:
+      operationId: exportAuditLogV1
+      tags: [audit]
+      summary: Export audit log as CSV (v1)
+      description: |
+        Returns audit log entries as a CSV file. Defaults to the last 30 days.
+        Requires operator JWT.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: from
+          in: query
+          description: Start of date range (ISO 8601)
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          description: End of date range (ISO 8601)
+          schema:
+            type: string
+            format: date-time
+        - name: operator_id
+          in: query
+          description: Filter by operator UUID
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: CSV file download
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+            Content-Disposition:
+              schema:
+                type: string
+              example: 'attachment; filename="audit_log_2026-01-01_2026-01-31.csv"'
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/health:
+    get:
+      operationId: healthCheckV1
+      tags: [health]
+      summary: Liveness check (v1)
+      description: Returns 200 when the service is running. Used by uptime monitoring.
+      security: []
+      responses:
+        '200':
+          description: Service is healthy
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: ok
+                ts: 1745366400000
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/verify:
+    get:
+      operationId: verifyCertificateQueryV1
+      tags: [verify]
+      summary: Retrieve chain of custody by query parameter (v1)
+      description: |
+        Public endpoint — no authentication required.
+        Accepts a certificate UUID, reading hash (64-char hex), or mint transaction hash.
+        Results are cached for 60 seconds. Rate limited to 30 requests per minute per IP.
+      security: []
+      x-rate-limit-limit: 30
+      x-rate-limit-window-seconds: 60
+      x-rate-limit-scope: ip
+      parameters:
+        - name: id
+          in: query
+          required: true
+          description: Certificate UUID, reading hash (64-char hex), or mint transaction hash
+          schema:
+            type: string
+          example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+      responses:
+        '200':
+          description: Certificate found — full chain of custody returned
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+            Cache-Control:
+              schema:
+                type: string
+              example: public, max-age=60, stale-while-revalidate=30
+            X-Cache:
+              schema:
+                type: string
+                enum: [HIT, MISS]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChainOfCustody'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/verify/{id}:
+    get:
+      operationId: verifyCertificateByIdV1
+      tags: [verify]
+      summary: Retrieve chain of custody by path parameter (v1)
+      description: |
+        Identical to `GET /api/v1/verify?id=` but accepts the identifier as a
+        path segment. Rate limited to 30 requests per minute per IP.
+      security: []
+      x-rate-limit-limit: 30
+      x-rate-limit-window-seconds: 60
+      x-rate-limit-scope: ip
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Certificate UUID, reading hash (64-char hex), or mint transaction hash
+          schema:
+            type: string
+          example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+      responses:
+        '200':
+          description: Certificate found
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+            Cache-Control:
+              schema:
+                type: string
+            X-Cache:
+              schema:
+                type: string
+                enum: [HIT, MISS]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChainOfCustody'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /api/v1/verify/{certificateId}:
     get:

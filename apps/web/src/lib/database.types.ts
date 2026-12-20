@@ -4,9 +4,21 @@ export interface Database {
   public: {
     Tables: {
       cooperatives: {
-        Row: { id: string; name: string; admin_address: string; created_at: string; suspended: boolean; account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean }
-        Insert: { name: string; admin_address: string; suspended?: boolean; account_type?: 'individual' | 'cooperative'; evm_nft_enabled?: boolean }
-        Update: Partial<{ name: string; admin_address: string; suspended: boolean; account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean }>
+        Row: {
+          id: string; name: string; admin_address: string; created_at: string; suspended: boolean
+          account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean
+          meter_health_amber_multiplier: number; meter_health_red_multiplier: number
+        }
+        Insert: {
+          name: string; admin_address: string; suspended?: boolean
+          account_type?: 'individual' | 'cooperative'; evm_nft_enabled?: boolean
+          meter_health_amber_multiplier?: number; meter_health_red_multiplier?: number
+        }
+        Update: Partial<{
+          name: string; admin_address: string; suspended: boolean
+          account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean
+          meter_health_amber_multiplier: number; meter_health_red_multiplier: number
+        }>
         Relationships: []
       }
       proposals: {
@@ -35,16 +47,19 @@ export interface Database {
           name: string; pubkey_hex: string; active: boolean; created_at: string
           api_key: string; meter_group: string | null; tags: string[]
           revoked_at: string | null; revocation_reason: string | null
+          expected_reading_interval_minutes: number; last_reading_at: string | null
         }
         Insert: {
           cooperative_id: string; serial_number: string; name: string; pubkey_hex: string
           active: boolean; api_key?: string; meter_group?: string | null; tags?: string[]
           revoked_at?: string | null; revocation_reason?: string | null
+          expected_reading_interval_minutes?: number; last_reading_at?: string | null
         }
         Update: Partial<{
           cooperative_id: string; serial_number: string; name: string; pubkey_hex: string
           active: boolean; api_key: string; meter_group: string | null; tags: string[]
           revoked_at: string | null; revocation_reason: string | null
+          expected_reading_interval_minutes: number; last_reading_at: string | null
         }>
         Relationships: []
       }

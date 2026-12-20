@@ -12,6 +12,8 @@ const notificationEventSchema = z.enum([
   'certificate.verified',
   'certificate.failed',
   'certificate.retired',
+  'meter.silent',
+  'meter_silent',
 ]);
 
 const preferencesSchema = z.object({

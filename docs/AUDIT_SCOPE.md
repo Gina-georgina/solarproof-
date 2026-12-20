@@ -4,6 +4,10 @@
 
 SolarProof is an end-to-end cryptographic proof system for renewable energy generation. This document defines the scope for a third-party security audit prior to mainnet deployment.
 
+## Related documents
+
+- [Threat Model](./THREAT_MODEL.md) — STRIDE analysis of the off-chain meter-to-chain data path (meter signing, API ingestion, Stellar anchoring, and certificate issuance). Auditors should review this alongside the contract scope below, as several threats span the boundary between the off-chain components and the on-chain contracts.
+
 ## Contracts in scope
 
 | Contract | File | Lines |

@@ -423,3 +423,66 @@ export async function sendApiKeyExpiryEmail(
   `)
   await sendEmail({ to, subject: 'SolarProof: meter API key expires in 7 days', html })
 }
+
+export interface MeterSilentEmailParams {
+  /** Name of the cooperative that owns the meter. */
+  cooperativeName?: string
+  /** Human-readable meter name, if available. */
+  meterName?: string
+  meterId: string
+  /** Timestamp of the last reading received, or null if none was ever received. */
+  lastReadingAt: Date | null
+  /** Expected reading interval for the meter, in minutes. */
+  intervalMinutes: number
+  /** Health severity that triggered the alert. */
+  severity: 'amber' | 'red'
+}
+
+/**
+ * Send a meter health alert email when a meter stops sending readings (#915).
+ *
+ * Fire-and-forget: failures are logged but never thrown, consistent with the
+ * other senders in this module.
+ */
+export async function sendMeterSilentEmail(
+  to: string,
+  params: MeterSilentEmailParams,
+): Promise<void> {
+  try {
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? 'https://solarproof.app'
+    const metersUrl = `${appUrl}/meters`
+    const meterLabel = params.meterName
+      ? `${escapeHtml(params.meterName)} (${escapeHtml(params.meterId)})`
+      : escapeHtml(params.meterId)
+    const lastReading = params.lastReadingAt
+      ? escapeHtml(params.lastReadingAt.toISOString().replace('T', ' ').slice(0, 16) + ' UTC')
+      : 'No readings received'
+    const intervalLabel =
+      params.intervalMinutes % 60 === 0
+        ? `${params.intervalMinutes / 60} h`
+        : `${params.intervalMinutes} min`
+    const severityLabel = params.severity === 'red' ? 'Critical' : 'Warning'
+    const severityColor = params.severity === 'red' ? '#dc2626' : '#d97706'
+
+    const html = baseTemplate('Meter Silent ⚠️', `
+    <p>A meter has stopped sending readings and requires attention.</p>
+    <table style="border-collapse:collapse;width:100%">
+      ${params.cooperativeName ? `<tr><td style="padding:8px;font-weight:bold">Cooperative</td><td style="padding:8px">${escapeHtml(params.cooperativeName)}</td></tr>` : ''}
+      <tr><td style="padding:8px;font-weight:bold">Meter</td><td style="padding:8px;font-family:monospace;font-size:12px">${meterLabel}</td></tr>
+      <tr><td style="padding:8px;font-weight:bold">Last reading</td><td style="padding:8px">${lastReading}</td></tr>
+      <tr><td style="padding:8px;font-weight:bold">Expected interval</td><td style="padding:8px">${intervalLabel}</td></tr>
+      <tr><td style="padding:8px;font-weight:bold">Severity</td><td style="padding:8px;color:${severityColor};font-weight:bold">${severityLabel}</td></tr>
+    </table>
+    <p>This meter has not sent a reading within its expected interval. Check that the device is
+      online and that its network connection and API key are working.</p>
+    <p><a href="${metersUrl}">View meter health on the meters page</a></p>
+  `)
+    await sendEmail({
+      to,
+      subject: `SolarProof: meter ${params.meterName ?? shortId(params.meterId)} has stopped sending readings`,
+      html,
+    })
+  } catch (err) {
+    console.error('[email] meter silent alert send failed', err)
+  }
+}

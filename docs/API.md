@@ -535,6 +535,47 @@ All routes under `/api/v1/` are aliases of the corresponding unversioned routes 
 
 Base URL prefix: `/api/v1`
 
+### Endpoint summary
+
+Every `/api/v1/` route documented below (and present in [`openapi.yaml`](../openapi.yaml)) is listed here. "Auth" is the authentication required: **JWT** = `Authorization: Bearer <jwt>`, **None** = public, **Signature** = Ed25519 `signature_hex` in the request body.
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| `POST` | `/api/v1/auth/login` | None | Exchange email + password for a JWT |
+| `POST` | `/api/v1/auth/logout` | JWT | Invalidate the current session token |
+| `POST` | `/api/v1/auth/refresh` | JWT | Refresh an expiring JWT |
+| `POST` | `/api/v1/auth/switch-cooperative` | JWT | Switch the active cooperative and issue a new JWT |
+| `GET` | `/api/v1/meters` | JWT | List meters belonging to the authenticated cooperative |
+| `POST` | `/api/v1/meters` | JWT | Register a new meter (returns one-time `api_key`) |
+| `GET` | `/api/v1/meters/:id` | JWT | Get a single meter by ID |
+| `DELETE` | `/api/v1/meters/:id` | JWT | Deregister a meter |
+| `POST` | `/api/v1/meters/:id/revoke` | JWT | Revoke a meter's API key and issue a new one |
+| `POST` | `/api/v1/readings` | Signature | Submit a signed meter reading (alias of `POST /api/readings`) |
+| `POST` | `/api/v1/readings/batch` | Signature | Submit multiple signed meter readings in one request |
+| `GET` | `/api/v1/certificates` | None | List energy certificates with cursor pagination |
+| `POST` | `/api/v1/certificates/:id/retire` | JWT | Permanently retire (burn) a certificate |
+| `GET` | `/api/v1/certificates/:id/irec-export` | JWT | Export a certificate in I-REC(E) issuance format |
+| `POST` | `/api/v1/certificates/:id/transfer` | JWT | Transfer a certificate to another cooperative |
+| `GET` | `/api/v1/verify` | None | Verify a certificate by UUID or 64-char hex hash |
+| `GET` | `/api/v1/verify/:id` | None | Path-param form of certificate verification |
+| `GET` | `/api/v1/marketplace/listings` | None | List certificates available for OTC transfer |
+| `POST` | `/api/v1/marketplace/listings` | JWT | Create a listing for a certificate |
+| `DELETE` | `/api/v1/marketplace/listings/:id` | JWT | Cancel an open listing |
+| `POST` | `/api/v1/marketplace/listings/:id/buy` | JWT | Initiate a transfer for a listed certificate |
+| `GET` | `/api/v1/cooperative/me` | JWT | Return the authenticated user's cooperative profile |
+| `GET` | `/api/v1/cooperative/stats` | JWT | Aggregated energy and certificate statistics |
+| `GET` | `/api/v1/cooperatives/:id` | None | Public cooperative profile (no PII) |
+| `GET` | `/api/v1/notifications` | JWT | List notifications for the authenticated user |
+| `POST` | `/api/v1/notifications` | JWT | Mark notifications as read / update notification state |
+| `GET` | `/api/v1/governance` | JWT | List governance proposals for the cooperative |
+| `POST` | `/api/v1/governance` | JWT | Create a new governance proposal |
+| `POST` | `/api/v1/governance/:id/vote` | JWT | Cast a vote on an active proposal |
+| `GET` | `/api/v1/audit-log` | JWT | Return the structured audit log for the cooperative |
+| `GET` | `/api/v1/jobs/:id` | JWT | Poll the status of a long-running background job |
+| `GET` | `/api/v1/webhooks` | JWT | List registered webhook endpoints |
+| `POST` | `/api/v1/webhooks` | JWT | Register a new webhook endpoint |
+| `GET` | `/api/v1/health` | None | Liveness check (alias of `GET /api/health`) |
+
 ---
 
 ### Authentication (JWT)
@@ -1258,6 +1299,92 @@ GET /api/v1/cooperatives/a1b2c3d4-e5f6-7890-abcd-ef1234567890
 |---|---|
 | `200 OK` | Public cooperative profile object |
 | `404 Not Found` | `{ "error": "Cooperative not found" }` |
+| `500 Internal Server Error` | `{ "error": "<message>" }` |
+
+---
+
+### GET /api/v1/notifications
+
+List notifications for the authenticated user (e.g. certificate issuance, retirement, and governance events).
+
+**Auth:** Bearer JWT required.
+
+**Query parameters**
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `limit` | `integer` | `20` | Page size (max 100) |
+| `cursor` | `string` | — | Pagination cursor from previous response |
+| `unread_only` | `boolean` | `false` | Return only unread notifications |
+
+**Example request**
+
+```http
+GET /api/v1/notifications?limit=10&unread_only=true
+Authorization: Bearer <jwt>
+```
+
+**200 response body**
+
+```json
+{
+  "data": [
+    {
+      "id": "notif-uuid",
+      "type": "certificate.retired",
+      "title": "Certificate retired",
+      "body": "Certificate cert-uuid was retired by Acme Corp.",
+      "read": false,
+      "created_at": "2026-04-23T10:00:00.000Z"
+    }
+  ],
+  "next_cursor": "2026-04-22T08:00:00.000Z",
+  "unread_count": 3
+}
+```
+
+**Responses**
+
+| Status | Body |
+|---|---|
+| `200 OK` | Notification page |
+| `400 Bad Request` | `{ "error": { "fieldErrors": {...} } }` |
+| `401 Unauthorized` | `{ "error": "Unauthorized" }` |
+| `500 Internal Server Error` | `{ "error": "<message>" }` |
+
+---
+
+### POST /api/v1/notifications
+
+Mark one or more notifications as read.
+
+**Auth:** Bearer JWT required.
+
+**Request body**
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `ids` | `string[]` (UUID) | ✅ | Notification IDs to mark as read |
+| `read` | `boolean` | ✗ | Target read state (default `true`) |
+
+**Example request**
+
+```http
+POST /api/v1/notifications
+Authorization: Bearer <jwt>
+Content-Type: application/json
+
+{ "ids": ["notif-uuid"], "read": true }
+```
+
+**Responses**
+
+| Status | Body |
+|---|---|
+| `200 OK` | `{ "updated": 1 }` |
+| `400 Bad Request` | `{ "error": { "fieldErrors": {...} } }` |
+| `401 Unauthorized` | `{ "error": "Unauthorized" }` |
+| `404 Not Found` | `{ "error": "Notification not found" }` |
 | `500 Internal Server Error` | `{ "error": "<message>" }` |
 
 ---

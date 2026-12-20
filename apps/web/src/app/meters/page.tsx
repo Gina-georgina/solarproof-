@@ -7,6 +7,7 @@ import { PlusCircle, ShieldOff } from 'lucide-react'
 import { ErrorBoundary } from '@/components/error-boundary'
 import { usePersistentFilters } from '@/hooks/use-persistent-filters'
 import { MetersEmptyState } from '@/components/empty-states/meters-empty-state'
+import { ManualReadingForm } from '@/components/manual-reading-form'
 
 interface Meter {
   id: string
@@ -18,6 +19,52 @@ interface Meter {
   cooperative_id: string
   meter_group: string | null
   tags: string[]
+  last_reading_at?: string | null
+  expected_reading_interval?: number | null
+}
+
+const DEFAULT_EXPECTED_INTERVAL_SECONDS = 3600
+
+type HealthLevel = 'green' | 'amber' | 'red'
+
+function getMeterHealth(meter: Meter): { level: HealthLevel; label: string } {
+  if (!meter.active) {
+    return { level: 'red', label: 'Revoked' }
+  }
+  const intervalSeconds =
+    meter.expected_reading_interval && meter.expected_reading_interval > 0
+      ? meter.expected_reading_interval
+      : DEFAULT_EXPECTED_INTERVAL_SECONDS
+  if (!meter.last_reading_at) {
+    return { level: 'red', label: 'No readings' }
+  }
+  const lastMs = new Date(meter.last_reading_at).getTime()
+  if (Number.isNaN(lastMs)) {
+    return { level: 'red', label: 'No readings' }
+  }
+  const elapsedSeconds = (Date.now() - lastMs) / 1000
+  if (elapsedSeconds <= intervalSeconds) {
+    return { level: 'green', label: 'Healthy' }
+  }
+  if (elapsedSeconds <= intervalSeconds * 2) {
+    return { level: 'amber', label: 'Delayed' }
+  }
+  return { level: 'red', label: 'Silent' }
+}
+
+const HEALTH_STYLES: Record<HealthLevel, { dot: string; badge: string }> = {
+  green: {
+    dot: 'bg-green-500',
+    badge: 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400',
+  },
+  amber: {
+    dot: 'bg-amber-500',
+    badge: 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400',
+  },
+  red: {
+    dot: 'bg-red-500',
+    badge: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400',
+  },
 }
 
 async function fetchMeters(): Promise<Meter[]> {
@@ -456,6 +503,7 @@ const DEFAULT_METER_FILTERS: MeterFilters = {
 export default function MetersPage() {
   const qc = useQueryClient()
   const [revokeTarget, setRevokeTarget] = useState<Meter | null>(null)
+  const [showManualReading, setShowManualReading] = useState(false)
 
   const { filters, setFilter, resetFilters, isRestored } = usePersistentFilters<MeterFilters>(
     'meters',
@@ -512,6 +560,26 @@ export default function MetersPage() {
 
         <div className="mb-8">
           <RegisterForm onSuccess={() => qc.invalidateQueries({ queryKey: ['meters'] })} />
+        </div>
+
+        <div className="mb-8">
+          <button
+            type="button"
+            onClick={() => setShowManualReading((v) => !v)}
+            aria-expanded={showManualReading}
+            aria-controls="manual-reading-section"
+            className="inline-flex items-center gap-2 rounded-md border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-yellow-400 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800"
+          >
+            {showManualReading ? 'Hide manual reading form' : 'Submit manual reading'}
+          </button>
+          {showManualReading && (
+            <div id="manual-reading-section" className="mt-4">
+              <ManualReadingForm
+                meters={meters ?? []}
+                onSuccess={() => qc.invalidateQueries({ queryKey: ['meters'] })}
+              />
+            </div>
+          )}
         </div>
 
         {error && (
@@ -611,7 +679,7 @@ export default function MetersPage() {
             >
               <thead>
                 <tr className="bg-gray-50 dark:bg-gray-800/50">
-                  {['Name', 'Serial number', 'Group', 'Labels', 'Status', 'Actions'].map((h) => (
+                  {['Name', 'Serial number', 'Group', 'Labels', 'Health', 'Status', 'Actions'].map((h) => (
                     <th
                       key={h}
                       scope="col"
@@ -629,10 +697,13 @@ export default function MetersPage() {
               >
                 {isLoading || !isRestored ? (
                   Array.from({ length: 4 }).map((_, i) => (
-                    <TableRowSkeleton key={i} cols={6} />
+                    <TableRowSkeleton key={i} cols={7} />
                   ))
                 ) : filteredMeters && filteredMeters.length > 0 ? (
-                  filteredMeters.map((m) => (
+                  filteredMeters.map((m) => {
+                    const health = getMeterHealth(m)
+                    const healthStyle = HEALTH_STYLES[health.level]
+                    return (
                     <tr
                       key={m.id}
                       className="transition-colors hover:bg-gray-50 dark:hover:bg-gray-800/40"
@@ -664,6 +735,23 @@ export default function MetersPage() {
                       </td>
                       <td className="px-4 py-3">
                         <span
+                          className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium ${healthStyle.badge}`}
+                          aria-label={`Health: ${health.label}`}
+                          title={
+                            m.last_reading_at
+                              ? `Last reading: ${new Date(m.last_reading_at).toLocaleString()}`
+                              : 'No readings received'
+                          }
+                        >
+                          <span
+                            className={`h-2 w-2 rounded-full ${healthStyle.dot}`}
+                            aria-hidden="true"
+                          />
+                          {health.label}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
                           className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${
                             m.active
                               ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400'
@@ -686,11 +774,12 @@ export default function MetersPage() {
                         )}
                       </td>
                     </tr>
-                  ))
+                    )
+                  })
                 ) : (
                   <tr>
                     <td
-                      colSpan={6}
+                      colSpan={7}
                       className="px-4 py-8 text-center text-sm text-gray-500 dark:text-gray-400"
                     >
                       {meters && meters.length > 0

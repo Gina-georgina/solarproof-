@@ -6,6 +6,10 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
 export type CertificateEventType = 'issued' | 'verified' | 'failed' | 'retired';
 
+export type MeterHealthEventType = 'meter_silent';
+
+export type NotificationEventType = CertificateEventType | MeterHealthEventType;
+
 export type NotificationChannel = 'in_app' | 'email' | 'webhook';
 
 export type DeliveryStatus = 'pending' | 'sent' | 'failed';
@@ -25,8 +29,8 @@ export interface NotificationPreferences {
 export interface NotificationRow {
   id: string;
   cooperative_id: string;
-  event_type: CertificateEventType;
-  certificate_id: string;
+  event_type: NotificationEventType;
+  certificate_id: string | null;
   title: string;
   body: string;
   data: Record<string, unknown> | null;
@@ -52,6 +56,16 @@ export interface NotificationDeliveryRow {
 export interface EmitCertificateEventResult {
   notification: NotificationRow | null;
   deliveries: NotificationDeliveryRow[];
+}
+
+export type MeterHealthSeverity = 'amber' | 'red';
+
+export interface MeterSilentNotificationInput {
+  meter_id: string;
+  meter_name?: string | null;
+  last_reading_at?: string | null;
+  interval_minutes: number;
+  severity?: MeterHealthSeverity;
 }
 
 // ---------------------------------------------------------------------------
@@ -171,6 +185,10 @@ const EVENT_TITLES: Record<CertificateEventType, string> = {
   verified: 'Certificate verified',
   failed: 'Certificate verification failed',
   retired: 'Certificate retired',
+};
+
+const METER_EVENT_TITLES: Record<MeterHealthEventType, string> = {
+  meter_silent: 'Meter stopped reporting',
 };
 
 function buildNotificationContent(
@@ -341,6 +359,132 @@ export async function emitCertificateEvent(
 }
 
 // ---------------------------------------------------------------------------
+// createMeterSilentNotification
+// ---------------------------------------------------------------------------
+
+function formatInterval(intervalMinutes: number): string {
+  if (intervalMinutes % 60 === 0) {
+    const hours = intervalMinutes / 60;
+    return `${hours} hour${hours === 1 ? '' : 's'}`;
+  }
+  return `${intervalMinutes} minute${intervalMinutes === 1 ? '' : 's'}`;
+}
+
+/**
+ * Emits a `meter_silent` health event for a meter that has stopped reporting.
+ *
+ * - Inserts an in-app notification row.
+ * - Enqueues an email delivery when the cooperative has email notifications
+ *   enabled with a configured address.
+ *
+ * Reuses the same notification/delivery tables and helpers as certificate
+ * events so the existing delivery worker drains the queue.
+ */
+export async function createMeterSilentNotification(
+  cooperative_id: string,
+  input: MeterSilentNotificationInput,
+): Promise<EmitCertificateEventResult> {
+  const supabase = getClient();
+  const severity: MeterHealthSeverity = input.severity ?? 'red';
+  const meterLabel = input.meter_name || input.meter_id;
+
+  const payload: Record<string, unknown> = {
+    meter_id: input.meter_id,
+    meter_name: input.meter_name ?? null,
+    last_reading_at: input.last_reading_at ?? null,
+    interval_minutes: input.interval_minutes,
+    severity,
+  };
+
+  const title = METER_EVENT_TITLES.meter_silent;
+  const parts: string[] = [
+    `Meter ${meterLabel} has not sent a reading within its expected interval of ${formatInterval(
+      input.interval_minutes,
+    )}.`,
+  ];
+  if (input.last_reading_at) {
+    parts.push(`Last reading: ${input.last_reading_at}.`);
+  }
+  const body = parts.join(' ');
+
+  // 1. Insert in-app notification.
+  const { data: inserted, error: insertError } = await supabase
+    .from('notifications')
+    .insert({
+      cooperative_id,
+      event_type: 'meter_silent',
+      certificate_id: null,
+      title,
+      body,
+      data: payload,
+      read: false,
+    })
+    .select('*')
+    .single<NotificationRow>();
+
+  if (insertError) {
+    throw new Error(
+      `Failed to create meter health notification: ${insertError.message}`,
+    );
+  }
+  const notification = inserted;
+
+  // 2. Load notification preferences to decide on email delivery.
+  const { data: prefs, error: prefsError } = await supabase
+    .from('notification_preferences')
+    .select('*')
+    .eq('cooperative_id', cooperative_id)
+    .maybeSingle<NotificationPreferences>();
+
+  if (prefsError) {
+    throw new Error(
+      `Failed to load notification preferences: ${prefsError.message}`,
+    );
+  }
+
+  const deliveriesToInsert: Array<Record<string, unknown>> = [];
+
+  if (prefs?.email_enabled && prefs.email_address) {
+    deliveriesToInsert.push({
+      notification_id: notification.id,
+      cooperative_id,
+      channel: 'email',
+      status: 'pending',
+      attempts: 0,
+      max_attempts: MAX_ATTEMPTS,
+      next_attempt_at: new Date().toISOString(),
+      last_error: null,
+      payload: {
+        to: prefs.email_address,
+        subject: title,
+        body,
+        data: payload,
+        event_type: 'meter_silent',
+        meter_id: input.meter_id,
+      },
+    });
+  }
+
+  let deliveries: NotificationDeliveryRow[] = [];
+
+  if (deliveriesToInsert.length > 0) {
+    const { data: insertedDeliveries, error: deliveryError } = await supabase
+      .from('notification_deliveries')
+      .insert(deliveriesToInsert)
+      .select('*');
+
+    if (deliveryError) {
+      throw new Error(
+        `Failed to create meter health notification deliveries: ${deliveryError.message}`,
+      );
+    }
+    deliveries = (insertedDeliveries ?? []) as NotificationDeliveryRow[];
+  }
+
+  return { notification, deliveries };
+}
+
+// ---------------------------------------------------------------------------
 // processDelivery
 // ---------------------------------------------------------------------------
 
@@ -459,7 +603,7 @@ export async function processDelivery(
 export interface NotificationHistoryOptions {
   limit?: number;
   offset?: number;
-  eventType?: CertificateEventType;
+  eventType?: NotificationEventType;
   unreadOnly?: boolean;
 }
 
