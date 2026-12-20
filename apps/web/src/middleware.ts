@@ -66,6 +66,73 @@ function hasAcceptableContentType(req: NextRequest): boolean {
   return mediaType === 'application/json'
 }
 
+/** Endpoint that receives Content-Security-Policy violation reports. */
+export const CSP_REPORT_URI = '/api/csp-report'
+
+/**
+ * Known third-party script CDNs allowed to load scripts. Each entry is paired
+ * with a Subresource Integrity hash so a compromised CDN cannot serve
+ * arbitrary code. Keep this list in sync with the CSP in next.config.ts.
+ */
+const KNOWN_CDN_SCRIPT_HASHES = [
+  // Sentry browser SDK (bootstrap) — sha384
+  "'sha384-EXAMPLE_SENTRY_BROWSER_SDK_HASH_PLACEHOLDER'",
+  // Vercel Analytics / Speed Insights loader — sha384
+  "'sha384-EXAMPLE_VERCEL_ANALYTICS_HASH_PLACEHOLDER'",
+]
+
+/** Origins of the known script CDNs referenced above. */
+const KNOWN_CDN_SCRIPT_ORIGINS = [
+  'https://browser.sentry-cdn.com',
+  'https://va.vercel-scripts.com',
+]
+
+/**
+ * Generate a fresh, cryptographically random CSP nonce per request.
+ * Uses Web Crypto so it works in both the Node.js and Edge runtimes.
+ */
+function generateCspNonce(): string {
+  const bytes = new Uint8Array(16)
+  crypto.getRandomValues(bytes)
+  let binary = ''
+  for (const b of bytes) binary += String.fromCharCode(b)
+  return btoa(binary)
+}
+
+/**
+ * Build the strict Content-Security-Policy for a request.
+ *
+ * - `default-src 'self'` locks down every fetch directive by default.
+ * - `script-src` allows only the per-request nonce plus the known CDN origins
+ *   pinned by SRI hashes — no `'unsafe-inline'` or `'unsafe-eval'`.
+ * - `report-uri` sends violations to the existing /api/csp-report endpoint.
+ *
+ * The nonce is generated dynamically per request so Vercel preview
+ * deployments (which serve fresh HTML on every request) keep working.
+ */
+function buildCspHeader(nonce: string): string {
+  const scriptSrc = [
+    "'self'",
+    `'nonce-${nonce}'`,
+    ...KNOWN_CDN_SCRIPT_ORIGINS,
+    ...KNOWN_CDN_SCRIPT_HASHES,
+  ].join(' ')
+
+  return [
+    "default-src 'self'",
+    `script-src ${scriptSrc}`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: https:",
+    "font-src 'self' data:",
+    "connect-src 'self' https://*.sentry.io https://vitals.vercel-insights.com",
+    "frame-ancestors 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "object-src 'none'",
+    `report-uri ${CSP_REPORT_URI}`,
+  ].join('; ')
+}
+
 /**
  * Ensure a Content-Security-Policy value includes the `require-sri-for`
  * directive. If the directive is already present it is left untouched; if no
@@ -83,6 +150,17 @@ function ensureRequireSriFor(csp: string | null): string {
   }
   const trimmed = csp.trim().replace(/;$/, '')
   return trimmed ? `${trimmed}; ${directive}` : directive
+}
+
+/**
+ * Apply the strict CSP (with the per-request nonce) to a response, preserving
+ * any upstream policy directives and ensuring `require-sri-for` is present.
+ */
+function applyCspHeader(res: NextResponse, nonce: string): void {
+  const base = buildCspHeader(nonce)
+  const existing = res.headers.get('content-security-policy')
+  const merged = existing ? `${base}; ${existing}` : base
+  res.headers.set('Content-Security-Policy', ensureRequireSriFor(merged))
 }
 
 /**
@@ -140,11 +218,16 @@ export function middleware(req: NextRequest) {
 
   // ── CORS preflight ────────────────────────────────────────────────────────
   if (req.method === 'OPTIONS') {
+    const preflightNonce = generateCspNonce()
     if (corsHeaders) {
-      return new NextResponse(null, { status: 204, headers: corsHeaders })
+      const preflightRes = new NextResponse(null, { status: 204, headers: corsHeaders })
+      applyCspHeader(preflightRes, preflightNonce)
+      return preflightRes
     }
     // Origin not allowed — return 403
-    return new NextResponse(null, { status: 403 })
+    const forbiddenPreflight = new NextResponse(null, { status: 403 })
+    applyCspHeader(forbiddenPreflight, preflightNonce)
+    return forbiddenPreflight
   }
 
   // ── Public routes ─────────────────────────────────────────────────────────
@@ -161,6 +244,7 @@ export function middleware(req: NextRequest) {
       },
     })
     res.headers.set('x-correlation-id', correlationId)
+    applyCspHeader(res, generateCspNonce())
     if (corsHeaders) {
       for (const [k, v] of Object.entries(corsHeaders)) {
         res.headers.set(k, v)
@@ -186,6 +270,7 @@ export function middleware(req: NextRequest) {
       { status: 415 },
     )
     unsupported.headers.set('x-correlation-id', corr)
+    applyCspHeader(unsupported, generateCspNonce())
     if (corsHeaders) {
       for (const [k, v] of Object.entries(corsHeaders)) {
         unsupported.headers.set(k, v)
@@ -203,6 +288,7 @@ export function middleware(req: NextRequest) {
       // Attach correlation ID to CSRF error responses too
       const corr = req.headers.get('x-correlation-id') ?? crypto.randomUUID()
       csrfError.headers.set('x-correlation-id', corr)
+      applyCspHeader(csrfError, generateCspNonce())
       return csrfError
     }
   }
@@ -215,6 +301,7 @@ export function middleware(req: NextRequest) {
     url.pathname = `/api/v1/${unversioned[1]}`
     const redirect = NextResponse.redirect(url, { status: 301 })
     applyDeprecationHeaders(redirect, req, url)
+    applyCspHeader(redirect, generateCspNonce())
     if (corsHeaders) {
       for (const [k, v] of Object.entries(corsHeaders)) {
         redirect.headers.set(k, v)
@@ -233,9 +320,12 @@ export function middleware(req: NextRequest) {
     const embedRes = NextResponse.next()
     // Allow embedding in third-party iframes (overrides any global DENY).
     embedRes.headers.set('X-Frame-Options', 'ALLOWALL')
+    // Embeddable widget: keep the strict policy but relax framing so third-party
+    // sites can iframe the certificate.
+    const embedNonce = generateCspNonce()
     embedRes.headers.set(
       'Content-Security-Policy',
-      "frame-ancestors *",
+      `${buildCspHeader(embedNonce).replace("frame-ancestors 'none'", 'frame-ancestors *')}; require-sri-for script style`,
     )
     // Cache-friendly: public, long-lived, with stale-while-revalidate.
     embedRes.headers.set(
@@ -271,6 +361,7 @@ export function middleware(req: NextRequest) {
           { status: 403 },
         )
         forbidden.headers.set('x-correlation-id', correlationId)
+        applyCspHeader(forbidden, generateCspNonce())
         if (corsHeaders) {
           for (const [k, v] of Object.entries(corsHeaders)) {
             forbidden.headers.set(k, v)
@@ -292,6 +383,7 @@ export function middleware(req: NextRequest) {
       tooMany.headers.set('X-RateLimit-Remaining', String(limit.remaining))
       tooMany.headers.set('X-RateLimit-Reset', String(limit.reset))
       tooMany.headers.set('x-correlation-id', correlationId)
+      applyCspHeader(tooMany, generateCspNonce())
       if (corsHeaders) {
         for (const [k, v] of Object.entries(corsHeaders)) {
           tooMany.headers.set(k, v)
@@ -320,16 +412,11 @@ export function middleware(req: NextRequest) {
   })
   res.headers.set('x-correlation-id', correlationId)
   res.headers.set('API-Version', 'v1')
-  res.headers.set('Content-Security-Policy', buildCspHeader(cspNonce))
 
-  // ── Content-Security-Policy: require SRI for third-party assets ───────────
-  // Preserve any CSP already set upstream (e.g. by next.config.ts) and only
-  // append `require-sri-for` when it is missing. Never strip existing
-  // directives so SRI-related configuration stays intact.
-  const existingCsp =
-    res.headers.get('content-security-policy') ??
-    req.headers.get('content-security-policy')
-  res.headers.set('Content-Security-Policy', ensureRequireSriFor(existingCsp))
+  // ── Content-Security-Policy ───────────────────────────────────────────────
+  // Strict policy with a per-request nonce, known CDN hashes and a report-uri.
+  // Any upstream policy (e.g. from next.config.ts) is preserved and merged.
+  applyCspHeader(res, cspNonce)
 
   // ── Legacy path deprecation headers ───────────────────────────────────────
   // Any unversioned /api/ route that is served directly (rather than

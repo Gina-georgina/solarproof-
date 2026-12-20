@@ -616,3 +616,110 @@ describe('integration: input validation rejects malformed payloads', () => {
     expect(res.status).toBe(400)
   })
 })
+
+// ---------------------------------------------------------------------------
+// 5. Ed25519 signature verification path (issue #901)
+// ---------------------------------------------------------------------------
+
+/** Flip a single bit in a hex-encoded signature. */
+function flipOneBit(hex: string): string {
+  const bytes = Buffer.from(hex, 'hex')
+  bytes[0] ^= 0x01
+  return bytes.toString('hex')
+}
+
+describe('integration: Ed25519 signature verification path', () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  it('test_valid_signed_reading_returns_202', async () => {
+    const { privKey, pubKeyHex } = await makeKeypair()
+    mockDatabase(pubKeyHex)
+
+    const body = await makeSignedBody(privKey)
+    const res = await POST(makeRequest(body))
+
+    expect(res.status).toBe(202)
+    const json = await res.json()
+    expect(json.reading_id).toBeDefined()
+    expect(json.job_id).toBeDefined()
+  })
+
+  it('test_single_bit_flipped_signature_returns_401', async () => {
+    const { privKey, pubKeyHex } = await makeKeypair()
+    mockDatabase(pubKeyHex)
+
+    const body = await makeSignedBody(privKey)
+    body.signature_hex = flipOneBit(body.signature_hex)
+
+    const res = await POST(makeRequest(body))
+
+    expect(res.status).toBe(401)
+    const json = await res.json()
+    expect(json.error).toMatch(/invalid meter signature/i)
+    expect(enqueue).not.toHaveBeenCalled()
+  })
+
+  it('test_replayed_nonce_returns_409', async () => {
+    const { privKey, pubKeyHex } = await makeKeypair()
+    const existingNonce = {
+      response: { reading_id: 'reading-replay-001', job_id: 'job-replay-001' },
+      created_at: new Date().toISOString(),
+    }
+
+    vi.mocked(createServiceClient).mockReturnValue({
+      from: vi.fn((table: string) => {
+        if (table === 'meters') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                eq: vi.fn().mockReturnValue({
+                  single: vi.fn().mockResolvedValue({
+                    data: {
+                      id: METER_ID,
+                      pubkey_hex: pubKeyHex,
+                      cooperative_id: 'coop-1',
+                      api_key: API_KEY,
+                      cooperatives: { admin_address: COOPERATIVE_ADMIN },
+                    },
+                    error: null,
+                  }),
+                }),
+              }),
+            }),
+          }
+        }
+        if (table === 'idempotency_keys') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                single: vi.fn().mockResolvedValue({ data: existingNonce }),
+              }),
+            }),
+            delete: vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({}) }),
+          }
+        }
+        return {}
+      }),
+    } as ReturnType<typeof createServiceClient>)
+
+    const body = await makeSignedBody(privKey, { nonce: 'nonce-replayed-901' })
+    const res = await POST(makeRequest(body))
+
+    expect(res.status).toBe(409)
+    expect(enqueue).not.toHaveBeenCalled()
+  })
+
+  it('test_stale_timestamp_over_five_minutes_returns_400', async () => {
+    const { privKey, pubKeyHex } = await makeKeypair()
+    mockDatabase(pubKeyHex)
+
+    const staleTimestamp = Math.floor(Date.now() / 1000) - 6 * 60 // 6 min ago
+    const body = await makeSignedBody(privKey, { timestamp: staleTimestamp })
+    const res = await POST(makeRequest(body))
+
+    expect(res.status).toBe(400)
+    const json = await res.json()
+    expect(json.error).toMatch(/too old/i)
+    expect(enqueue).not.toHaveBeenCalled()
+  })
+})

@@ -252,6 +252,115 @@ fn tally_vote_counts_preserved_after_execution() {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #900: governance tally edge cases
+// ---------------------------------------------------------------------------
+
+/// Tally with zero voters returns 0 for / 0 against / 0 abstain.
+#[test]
+fn tally_zero_voters_returns_zero_counts() {
+    let (env, _admin, client) = setup();
+    let proposer = soroban_sdk::Address::generate(&env);
+
+    let pid = client.propose(&proposer, &s(&env, "No voters"), &s(&env, "Desc"));
+
+    // No votes are cast at all.
+    env.ledger()
+        .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    client.finalize(&pid);
+
+    let proposal = client.get_proposal(&pid).unwrap();
+    assert_eq!(proposal.yes_votes, 0, "expected 0 yes votes");
+    assert_eq!(proposal.no_votes, 0, "expected 0 no votes");
+    // With no votes, the proposal must not pass.
+    assert_eq!(
+        proposal.status,
+        ProposalStatus::Rejected,
+        "a proposal with zero voters should be rejected"
+    );
+}
+
+/// Tally with a single voter reflects that single vote correctly.
+#[test]
+fn tally_single_voter_reflects_vote() {
+    let (env, _admin, client) = setup();
+    let proposer = soroban_sdk::Address::generate(&env);
+
+    let pid = client.propose(&proposer, &s(&env, "Single voter"), &s(&env, "Desc"));
+    client.vote(&soroban_sdk::Address::generate(&env), &pid, &true);
+
+    env.ledger()
+        .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    client.finalize(&pid);
+
+    let proposal = client.get_proposal(&pid).unwrap();
+    assert_eq!(proposal.yes_votes, 1, "expected 1 yes vote");
+    assert_eq!(proposal.no_votes, 0, "expected 0 no votes");
+    // 1/1 = 100% yes > 51% threshold → Passed
+    assert_eq!(
+        proposal.status,
+        ProposalStatus::Passed,
+        "a single yes vote should pass with a 51% threshold"
+    );
+}
+
+/// Tie-breaking is deterministic: an exact tie (equal yes and no votes) always
+/// fails, i.e. the proposal is Rejected.  This documents the tie-breaking rule
+/// so it cannot change silently.
+#[test]
+fn tally_exact_tie_is_deterministic_and_fails() {
+    let (env, _admin, client) = setup();
+    let proposer = soroban_sdk::Address::generate(&env);
+
+    let pid = client.propose(&proposer, &s(&env, "Exact tie"), &s(&env, "Desc"));
+
+    // 1 yes, 1 no — exact tie.
+    client.vote(&soroban_sdk::Address::generate(&env), &pid, &true);
+    client.vote(&soroban_sdk::Address::generate(&env), &pid, &false);
+
+    env.ledger()
+        .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    client.finalize(&pid);
+
+    let proposal = client.get_proposal(&pid).unwrap();
+    assert_eq!(proposal.yes_votes, 1);
+    assert_eq!(proposal.no_votes, 1);
+    // Documented rule: exact tie → proposal fails (Rejected).
+    assert_eq!(
+        proposal.status,
+        ProposalStatus::Rejected,
+        "an exact tie must deterministically fail"
+    );
+}
+
+/// A vote arriving exactly at the deadline ledger timestamp is handled
+/// correctly (the voting window is inclusive of the deadline).
+#[test]
+fn tally_vote_at_exact_deadline_is_handled() {
+    let (env, _admin, client) = setup();
+    let proposer = soroban_sdk::Address::generate(&env);
+
+    let pid = client.propose(&proposer, &s(&env, "Deadline vote"), &s(&env, "Desc"));
+    let proposal = client.get_proposal(&pid).unwrap();
+    let deadline = proposal.end_ledger;
+
+    // Move the ledger to exactly the deadline timestamp and cast a vote.
+    env.ledger().with_mut(|l| l.sequence_number = deadline);
+    client.vote(&soroban_sdk::Address::generate(&env), &pid, &true);
+
+    // Advance past the deadline and finalize.
+    env.ledger()
+        .with_mut(|l| l.sequence_number = deadline + 1);
+    client.finalize(&pid);
+
+    let proposal = client.get_proposal(&pid).unwrap();
+    assert_eq!(
+        proposal.yes_votes, 1,
+        "a vote cast exactly at the deadline should be counted"
+    );
+    assert_eq!(proposal.no_votes, 0);
+}
+
+// ---------------------------------------------------------------------------
 // Issue #750: vote-weight overflow property test
 //
 // For any sequence of weighted votes, yes_weight + no_weight must never
