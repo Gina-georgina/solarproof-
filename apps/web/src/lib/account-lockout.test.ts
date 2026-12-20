@@ -25,6 +25,15 @@ import {
   WINDOW_SECONDS,
 } from '@/lib/account-lockout'
 
+import {
+  isIpBanned,
+  recordUnauthorizedAttempt,
+  unbanIp,
+  IP_BAN_THRESHOLD,
+  IP_BAN_SECONDS,
+  IP_BAN_WINDOW_SECONDS,
+} from '@/lib/ip-ban'
+
 describe('account-lockout', () => {
   beforeEach(() => vi.clearAllMocks())
 
@@ -183,5 +192,77 @@ describe('account-lockout', () => {
   it('does not block login when Redis is unavailable (isAccountLocked)', async () => {
     mockRedis.exists.mockRejectedValue(new Error('Redis connection refused'))
     await expect(isAccountLocked('user@example.com')).resolves.toBe(false)
+  })
+})
+
+describe('ip-ban', () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  // ── recordUnauthorizedAttempt ─────────────────────────────────────────────
+
+  it('sets the 10-minute window TTL only on the first increment', async () => {
+    mockRedis.incr.mockResolvedValueOnce(1)
+    await recordUnauthorizedAttempt('203.0.113.10')
+    expect(mockRedis.expire).toHaveBeenCalledWith(
+      'ip_401:203.0.113.10',
+      IP_BAN_WINDOW_SECONDS
+    )
+
+    mockRedis.expire.mockClear()
+    mockRedis.incr.mockResolvedValueOnce(2)
+    await recordUnauthorizedAttempt('203.0.113.10')
+    expect(mockRedis.expire).not.toHaveBeenCalled()
+  })
+
+  it('does not ban an IP after 49 unauthorized responses', async () => {
+    mockRedis.incr.mockResolvedValue(IP_BAN_THRESHOLD - 1)
+    const justBanned = await recordUnauthorizedAttempt('203.0.113.10')
+    expect(justBanned).toBe(false)
+    expect(mockRedis.set).not.toHaveBeenCalled()
+  })
+
+  it('bans the IP on the 50th unauthorized response with a 1-hour TTL', async () => {
+    mockRedis.incr.mockResolvedValue(IP_BAN_THRESHOLD)
+    const justBanned = await recordUnauthorizedAttempt('203.0.113.10')
+    expect(justBanned).toBe(true)
+    expect(mockRedis.set).toHaveBeenCalledWith(
+      'ip:ban:203.0.113.10',
+      '1',
+      'EX',
+      IP_BAN_SECONDS
+    )
+  })
+
+  // ── isIpBanned ────────────────────────────────────────────────────────────
+
+  it('returns true while the ban key exists', async () => {
+    mockRedis.exists.mockResolvedValue(1)
+    expect(await isIpBanned('203.0.113.10')).toBe(true)
+    expect(mockRedis.exists).toHaveBeenCalledWith('ip:ban:203.0.113.10')
+  })
+
+  it('returns false after the ban expires (key missing)', async () => {
+    mockRedis.exists.mockResolvedValue(0)
+    expect(await isIpBanned('203.0.113.10')).toBe(false)
+  })
+
+  // ── unbanIp ───────────────────────────────────────────────────────────────
+
+  it('deletes the ban key when unbanned manually', async () => {
+    mockRedis.del.mockResolvedValue(1)
+    await unbanIp('203.0.113.10')
+    expect(mockRedis.del).toHaveBeenCalledWith('ip:ban:203.0.113.10')
+  })
+
+  // ── fail-open behavior ────────────────────────────────────────────────────
+
+  it('does not block requests when Redis is unavailable (isIpBanned)', async () => {
+    mockRedis.exists.mockRejectedValue(new Error('Redis connection refused'))
+    await expect(isIpBanned('203.0.113.10')).resolves.toBe(false)
+  })
+
+  it('does not throw when Redis is unavailable (recordUnauthorizedAttempt)', async () => {
+    mockRedis.incr.mockRejectedValue(new Error('Redis connection refused'))
+    await expect(recordUnauthorizedAttempt('203.0.113.10')).resolves.toBe(false)
   })
 })

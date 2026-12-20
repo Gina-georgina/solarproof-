@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getCorsHeaders } from '@/lib/cors'
 import { checkCsrf } from '@/lib/csrf'
+import { isIpBanned } from '@/lib/rate-limit'
 
 export const SUPPORTED_LOCALES = ['en', 'es', 'fr', 'de', 'pt', 'pt-BR', 'ar'] as const
 export type Locale = typeof SUPPORTED_LOCALES[number]
@@ -167,6 +168,37 @@ export function middleware(req: NextRequest) {
       }
     }
     return res
+  }
+
+  // ── IP ban enforcement ────────────────────────────────────────────────────
+  // Repeated 401 responses from a single IP (credential stuffing) trigger an
+  // automatic IP-level ban. Banned IPs receive 403 on every API route until
+  // the ban expires. The ban management endpoint and health checks are exempt
+  // so admins can always unban and probes keep working.
+  if (
+    pathname.startsWith('/api/') &&
+    !pathname.startsWith('/api/admin/bans') &&
+    !pathname.startsWith('/api/health') &&
+    !pathname.startsWith('/api/v1/health')
+  ) {
+    const clientIp = getClientIp(req)
+    const ban = isIpBanned(clientIp)
+    if (ban) {
+      const corr = req.headers.get('x-correlation-id') ?? crypto.randomUUID()
+      const retryAfter = Math.max(0, Math.ceil((ban.expiresAt - Date.now()) / 1000))
+      const banned = NextResponse.json(
+        { error: 'Forbidden', message: 'IP address is temporarily banned' },
+        { status: 403 },
+      )
+      banned.headers.set('Retry-After', String(retryAfter))
+      banned.headers.set('x-correlation-id', corr)
+      if (corsHeaders) {
+        for (const [k, v] of Object.entries(corsHeaders)) {
+          banned.headers.set(k, v)
+        }
+      }
+      return banned
+    }
   }
 
   // ── Content-Type validation ──────────────────────────────────────────────

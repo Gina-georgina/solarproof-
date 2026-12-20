@@ -96,6 +96,20 @@ export const env = createEnv({
       .regex(/^0x[a-fA-F0-9]{40}$/, 'Must be a valid EVM address')
       .optional(),
     EVM_CHAIN_ID: z.string().optional(),
+    // Expected TLS certificate fingerprint (SHA-256 hex, colons optional) for the
+    // Stellar RPC endpoint. When set, RPC connections are pinned to this cert.
+    STELLAR_RPC_TLS_FINGERPRINT: z
+      .string()
+      .regex(
+        /^([0-9a-fA-F]{2}:){31}[0-9a-fA-F]{2}$|^[0-9a-fA-F]{64}$/,
+        'Must be a SHA-256 hex fingerprint (64 hex chars, colons optional)',
+      )
+      .optional(),
+    // Development escape hatch: set to 'true' to bypass RPC certificate pinning.
+    SKIP_RPC_PINNING: z
+      .enum(['true', 'false'])
+      .default('false')
+      .transform((v) => v === 'true'),
   },
   client: {
     NEXT_PUBLIC_SUPABASE_URL: z.string().url(),
@@ -133,6 +147,8 @@ export const env = createEnv({
     EVM_PRIVATE_KEY: process.env.EVM_PRIVATE_KEY,
     EVM_CERTIFICATE_NFT_ADDRESS: process.env.EVM_CERTIFICATE_NFT_ADDRESS,
     EVM_CHAIN_ID: process.env.EVM_CHAIN_ID,
+    STELLAR_RPC_TLS_FINGERPRINT: process.env.STELLAR_RPC_TLS_FINGERPRINT,
+    SKIP_RPC_PINNING: process.env.SKIP_RPC_PINNING,
   },
 })
 

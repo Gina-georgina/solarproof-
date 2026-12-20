@@ -11,6 +11,7 @@ import {
 } from '@/lib/account-lockout'
 import { sendLockoutEmail } from '@/lib/email'
 import { hashRefreshToken, storeRefreshToken } from '@/lib/refresh-token-store'
+import { recordUnauthorizedAttempt } from '@/lib/ip-ban'
 
 const LoginSchema = z.object({
   email: z.string().trim().email(),
@@ -72,6 +73,19 @@ export async function POST(req: NextRequest) {
       sendLockoutEmail(email).catch((err: unknown) =>
         console.error('[lockout] email send failed', err)
       )
+    }
+    // Feed the IP-level ban counter (issue #863). Uses the same IP extraction
+    // as middleware: first entry of x-forwarded-for, falling back to x-real-ip.
+    const clientIp =
+      req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+      req.headers.get('x-real-ip')?.trim() ||
+      null
+    if (clientIp) {
+      try {
+        await recordUnauthorizedAttempt(clientIp)
+      } catch (err) {
+        console.error('[ip-ban] failed to record unauthorized attempt', err)
+      }
     }
     return NextResponse.json({ error: 'Invalid credentials' }, { status: 401 })
   }

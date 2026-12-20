@@ -3,8 +3,10 @@ import * as SorobanRpc from '@stellar/stellar-sdk/rpc'
 import { kwhToStroops, amountToScVal, addressToScVal, bytesToScVal } from '@solarproof/stellar'
 import { env } from '@/env'
 import { createHash } from 'crypto'
+import { connect as tlsConnect } from 'tls'
 import { logger } from '@/lib/logger'
 import { AppError, ErrorCategory } from '@/lib/errors'
+import * as Sentry from '@sentry/nextjs'
 
 const NETWORK_PASSPHRASE = Networks.TESTNET
 const RPC_TIMEOUT_MS = parseInt(process.env.STELLAR_RPC_TIMEOUT_MS ?? '10000', 10)
@@ -42,6 +44,95 @@ export class CircuitOpenError extends Error {
     this.name = 'CircuitOpenError'
     this.retryAfter = retryAfter
   }
+}
+
+export class PinningError extends Error {
+  readonly expected: string
+  readonly actual: string
+  constructor(expected: string, actual: string) {
+    super(`Stellar RPC TLS certificate fingerprint mismatch (expected ${expected}, got ${actual})`)
+    this.name = 'PinningError'
+    this.expected = expected
+    this.actual = actual
+  }
+}
+
+// ---------------------------------------------------------------------------
+// TLS certificate pinning for the Stellar RPC endpoint
+// ---------------------------------------------------------------------------
+const PINNED_FINGERPRINT = (process.env.STELLAR_RPC_TLS_FINGERPRINT ?? '').trim().toLowerCase().replace(/:/g, '')
+const SKIP_RPC_PINNING = process.env.SKIP_RPC_PINNING === 'true'
+const PIN_VERIFY_TIMEOUT_MS = parseInt(process.env.STELLAR_RPC_PIN_TIMEOUT_MS ?? '5000', 10)
+
+let pinVerified = false
+let pinVerification: Promise<void> | null = null
+
+function normalizeFingerprint(fp: string): string {
+  return fp.trim().toLowerCase().replace(/:/g, '')
+}
+
+/**
+ * Fetch the SHA-256 fingerprint of the TLS certificate presented by the
+ * configured Stellar RPC endpoint.
+ */
+function fetchPeerFingerprint(host: string, port: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = tlsConnect(
+      { host, port, servername: host, rejectUnauthorized: true, timeout: PIN_VERIFY_TIMEOUT_MS },
+      () => {
+        const cert = socket.getPeerCertificate()
+        socket.end()
+        if (!cert || !cert.fingerprint256) {
+          reject(new Error('Stellar RPC endpoint did not present a TLS certificate'))
+          return
+        }
+        resolve(normalizeFingerprint(cert.fingerprint256))
+      }
+    )
+    socket.on('timeout', () => {
+      socket.destroy()
+      reject(new Error('Timed out fetching Stellar RPC TLS certificate'))
+    })
+    socket.on('error', (err) => reject(err))
+  })
+}
+
+/**
+ * Verify the Stellar RPC endpoint's TLS certificate fingerprint against
+ * STELLAR_RPC_TLS_FINGERPRINT. Result is cached for the process lifetime.
+ *
+ * Pinning is skipped when SKIP_RPC_PINNING=true (development only) or when no
+ * fingerprint is configured.
+ */
+async function ensureRpcPinned(): Promise<void> {
+  if (SKIP_RPC_PINNING) {
+    logger.warn('stellar.rpc.pinning.disabled', { reason: 'SKIP_RPC_PINNING=true' })
+    return
+  }
+  if (!PINNED_FINGERPRINT) {
+    logger.warn('stellar.rpc.pinning.disabled', { reason: 'STELLAR_RPC_TLS_FINGERPRINT not set' })
+    return
+  }
+  if (pinVerified) return
+  if (!pinVerification) {
+    pinVerification = (async () => {
+      const url = new URL(env.NEXT_PUBLIC_STELLAR_RPC_URL)
+      const host = url.hostname
+      const port = url.port ? parseInt(url.port, 10) : 443
+      const actual = await fetchPeerFingerprint(host, port)
+      if (actual !== PINNED_FINGERPRINT) {
+        const err = new PinningError(PINNED_FINGERPRINT, actual)
+        logger.error('stellar.rpc.pinning.mismatch', { host, expected: PINNED_FINGERPRINT, actual })
+        Sentry.captureException(err, { level: 'fatal', tags: { component: 'stellar-rpc-pinning' } })
+        throw err
+      }
+      pinVerified = true
+      logger.info('stellar.rpc.pinning.verified', { host })
+    })().finally(() => {
+      pinVerification = null
+    })
+  }
+  await pinVerification
 }
 
 function checkCircuit(correlationId: string) {
@@ -112,6 +203,7 @@ async function withTimeout<T>(promise: Promise<T>, correlationId: string): Promi
  */
 async function rpcCall<T>(fn: () => Promise<T>, correlationId: string): Promise<T> {
   checkCircuit(correlationId)
+  await ensureRpcPinned()
 
   let attempt = 0
   while (true) {
@@ -145,6 +237,62 @@ async function rpcCall<T>(fn: () => Promise<T>, correlationId: string): Promise<
 /** Return a Soroban RPC server pointed at the configured testnet endpoint. */
 function getServer() {
   return new SorobanRpc.Server(env.NEXT_PUBLIC_STELLAR_RPC_URL)
+}
+
+/**
+ * Check whether a reading hash is anchored in the `audit_registry` contract.
+ *
+ * Simulates a read-only call to `audit_registry.is_anchored(reading_hash)`.
+ *
+ * @param readingHash - 32-byte SHA-256 digest of the canonical reading.
+ * @param correlationId - Optional trace ID for logs and error messages.
+ * @returns `true` if the hash is anchored on-chain, `false` otherwise.
+ * @throws {AppError} STELLAR_CIRCUIT / STELLAR_TIMEOUT / STELLAR_RPC on failure.
+ */
+export async function isAnchored(
+  readingHash: Buffer,
+  correlationId = crypto.randomUUID()
+): Promise<boolean> {
+  if (readingHash.length !== 32) {
+    throw new AppError(
+      ErrorCategory.STELLAR_RPC,
+      `readingHash must be 32 bytes, got ${readingHash.length}`,
+      { correlationId }
+    )
+  }
+
+  const server = getServer()
+  const contract = new Contract(env.NEXT_PUBLIC_AUDIT_REGISTRY_ID)
+  const sourceKey = Keypair.random().publicKey()
+
+  const tx = new TransactionBuilder(
+    new (await import('@stellar/stellar-sdk')).Account(sourceKey, '0'),
+    { fee: BASE_FEE, networkPassphrase: NETWORK_PASSPHRASE }
+  )
+    .addOperation(contract.call('is_anchored', bytesToScVal(readingHash)))
+    .setTimeout(30)
+    .build()
+
+  const sim = await rpcCall(() => server.simulateTransaction(tx), correlationId)
+
+  if (SorobanRpc.Api.isSimulationError(sim)) {
+    throw new AppError(
+      ErrorCategory.STELLAR_RPC,
+      `is_anchored simulation failed: ${sim.error}`,
+      { correlationId }
+    )
+  }
+
+  const retval = (sim as SorobanRpc.Api.SimulateTransactionSuccessResponse).result?.retval
+  if (!retval) {
+    throw new AppError(
+      ErrorCategory.STELLAR_RPC,
+      'is_anchored simulation returned no value',
+      { correlationId }
+    )
+  }
+
+  return retval.b()
 }
 
 async function submitTx(
