@@ -4,6 +4,8 @@
  * Abuse protection rules (documented):
  *   POST /api/readings — 10 requests / 60 s per IP
  *   GET  /api/verify   — 30 requests / 60 s per IP
+ *   POST /api/auth/refresh — 10 requests / 15 min per IP
+ *   POST /api/auth/refresh — 20 requests / 60 min per refresh token
  *
  * In production, replace the in-memory store with an edge KV store
  * (e.g. Upstash Redis / Vercel KV) so limits are enforced across all
@@ -61,6 +63,39 @@ export function checkUnverifiedVerifyRateLimit(ip: string): RateLimitResult {
     `ip:verify:unverified:${ip}`,
     VERIFY_UNVERIFIED_RATE_LIMIT.limit,
     VERIFY_UNVERIFIED_RATE_LIMIT.windowMs,
+  )
+}
+
+/** Refresh endpoint policy per IP: 10 refresh attempts / 15 min per IP. */
+export const REFRESH_IP_RATE_LIMIT = {
+  limit: 10,
+  windowMs: 15 * 60_000,
+} as const
+
+/** Refresh endpoint policy per refresh token: 20 refresh attempts / 60 min per token. */
+export const REFRESH_TOKEN_RATE_LIMIT = {
+  limit: 20,
+  windowMs: 60 * 60_000,
+} as const
+
+/**
+ * Rate-limit helper for the auth refresh endpoint, keyed by client IP.
+ * Uses the key `ip:refresh:<ip>` so it never collides with other routes.
+ */
+export function checkRefreshIpRateLimit(ip: string): RateLimitResult {
+  return checkRateLimit(`ip:refresh:${ip}`, REFRESH_IP_RATE_LIMIT.limit, REFRESH_IP_RATE_LIMIT.windowMs)
+}
+
+/**
+ * Rate-limit helper for the auth refresh endpoint, keyed by a hash of the
+ * presented refresh token (never the raw token). Uses the key
+ * `token:refresh:<hash>` so it never collides with the IP-scoped bucket.
+ */
+export function checkRefreshTokenRateLimit(tokenHash: string): RateLimitResult {
+  return checkRateLimit(
+    `token:refresh:${tokenHash}`,
+    REFRESH_TOKEN_RATE_LIMIT.limit,
+    REFRESH_TOKEN_RATE_LIMIT.windowMs,
   )
 }
 
