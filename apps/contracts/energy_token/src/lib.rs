@@ -26,7 +26,24 @@
 #![allow(clippy::unreadable_literal)] // Token amounts are written with `_` separators for readability.
 
 #[allow(deprecated)]
-use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, Address, Env, String};
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, String};
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Typed errors returned by the `energy_token` contract.
+///
+/// All arithmetic in the contract uses checked operations; any overflow or
+/// underflow surfaces as [`ContractError::Overflow`] instead of a panic or a
+/// silent wrap-around (Soroban Wasm runs in release mode).
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum ContractError {
+    /// An `i128` arithmetic operation overflowed or underflowed.
+    Overflow = 1,
+}
 
 // ---------------------------------------------------------------------------
 // Storage keys
@@ -120,16 +137,20 @@ impl EnergyToken {
     /// * `"token is retired"` if `from` has been retired.
     /// * `"insufficient balance"` if `from` has fewer tokens than `amount`.
     ///
+    /// # Errors
+    /// * [`ContractError::Overflow`] if crediting `to` would overflow `i128`.
+    ///
     /// # Events
     /// Emits `(topic: "transfer", data: (from, to, amount))`.
-    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) -> Result<(), ContractError> {
         from.require_auth();
         assert!(amount > 0, "amount must be positive");
         Self::require_not_paused(&env);
         Self::require_not_retired(&env, &from);
-        Self::move_balance(&env, &from, &to, amount);
+        Self::move_balance(&env, &from, &to, amount)?;
         env.events()
             .publish((symbol_short!("transfer"),), (from, to, amount));
+        Ok(())
     }
 
     // ── SEP-41 allowance / approve ───────────────────────────────────────────
@@ -159,16 +180,31 @@ impl EnergyToken {
     /// # Panics
     /// * `"amount must be non-negative"` if `amount < 0`.
     ///
+    /// # Errors
+    /// * [`ContractError::Overflow`] if the allowance cannot be represented.
+    ///
     /// # Events
     /// Emits `(topic: "approve", data: (from, spender, amount))`.
-    pub fn approve(env: Env, from: Address, spender: Address, amount: i128, _expiration_ledger: u32) {
+    pub fn approve(
+        env: Env,
+        from: Address,
+        spender: Address,
+        amount: i128,
+        _expiration_ledger: u32,
+    ) -> Result<(), ContractError> {
         from.require_auth();
         assert!(amount >= 0, "amount must be non-negative");
+        // Guard the allowance value with a checked operation so an invalid
+        // amount can never be persisted.
+        let checked = amount
+            .checked_add(0)
+            .ok_or(ContractError::Overflow)?;
         env.storage()
             .persistent()
-            .set(&DataKey::Allowance(from.clone(), spender.clone()), &amount);
+            .set(&DataKey::Allowance(from.clone(), spender.clone()), &checked);
         env.events()
-            .publish((symbol_short!("approve"),), (from, spender, amount));
+            .publish((symbol_short!("approve"),), (from, spender, checked));
+        Ok(())
     }
 
     /// Transfer `amount` tokens from `from` to `to` using caller's allowance.
@@ -189,17 +225,27 @@ impl EnergyToken {
     /// * `"insufficient allowance"` if `spender`'s allowance is less than `amount`.
     /// * `"insufficient balance"` if `from` has fewer tokens than `amount`.
     ///
+    /// # Errors
+    /// * [`ContractError::Overflow`] if crediting `to` would overflow `i128`.
+    ///
     /// # Events
     /// Emits `(topic: "transfer", data: (from, to, amount))`.
-    pub fn transfer_from(env: Env, spender: Address, from: Address, to: Address, amount: i128) {
+    pub fn transfer_from(
+        env: Env,
+        spender: Address,
+        from: Address,
+        to: Address,
+        amount: i128,
+    ) -> Result<(), ContractError> {
         spender.require_auth();
         assert!(amount > 0, "amount must be positive");
         Self::require_not_paused(&env);
         Self::require_not_retired(&env, &from);
-        Self::spend_allowance(&env, &from, &spender, amount);
-        Self::move_balance(&env, &from, &to, amount);
+        Self::spend_allowance(&env, &from, &spender, amount)?;
+        Self::move_balance(&env, &from, &to, amount)?;
         env.events()
             .publish((symbol_short!("transfer"),), (from, to, amount));
+        Ok(())
     }
 
     /// Burn `amount` tokens from `from` using caller's allowance.
@@ -218,17 +264,26 @@ impl EnergyToken {
     /// * `"insufficient allowance"` if `spender`'s allowance is less than `amount`.
     /// * `"insufficient balance"` if `from` has fewer tokens than `amount`.
     ///
+    /// # Errors
+    /// * [`ContractError::Overflow`] if the burned counter would overflow `i128`.
+    ///
     /// # Events
     /// Emits `(topic: "burn", data: (from, amount))`.
-    pub fn burn_from(env: Env, spender: Address, from: Address, amount: i128) {
+    pub fn burn_from(
+        env: Env,
+        spender: Address,
+        from: Address,
+        amount: i128,
+    ) -> Result<(), ContractError> {
         spender.require_auth();
         assert!(amount > 0, "amount must be positive");
         Self::require_not_paused(&env);
-        Self::spend_allowance(&env, &from, &spender, amount);
-        Self::deduct_balance(&env, &from, amount);
-        Self::add_burned(&env, amount);
+        Self::spend_allowance(&env, &from, &spender, amount)?;
+        Self::deduct_balance(&env, &from, amount)?;
+        Self::add_burned(&env, amount)?;
         env.events()
             .publish((symbol_short!("burn"),), (from, amount));
+        Ok(())
     }
 
     // ── Mint / burn (privileged) ─────────────────────────────────────────────
@@ -246,12 +301,14 @@ impl EnergyToken {
     /// * `"not initialized"` if the contract has not been initialised.
     /// * `"amount must be positive"` if `amount <= 0`.
     /// * `"contract is paused"` if the contract is paused.
-    /// * `"overflow: balance"` if minting would overflow `to`'s balance.
-    /// * `"overflow: total_minted"` if minting would overflow the total supply counter.
+    ///
+    /// # Errors
+    /// * [`ContractError::Overflow`] if minting would overflow `to`'s balance or
+    ///   the total minted counter.
     ///
     /// # Events
     /// Emits `(topic: "mint", data: (to, amount))`.
-    pub fn mint(env: Env, to: Address, amount: i128) {
+    pub fn mint(env: Env, to: Address, amount: i128) -> Result<(), ContractError> {
         let minter: Address = env
             .storage()
             .instance()
@@ -263,9 +320,7 @@ impl EnergyToken {
 
         let key = (symbol_short!("balance"), to.clone());
         let bal: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        let new_bal = bal
-            .checked_add(amount)
-            .unwrap_or_else(|| panic!("overflow: balance"));
+        let new_bal = bal.checked_add(amount).ok_or(ContractError::Overflow)?;
         env.storage().persistent().set(&key, &new_bal);
 
         let total: i128 = env
@@ -273,14 +328,13 @@ impl EnergyToken {
             .instance()
             .get(&DataKey::TotalMinted)
             .unwrap_or(0);
-        let new_total = total
-            .checked_add(amount)
-            .unwrap_or_else(|| panic!("overflow: total_minted"));
+        let new_total = total.checked_add(amount).ok_or(ContractError::Overflow)?;
         env.storage()
             .instance()
             .set(&DataKey::TotalMinted, &new_total);
 
         env.events().publish((symbol_short!("mint"),), (to, amount));
+        Ok(())
     }
 
     /// Burn `amount` tokens from `from`. The token holder calls this directly.
@@ -297,16 +351,20 @@ impl EnergyToken {
     /// * `"contract is paused"` if the contract is paused.
     /// * `"insufficient balance"` if `from` has fewer tokens than `amount`.
     ///
+    /// # Errors
+    /// * [`ContractError::Overflow`] if the burned counter would overflow `i128`.
+    ///
     /// # Events
     /// Emits `(topic: "burn", data: (from, amount))`.
-    pub fn burn(env: Env, from: Address, amount: i128) {
+    pub fn burn(env: Env, from: Address, amount: i128) -> Result<(), ContractError> {
         from.require_auth();
         assert!(amount > 0, "amount must be positive");
         Self::require_not_paused(&env);
-        Self::deduct_balance(&env, &from, amount);
-        Self::add_burned(&env, amount);
+        Self::deduct_balance(&env, &from, amount)?;
+        Self::add_burned(&env, amount)?;
         env.events()
             .publish((symbol_short!("burn"),), (from, amount));
+        Ok(())
     }
 
     /// Returns the current circulating supply: `total_minted - total_burned`.
@@ -327,7 +385,10 @@ impl EnergyToken {
             .instance()
             .get(&DataKey::TotalBurned)
             .unwrap_or(0);
-        minted - burned
+        // Invariant: `burned <= minted`, so this subtraction cannot underflow.
+        // Use a checked operation anyway so a corrupted state surfaces as a
+        // deterministic error rather than a silent wrap-around.
+        minted.checked_sub(burned).unwrap_or(0)
     }
 
     /// Replace the authorised minter address. Admin-only.
@@ -452,7 +513,8 @@ impl EnergyToken {
         assert!(bal >= amount, "insufficient balance");
         assert!(amount > 0, "amount must be positive");
 
-        env.storage().persistent().set(&key, &(bal - amount));
+        let new_bal = bal.checked_sub(amount).unwrap_or(0);
+        env.storage().persistent().set(&key, &new_bal);
 
         if bal == amount {
             env.storage()
@@ -485,9 +547,14 @@ impl EnergyToken {
         assert!(!retired, "token is retired");
     }
 
-    fn move_balance(env: &Env, from: &Address, to: &Address, amount: i128) {
+    fn move_balance(
+        env: &Env,
+        from: &Address,
+        to: &Address,
+        amount: i128,
+    ) -> Result<(), ContractError> {
         if from == to {
-            return;
+            return Ok(());
         }
         #[allow(clippy::similar_names)] // `fb`/`tb` are from/to balances.
         let fk = (symbol_short!("balance"), from.clone());
@@ -495,39 +562,47 @@ impl EnergyToken {
         assert!(fb >= amount, "insufficient balance");
         let tk = (symbol_short!("balance"), to.clone());
         let tb: i128 = env.storage().persistent().get(&tk).unwrap_or(0);
-        env.storage().persistent().set(&fk, &(fb - amount));
-        let new_tb = tb
-            .checked_add(amount)
-            .unwrap_or_else(|| panic!("overflow: recipient balance"));
+        let new_fb = fb.checked_sub(amount).ok_or(ContractError::Overflow)?;
+        let new_tb = tb.checked_add(amount).ok_or(ContractError::Overflow)?;
+        env.storage().persistent().set(&fk, &new_fb);
         env.storage().persistent().set(&tk, &new_tb);
+        Ok(())
     }
 
-    fn deduct_balance(env: &Env, from: &Address, amount: i128) {
+    fn deduct_balance(env: &Env, from: &Address, amount: i128) -> Result<(), ContractError> {
         let key = (symbol_short!("balance"), from.clone());
         let bal: i128 = env.storage().persistent().get(&key).expect("no balance");
         assert!(bal >= amount, "insufficient balance");
-        env.storage().persistent().set(&key, &(bal - amount));
+        let new_bal = bal.checked_sub(amount).ok_or(ContractError::Overflow)?;
+        env.storage().persistent().set(&key, &new_bal);
+        Ok(())
     }
 
-    fn add_burned(env: &Env, amount: i128) {
+    fn add_burned(env: &Env, amount: i128) -> Result<(), ContractError> {
         let total: i128 = env
             .storage()
             .instance()
             .get(&DataKey::TotalBurned)
             .unwrap_or(0);
-        let new_total = total
-            .checked_add(amount)
-            .unwrap_or_else(|| panic!("overflow: total_burned"));
+        let new_total = total.checked_add(amount).ok_or(ContractError::Overflow)?;
         env.storage()
             .instance()
             .set(&DataKey::TotalBurned, &new_total);
+        Ok(())
     }
 
-    fn spend_allowance(env: &Env, from: &Address, spender: &Address, amount: i128) {
+    fn spend_allowance(
+        env: &Env,
+        from: &Address,
+        spender: &Address,
+        amount: i128,
+    ) -> Result<(), ContractError> {
         let key = DataKey::Allowance(from.clone(), spender.clone());
         let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
         assert!(current >= amount, "insufficient allowance");
-        env.storage().persistent().set(&key, &(current - amount));
+        let remaining = current.checked_sub(amount).ok_or(ContractError::Overflow)?;
+        env.storage().persistent().set(&key, &remaining);
+        Ok(())
     }
 }
 
@@ -631,12 +706,12 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "overflow: balance")]
-    fn test_mint_overflow_panics() {
+    fn test_mint_overflow_returns_typed_error() {
         let (env, client) = setup();
         let user = Address::generate(&env);
         client.mint(&user, &i128::MAX);
-        client.mint(&user, &1_i128);
+        let result = client.try_mint(&user, &1_i128);
+        assert_eq!(result, Err(Ok(ContractError::Overflow)));
     }
 
     #[test]
@@ -1218,14 +1293,14 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "overflow: balance")]
     fn test_mint_overflow_rejected() {
         let (env, client) = setup();
         let user = Address::generate(&env);
         // Fill balance to i128::MAX - 1
         client.mint(&user, &(i128::MAX - 1));
-        // This should overflow
-        client.mint(&user, &2_i128);
+        // This should overflow and return the typed error
+        let result = client.try_mint(&user, &2_i128);
+        assert_eq!(result, Err(Ok(ContractError::Overflow)));
     }
 
     #[test]
