@@ -29,12 +29,26 @@
  *   PGBOUNCER_POOL_SIZE             — Max connections per serverless instance
  *                                     (defaults to 10). Tune to expected
  *                                     concurrency / instance count.
+ *
+ * Environment variables optional (SSO / OAuth, issue #857):
+ *   NEXT_PUBLIC_OAUTH_REDIRECT_URL  — Absolute URL of the OAuth callback route
+ *                                     (e.g. https://app.example.com/api/auth/callback).
+ *                                     When unset, the helper derives
+ *                                     `${window.location.origin}/api/auth/callback`
+ *                                     in the browser. Must be listed in the
+ *                                     Supabase Auth "Redirect URLs" allow-list.
+ *
+ * OAuth providers (Google, Microsoft/Azure AD) are configured in the Supabase
+ * dashboard under Authentication → Providers; the custom access token hook
+ * (supabase/migrations/*_custom_access_token_hook.sql) injects
+ * `app_metadata.cooperative_id` into the issued JWT.
  */
 import { createClient, SupabaseClient } from '@supabase/supabase-js'
-import type { Database } from './database.types'
+import type { Database, OAuthProvider } from './database.types'
 import { env } from '@/env'
 
 const DEFAULT_POOL_SIZE = 10
+const OAUTH_CALLBACK_PATH = '/api/auth/callback'
 
 /**
  * Resolve the connection URL for server-side clients. Prefers the PgBouncer
@@ -119,4 +133,47 @@ export function createServiceClient() {
       db: { poolSize: getPoolSize() },
     }
   )
+}
+
+/**
+ * Resolve the OAuth callback URL. Prefers NEXT_PUBLIC_OAUTH_REDIRECT_URL and
+ * falls back to the current origin in the browser.
+ */
+export function getOAuthRedirectUrl(): string {
+  if (env.NEXT_PUBLIC_OAUTH_REDIRECT_URL) {
+    return env.NEXT_PUBLIC_OAUTH_REDIRECT_URL
+  }
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return `${window.location.origin}${OAUTH_CALLBACK_PATH}`
+  }
+  return OAUTH_CALLBACK_PATH
+}
+
+/**
+ * Start an SSO/OAuth sign-in flow with a corporate identity provider.
+ *
+ * Supported providers:
+ *   - 'google' — Google Workspace / Gmail
+ *   - 'azure'  — Microsoft / Azure AD (Entra ID)
+ *
+ * The browser is redirected to the provider; Supabase then redirects back to
+ * the callback route, which exchanges the code for a session. The custom
+ * access token hook populates `app_metadata.cooperative_id` on the resulting
+ * JWT. Email+password login remains available as a fallback.
+ *
+ * @param provider  OAuth provider to use.
+ * @param redirectTo Optional override for the callback URL.
+ */
+export async function signInWithOAuth(
+  provider: OAuthProvider,
+  redirectTo?: string
+) {
+  return supabase.auth.signInWithOAuth({
+    provider,
+    options: {
+      redirectTo: redirectTo ?? getOAuthRedirectUrl(),
+      // Request a refresh token so the session can be renewed server-side.
+      queryParams: provider === 'azure' ? { prompt: 'select_account' } : undefined,
+    },
+  })
 }

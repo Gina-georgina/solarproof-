@@ -169,3 +169,54 @@ Legend: ✅ allowed · ❌ denied · `own` = rows belonging to the caller's coop
 | `20260601000009_multi_meter_support.sql` | Multi-meter per cooperative support |
 | `20260601000009_operator_suspended.sql` | Operator suspension flag |
 | `20260601000009_revoked_tokens.sql` | Revoked token tracking |
+
+---
+
+## Migration Drift Detection
+
+Schema drift between the migration files in `supabase/migrations/` and the live Supabase database can go undetected until a production deploy breaks. To catch this early, `scripts/check-migration-drift.sh` is wired into CI via the `migration-drift.yml` workflow.
+
+### What the check compares
+
+The script compares two sources of truth:
+
+1. **`supabase/migrations/`** — the migration SQL files checked into the repository.
+2. **`migration_registry`** — the table in the live Supabase database that records which migrations have been applied (filename, checksum, applied timestamp).
+
+It reports drift in three categories:
+
+| Drift type | Meaning |
+|---|---|
+| **Missing** | A migration file exists in `supabase/migrations/` but has no corresponding row in `migration_registry` (never applied to the live database). |
+| **Extra** | A row exists in `migration_registry` with no matching file in `supabase/migrations/` (applied out-of-band or the file was deleted/renamed). |
+| **Mismatched** | The file and the registry row exist, but the recorded checksum differs from the current file contents (the migration was edited after being applied). |
+
+### CI triggers
+
+The `migration-drift.yml` workflow runs the check:
+
+- **Nightly** — on a scheduled cron run, so drift introduced by manual database changes is caught within 24 hours.
+- **On pull requests** that touch `supabase/migrations/**`, `scripts/check-migration-drift.sh`, or the workflow file itself, so drift is caught before merge.
+
+The job requires the `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` secrets to be configured in the repository; it exits non-zero (failing the job) on any drift.
+
+### Reading the failure output
+
+When drift is detected the script prints a summary grouped by category, for example:
+
+```
+Migration drift detected:
+  MISSING:    20260602000000_add_tariff_table.sql (in repo, not in migration_registry)
+  EXTRA:      20260501000000_legacy_cleanup.sql (in migration_registry, no file in supabase/migrations/)
+  MISMATCHED: 20260601000009_revoked_tokens.sql (checksum differs from migration_registry)
+```
+
+Each line names the migration file and the reason it drifted. The job fails with a descriptive error message listing every drifted migration, so all issues can be fixed in one pass.
+
+### Remediation
+
+- **Missing migration** — the file has not been applied to the live database. Apply it through the normal deployment/migration pipeline (or `supabase db push`), then re-run the check. If the file is stale and should never be applied, remove it from `supabase/migrations/` in a PR.
+- **Extra migration** — a migration was applied to the database without a corresponding file in the repo. Either restore/add the missing migration file (matching what was applied) or, if it was applied by mistake, roll it back and remove the `migration_registry` row via a reviewed change.
+- **Mismatched migration** — an already-applied migration file was edited. Migrations are immutable once applied; revert the edit and put the change in a **new** migration file instead. If the live database already reflects the edited version, add a follow-up migration that reconciles the schema and update the registry checksum through the standard migration flow.
+
+> **Never** hand-edit `migration_registry` rows to silence the check without a corresponding schema change — that hides real drift and defeats the purpose of the check.

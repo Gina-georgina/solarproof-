@@ -217,6 +217,18 @@ record. Failures are retried with backoff; issuance is idempotent per certificat
 See [ADR-008: Energy Web Origin Bridge](./adr/008-energy-web-origin-bridge.md)
 and [IREC / Energy Web Interop](./IREC_ENERGYWEB_INTEROP.md) for details.
 
+### Async Job Queue (`enqueue`, `anchor_and_mint` worker)
+
+Anchoring and minting are executed asynchronously: API routes enqueue a job
+(via `enqueue`) and the `anchor_and_mint` worker processes it in the background,
+moving the job through its lifecycle states and retrying transient failures
+(Stellar RPC timeouts, open circuit breakers) with backoff.
+
+For the queue architecture, job lifecycle states, how to inspect stuck jobs in
+the Supabase dashboard, common failure modes and their recovery steps, and how
+to manually re-enqueue a failed job using `scripts/requeue-job.mjs`, see the
+[Job Queue Runbook](./runbooks/job-queue.md).
+
 ---
 
 ## Data Flow — Meter Reading to Certificate
