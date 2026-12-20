@@ -2,7 +2,8 @@
 
 import { useTheme } from 'next-themes'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Moon, Sun, Building2, User, Bell } from 'lucide-react'
+import { Moon, Sun, Building2, User, Bell, CreditCard, Palette, ChevronRight } from 'lucide-react'
+import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
 type NotificationPreferences = {
@@ -132,6 +133,55 @@ export default function SettingsPage() {
             )}
           </div>
         </section>
+
+        {/* Cooperative admin shortcuts - Issue #850 (billing) & #852 (branding) */}
+        {coop?.account_type === 'cooperative' && (
+          <section className="rounded-xl border border-gray-200 bg-white p-6 dark:border-gray-800 dark:bg-gray-950">
+            <h2 className="mb-4 text-lg font-semibold text-gray-900 dark:text-gray-100">Cooperative administration</h2>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Link
+                href="/settings/billing"
+                className="group flex items-center justify-between gap-4 rounded-lg border border-gray-200 p-4 transition hover:border-yellow-400 hover:bg-yellow-50 dark:border-gray-800 dark:hover:border-yellow-400 dark:hover:bg-yellow-900/10"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-yellow-100 dark:bg-yellow-900/30">
+                    <CreditCard className="h-5 w-5 text-yellow-600 dark:text-yellow-400" aria-hidden="true" />
+                  </div>
+                  <div>
+                    <p className="text-sm font-medium text-gray-900 dark:text-gray-100">Billing &amp; subscription</p>
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      Manage your plan, upgrade, and view invoices.
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight
+                  className="h-4 w-4 flex-shrink-0 text-gray-400 transition group-hover:text-yellow-600 dark:group-hover:text-yellow-400"
+                  aria-hidden="true"
+                />
+              </Link>
+              <Link
+                href="/settings/branding"
+                className="group flex items-center justify-between gap-4 rounded-lg border border-gray-200 p-4 transition hover:border-yellow-400 hover:bg-yellow-50 dark:border-gray-800 dark:hover:border-yellow-400 dark:hover:bg-yellow-900/10"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-yellow-100 dark:bg-yellow-900/30">
+                    <Palette className="h-5 w-5 text-yellow-600 dark:text-yellow-400" aria-hidden="true" />
+                  </div>
+                  <div>
+                    <p className="text-sm font-medium text-gray-900 dark:text-gray-100">Branding</p>
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      Upload your logo and set your primary colour.
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight
+                  className="h-4 w-4 flex-shrink-0 text-gray-400 transition group-hover:text-yellow-600 dark:group-hover:text-yellow-400"
+                  aria-hidden="true"
+                />
+              </Link>
+            </div>
+          </section>
+        )}
 
         {/* Theme Settings - Issue #22: Dark mode toggle with localStorage persistence */}
         <section className="rounded-xl border border-gray-200 bg-white p-6 dark:border-gray-800 dark:bg-gray-950">

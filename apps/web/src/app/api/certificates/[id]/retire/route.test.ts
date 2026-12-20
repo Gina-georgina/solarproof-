@@ -36,6 +36,14 @@ function makeParams(id: string = CERT_ID) {
   return { params: Promise.resolve({ id }) }
 }
 
+function normalizeRetireBody(body: Record<string, unknown>) {
+  return {
+    ...body,
+    retired_at: typeof body.retired_at === 'string' ? '<ISO_TIMESTAMP>' : body.retired_at,
+    retire_tx_hash: typeof body.retire_tx_hash === 'string' ? '<TX_HASH>' : body.retire_tx_hash,
+  }
+}
+
 function mockDb(cert: unknown, updateResult: unknown = null) {
   const selectSingle = vi.fn().mockResolvedValue({ data: cert, error: null })
   const updateSingle = vi.fn().mockResolvedValue(
@@ -94,6 +102,7 @@ describe('POST /api/certificates/[id]/retire', () => {
     expect(res.status).toBe(409)
     const body = await res.json()
     expect(body.error).toBe('Certificate already retired')
+    expect(body).toMatchInlineSnapshot()
   })
 
   it('returns 500 when retireCertificate throws', async () => {
@@ -103,6 +112,7 @@ describe('POST /api/certificates/[id]/retire', () => {
     expect(res.status).toBe(500)
     const body = await res.json()
     expect(body.error).toBe('stellar network error')
+    expect(body).toMatchInlineSnapshot()
   })
 
   it('returns 200 with retirement details on success', async () => {
@@ -114,6 +124,7 @@ describe('POST /api/certificates/[id]/retire', () => {
     expect(body.id).toBe(CERT_ID)
     expect(body.retired).toBe(true)
     expect(body.retire_tx_hash).toBeDefined()
+    expect(normalizeRetireBody(body)).toMatchInlineSnapshot()
   })
 
   it('returns 500 when database update fails', async () => {
@@ -123,5 +134,6 @@ describe('POST /api/certificates/[id]/retire', () => {
     expect(res.status).toBe(500)
     const body = await res.json()
     expect(body.error).toBe('Failed to update certificate status')
+    expect(body).toMatchInlineSnapshot()
   })
 })

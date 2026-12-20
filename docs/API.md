@@ -83,6 +83,7 @@ The following routes are **exempt** from CSRF validation (they use independent a
 | `POST /api/readings` | Ed25519 meter signature + API key |
 | `POST /api/v1/readings` | Ed25519 meter signature + API key |
 | `POST /api/webhooks/**` | HMAC webhook secret |
+| `POST /api/billing/webhook` | Stripe webhook signature (`stripe-signature`) |
 | `GET /api/csrf` | Token issuance endpoint itself |
 
 ---
@@ -429,6 +430,266 @@ Monthly email delivery of the report is configurable per cooperative. When enabl
 
 ---
 
+### Billing & subscriptions
+
+Cooperative subscription billing is handled through **Stripe Checkout** (issue #850). Plans are attached to the cooperative record (`cooperatives.plan`) and updated by the Stripe webhook handler.
+
+#### Plan tiers and limits
+
+| Plan | Meters | Readings per month | Notes |
+|---|---|---|---|
+| `free` (default) | 1 | 100 | No payment method required |
+| `paid` | Unlimited | Unlimited | Monthly or annual subscription via Stripe Checkout |
+
+Requests that would exceed the free-tier limits are rejected with **HTTP 402 Payment Required** and `{ "error": "Plan limit reached" }`.
+
+#### POST /api/billing/checkout
+
+Create a Stripe Checkout session for a cooperative subscription.
+
+**Auth:** Bearer JWT required; the caller must be an admin of the cooperative.
+
+**Request body**
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `cooperative_id` | `string` (UUID) | ✅ | Cooperative to upgrade |
+| `interval` | `"month"` \| `"year"` | ✅ | Billing interval |
+| `success_url` | `string` (URL) | ✗ | Redirect after successful payment (defaults to `/settings/billing`) |
+| `cancel_url` | `string` (URL) | ✗ | Redirect when the user cancels (defaults to `/settings/billing`) |
+
+**Example request**
+
+```http
+POST /api/billing/checkout
+Authorization: Bearer <jwt>
+Content-Type: application/json
+
+{
+  "cooperative_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "interval": "month"
+}
+```
+
+**Responses**
+
+| Status | Body |
+|---|---|
+| `200 OK` | `{ "checkout_url": "https://checkout.stripe.com/c/pay/…", "session_id": "cs_…" }` |
+| `400 Bad Request` | `{ "error": { "fieldErrors": {...}, "formErrors": [] } }` |
+| `401 Unauthorized` | `{ "error": "Unauthorized" }` |
+| `403 Forbidden` | `{ "error": "You do not have access to this cooperative" }` |
+| `500 Internal Server Error` | `{ "error": "<message>" }` |
+
+#### POST /api/billing/webhook
+
+Stripe webhook receiver. **Exempt from CSRF**; authenticity is verified with the `stripe-signature` header against `STRIPE_WEBHOOK_SECRET`. Requests with a missing or invalid signature are rejected with **HTTP 400**.
+
+On `checkout.session.completed` (and `customer.subscription.updated` / `customer.subscription.deleted`) the handler updates `cooperatives.plan` in Supabase to `paid` or `free` respectively.
+
+**Responses**
+
+| Status | Body |
+|---|---|
+| `200 OK` | `{ "received": true }` |
+| `400 Bad Request` | `{ "error": "Invalid signature" }` |
+| `500 Internal Server Error` | `{ "error": "<message>" }` |
+
+#### GET /api/billing/invoices
+
+List invoices for the authenticated cooperative. Powers the invoice list on `/settings/billing`.
+
+**Auth:** Bearer JWT required.
+
+**Query parameters**
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `limit` | `integer` | `20` | Page size (max 100) |
+| `cursor` | `string` | — | Pagination cursor from previous response |
+
+**200 response body**
+
+```json
+{
+  "data": [
+    {
+      "id": "in_…",
+      "amount_due": 4900,
+      "currency": "eur",
+      "status": "paid",
+      "created_at": "2026-04-01T00:00:00.000Z",
+      "invoice_pdf": "https://invoice.stripe.com/i/…"
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+**Responses**
+
+| Status | Body |
+|---|---|
+| `200 OK` | Invoice page |
+| `401 Unauthorized` | `{ "error": "Unauthorized" }` |
+| `500 Internal Server Error` | `{ "error": "<message>" }` |
+
+---
+
+### GET /api/cooperative/sustainability-report
+
+Auto-generated sustainability report for the cooperative dashboard (issue #851). Covers total kWh produced, estimated CO₂ avoided, and certificates issued and retired. Downloadable as JSON, CSV, or PDF.
+
+**Auth:** Bearer JWT required; the caller must be an admin of the cooperative.
+
+**Query parameters**
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `month` | `string` (`YYYY-MM`) | ❌* | Calendar month (UTC) to report on |
+| `date_from` | ISO date | ❌* | Inclusive start of an arbitrary date range |
+| `date_to` | ISO date | ❌* | Inclusive end of an arbitrary date range |
+| `format` | `string` | ❌ | `json` (default), `csv`, or `pdf` |
+
+\* Either `month` or both `date_from` and `date_to` must be supplied.
+
+**CO₂ conversion factor**
+
+Estimated CO₂ avoided is `total_kwh_produced × co2_factor`, where `co2_factor` defaults to **0.233 kg/kWh**. The factor is configurable per cooperative via `cooperative_settings.co2_factor` (see [Branding & settings](#branding--settings)).
+
+**Example request**
+
+```http
+GET /api/cooperative/sustainability-report?month=2026-04&format=pdf
+Authorization: Bearer <jwt>
+```
+
+**200 response body (JSON)**
+
+```json
+{
+  "month": "2026-04",
+  "date_from": "2026-04-01",
+  "date_to": "2026-04-30",
+  "cooperative_id": "uuid",
+  "total_kwh_produced": 2100.0,
+  "co2_factor": 0.233,
+  "co2_avoided_kg": 489.3,
+  "certificates_issued": 2100,
+  "certificates_retired": 42
+}
+```
+
+**CSV / PDF responses**
+
+`format=csv` returns `Content-Type: text/csv`; `format=pdf` returns `Content-Type: application/pdf`. Both are sent as attachments with `Content-Disposition: attachment; filename="sustainability-report-<period>.<ext>"`.
+
+**Automated monthly delivery**
+
+When `cooperative_settings.report_email_enabled` is `true`, the `/api/cron/monthly-report` cron job (protected by the `CRON_SECRET` bearer token) generates the previous month's report and emails it to `cooperative_settings.report_recipients`.
+
+**Responses**
+
+| Status | Body |
+|---|---|
+| `200 OK` | Report (JSON, CSV, or PDF) |
+| `400 Bad Request` | `{ "error": string }` |
+| `401 Unauthorized` | `{ "error": "Unauthorized" }` |
+| `403 Forbidden` | `{ "error": "You do not have access to this cooperative" }` |
+| `500 Internal Server Error` | `{ "error": "<message>" }` |
+
+---
+
+### Branding & settings
+
+Cooperative branding (issue #852) is stored in the `cooperative_settings` table and the `cooperative-branding` Supabase storage bucket. The settings UI lives at `/settings/branding`.
+
+#### Fields
+
+| Field | Type | Description |
+|---|---|---|
+| `logo_url` | `string` \| `null` | Public URL of the uploaded logo. `null` falls back to the default SolarProof logo |
+| `primary_color` | `string` | Hex colour, e.g. `#16a34a` |
+| `co2_factor` | `number` | CO₂ conversion factor in kg/kWh (default `0.233`) |
+| `report_email_enabled` | `boolean` | Enable automated monthly sustainability report emails |
+| `report_recipients` | `string[]` | Email addresses that receive the monthly report |
+
+#### Logo validation
+
+Uploaded logos must satisfy all of the following, otherwise the upload is rejected with **HTTP 400**:
+
+| Rule | Requirement |
+|---|---|
+| Format | PNG or JPG |
+| Size | Max 2 MB |
+| Dimensions | Min 100 × 100 px |
+
+#### GET /api/v1/cooperative/settings
+
+Return the authenticated cooperative's branding and settings.
+
+**Auth:** Bearer JWT required.
+
+**200 response body**
+
+```json
+{
+  "cooperative_id": "uuid",
+  "logo_url": "https://<project>.supabase.co/storage/v1/object/public/cooperative-branding/coop-uuid/logo.png",
+  "primary_color": "#16a34a",
+  "co2_factor": 0.233,
+  "report_email_enabled": true,
+  "report_recipients": ["admin@coop.example"]
+}
+```
+
+#### PATCH /api/v1/cooperative/settings
+
+Update branding and settings. All fields are optional; only supplied fields are changed.
+
+**Auth:** Bearer JWT required; the caller must be an admin of the cooperative.
+
+**Request body**
+
+| Field | Type | Description |
+|---|---|---|
+| `primary_color` | `string` | Hex colour (`#RRGGBB`) |
+| `co2_factor` | `number` | Positive number (kg/kWh) |
+| `report_email_enabled` | `boolean` | Toggle monthly report emails |
+| `report_recipients` | `string[]` | Valid email addresses |
+
+**Responses**
+
+| Status | Body |
+|---|---|
+| `200 OK` | Updated settings object |
+| `400 Bad Request` | `{ "error": { "fieldErrors": {...}, "formErrors": [] } }` |
+| `401 Unauthorized` | `{ "error": "Unauthorized" }` |
+| `403 Forbidden` | `{ "error": "You do not have access to this cooperative" }` |
+| `500 Internal Server Error` | `{ "error": "<message>" }` |
+
+#### POST /api/v1/cooperative/logo
+
+Upload a cooperative logo to Supabase storage and store its URL in `cooperative_settings.logo_url`.
+
+**Auth:** Bearer JWT required; the caller must be an admin of the cooperative.
+
+**Request:** `multipart/form-data` with a single `file` field.
+
+**Responses**
+
+| Status | Body |
+|---|---|
+| `200 OK` | `{ "logo_url": "https://…" }` |
+| `400 Bad Request` | `{ "error": "Logo must be a PNG or JPG image" }`, `{ "error": "Logo must be 2 MB or smaller" }`, or `{ "error": "Logo must be at least 100x100 px" }` |
+| `401 Unauthorized` | `{ "error": "Unauthorized" }` |
+| `403 Forbidden` | `{ "error": "You do not have access to this cooperative" }` |
+| `500 Internal Server Error` | `{ "error": "<message>" }` |
+
+The logo is displayed on the cooperative public profile page (`/cooperatives/[id]`). When `logo_url` is `null`, the default SolarProof logo is shown.
+
+---
+
 ### GET /api/ws/readings
 
 **Not implemented.** This route currently responds with `501 Not Implemented` JSON; it does not accept WebSocket upgrades or publish events. Real-time certificate alerts require a WebSocket-capable event service or an authorized Supabase Realtime subscription before the frontend can receive issuance, failure, and retirement notifications. The event source and payload contract must be defined before a client integration can be implemented. See [issue #11](https://github.com/katecatherinaa/solarproof/issues/11).
@@ -523,6 +784,7 @@ Validation errors from `POST /api/readings` return a Zod flatten structure:
 |---|---|
 | `400` | Missing or invalid request parameters |
 | `401` | Ed25519 signature verification failed |
+| `402` | Free-tier plan limit reached (meters or monthly readings) |
 | `404` | Resource (meter or certificate) not found |
 | `429` | Rate limit exceeded — see [Rate Limits](#rate-limits) |
 | `500` | Upstream failure: Supabase write, Stellar anchor, or certificate mint |
@@ -714,7 +976,7 @@ Register a new meter for the authenticated cooperative.
 | `meter_group` | `string` | ✗ | Logical group label (max 64 chars) |
 | `tags` | `string[]` | ✗ | Array of tag strings (each max 32 chars) |
 
-> **Note:** Individual accounts are limited to 1 meter. Cooperative accounts may register unlimited meters.
+> **Note:** Individual accounts are limited to 1 meter. Cooperative accounts may register unlimited meters on the `paid` plan; cooperatives on the `free` plan are limited to 1 meter and 100 readings per month (see [Billing & subscriptions](#billing--subscriptions)).
 
 **Example request**
 
@@ -739,6 +1001,7 @@ Content-Type: application/json
 | `201 Created` | Meter registered | Full meter object including one-time `api_key` |
 | `400 Bad Request` | Validation failed | `{ "error": { "fieldErrors": {...} } }` |
 | `401 Unauthorized` | Invalid JWT | `{ "error": "Unauthorized" }` |
+| `402 Payment Required` | Free-tier meter limit reached | `{ "error": "Plan limit reached" }` |
 | `403 Forbidden` | Individual account meter limit reached | `{ "error": "Individual accounts are limited to 1 meter…" }` |
 | `404 Not Found` | Cooperative record missing | `{ "error": "Cooperative not found" }` |
 | `409 Conflict` | Public key already registered | `{ "error": "A meter with this public key already exists" }` |
@@ -1202,6 +1465,7 @@ Authorization: Bearer <jwt>
   "account_type": "cooperative",
   "admin_address": "GABC...XYZ",
   "suspended": false,
+  "plan": "free",
   "created_at": "2026-01-01T00:00:00.000Z",
   "memberships": [
     { "cooperative_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "name": "Sunshine Coop", "role": "admin" },
@@ -1246,9 +1510,13 @@ GET /api/v1/cooperatives/a1b2c3d4-e5f6-7890-abcd-ef1234567890
   "total_kwh_produced": 4210.5,
   "active_meters": 5,
   "certificates_issued": 4210,
-  "created_at": "2026-01-01T00:00:00.000Z"
+  "created_at": "2026-01-01T00:00:00.000Z",
+  "logo_url": "https://<project>.supabase.co/storage/v1/object/public/cooperative-branding/coop-uuid/logo.png",
+  "primary_color": "#16a34a"
 }
 ```
+
+`logo_url` is `null` when the cooperative has not uploaded a logo; clients should fall back to the default SolarProof logo. `primary_color` is `null` when unset.
 
 > **Privacy:** The public profile intentionally omits `admin_address`, operator email addresses, and any other personally identifiable information.
 

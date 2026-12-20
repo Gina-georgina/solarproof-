@@ -17,10 +17,18 @@ const UNSUBSCRIBE_URL = process.env.NEXT_PUBLIC_APP_URL
   ? `${process.env.NEXT_PUBLIC_APP_URL}/settings?tab=notifications`
   : 'https://solarproof.app/settings?tab=notifications'
 
+export interface EmailAttachment {
+  filename: string
+  /** Base64-encoded file contents. */
+  content: string
+  contentType?: string
+}
+
 interface EmailPayload {
   to: string
   subject: string
   html: string
+  attachments?: EmailAttachment[]
 }
 
 async function sendEmail(payload: EmailPayload): Promise<void> {
@@ -37,6 +45,7 @@ async function sendEmail(payload: EmailPayload): Promise<void> {
       to: payload.to,
       subject: payload.subject,
       html: payload.html,
+      ...(payload.attachments?.length ? { attachments: payload.attachments } : {}),
     }),
   })
 

@@ -37,6 +37,13 @@ import { env } from '@/env'
 const DEFAULT_POOL_SIZE = 10
 
 /**
+ * Supabase Storage bucket that holds cooperative branding assets
+ * (logos uploaded from /settings/branding). Shared by the upload API route
+ * and the public profile page that resolves the logo URL.
+ */
+export const COOPERATIVE_BRANDING_BUCKET = 'cooperative-branding'
+
+/**
  * Resolve the connection URL for server-side clients. Prefers the PgBouncer
  * pooled connection string when configured, falling back to the direct
  * Supabase URL for local/dev environments.
@@ -117,6 +124,25 @@ export function createServiceClient() {
     {
       auth: { persistSession: false },
       db: { poolSize: getPoolSize() },
+    }
+  )
+}
+
+/**
+ * Service-role Storage helper for server-side branding uploads.
+ *
+ * Storage objects live on the Supabase Storage API, not on the PgBouncer
+ * pooled Postgres connection, so this client always targets the direct
+ * Supabase URL. It bypasses RLS — call it only from trusted server contexts
+ * (e.g. the /api/cooperatives/branding upload route) and reference
+ * docs/adr/007-supabase-service-role-usage.md at the call site.
+ */
+export function createServiceStorageClient() {
+  return createClient<Database>(
+    env.NEXT_PUBLIC_SUPABASE_URL,
+    env.SUPABASE_SERVICE_ROLE_KEY,
+    {
+      auth: { persistSession: false },
     }
   )
 }

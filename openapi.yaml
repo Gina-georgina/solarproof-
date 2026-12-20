@@ -98,6 +98,10 @@ tags:
     description: Public certificate explorer (no auth required)
   - name: cooperative
     description: Cooperative-level reporting and summaries
+  - name: billing
+    description: Cooperative subscription billing (Stripe Checkout, webhooks, invoices)
+  - name: branding
+    description: Cooperative logo and branding settings
   - name: health
     description: Service health check
 
@@ -796,11 +800,17 @@ paths:
     get:
       operationId: getCooperativeRetirementReport
       tags: [cooperative]
-      summary: Cooperative retirement and production summary report
+      summary: Cooperative sustainability report (production, CO2 avoided, retirements)
       description: |
-        Returns a cooperative-level summary covering total kWh produced,
-        certificates issued and retired, broken down by meter, for the given
-        date range. Supports CSV and PDF export.
+        Returns a cooperative-level sustainability summary covering total kWh
+        produced, estimated CO2 avoided, and certificates issued and retired,
+        broken down by meter, for the given date range. Supports JSON, CSV and
+        PDF export.
+
+        CO2 avoided is computed as `kwh_produced * co2_kg_per_kwh`, where
+        `co2_kg_per_kwh` defaults to `0.233` and can be configured per
+        cooperative via `PUT /api/cooperative/branding` (or the
+        `cooperative_settings` table).
 
         Requires an operator JWT scoped to the cooperative.
       security:
@@ -820,11 +830,21 @@ paths:
             format: date
         - name: format
           in: query
-          description: Output format
+          description: Output format — `json` (default), `csv`, or `pdf`
           schema:
             type: string
             enum: [json, csv, pdf]
             default: json
+        - name: co2_kg_per_kwh
+          in: query
+          description: |
+            Override the CO2 conversion factor (kg CO2 avoided per kWh) for this
+            report. Defaults to the cooperative's configured value, or `0.233`.
+          schema:
+            type: number
+            minimum: 0
+            maximum: 10
+            default: 0.233
       responses:
         '200':
           description: Report generated
@@ -846,6 +866,248 @@ paths:
                 format: binary
         '400':
           $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/cooperative/branding:
+    get:
+      operationId: getCooperativeBranding
+      tags: [branding]
+      summary: Retrieve cooperative branding settings
+      description: |
+        Returns the cooperative's logo URL, primary colour and sustainability
+        report settings stored in `cooperative_settings`. When no logo has been
+        uploaded, `logo_url` is `null` and clients should fall back to the
+        default SolarProof logo.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Branding settings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CooperativeBranding'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      operationId: updateCooperativeBranding
+      tags: [branding]
+      summary: Update cooperative logo, primary colour and report settings
+      description: |
+        Uploads a new logo (PNG or JPG, max 2 MB, min 100x100 px) to Supabase
+        storage and updates the `cooperative_settings` row. All fields are
+        optional; omitted fields are left unchanged. Pass `logo_url: null` to
+        clear the logo and fall back to the default SolarProof logo.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CooperativeBrandingUpdate'
+            example:
+              primary_color: '#16a34a'
+              co2_kg_per_kwh: 0.233
+              report_email_enabled: true
+      responses:
+        '200':
+          description: Branding updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CooperativeBranding'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          description: Logo exceeds the 2 MB size limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Logo must be 2 MB or smaller
+        '422':
+          description: Logo failed image validation (type or dimensions)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Logo must be PNG or JPG and at least 100x100 px
+    post:
+      operationId: uploadCooperativeLogo
+      tags: [branding]
+      summary: Upload a cooperative logo image
+      description: |
+        Accepts a multipart form upload with a single `logo` file. The image
+        must be PNG or JPG, at most 2 MB, and at least 100x100 px. The file is
+        stored in Supabase storage and its public URL is saved to
+        `cooperative_settings.logo_url`.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [logo]
+              properties:
+                logo:
+                  type: string
+                  format: binary
+                  description: PNG or JPG image, max 2 MB, min 100x100 px
+      responses:
+        '200':
+          description: Logo uploaded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CooperativeBranding'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          description: Logo exceeds the 2 MB size limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Logo failed image validation (type or dimensions)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/billing/checkout:
+    post:
+      operationId: createBillingCheckoutSession
+      tags: [billing]
+      summary: Create a Stripe Checkout session for a subscription plan
+      description: |
+        Creates a Stripe Checkout session for the cooperative's monthly or
+        annual subscription. Returns the hosted Checkout URL to redirect the
+        admin to.
+
+        Plan limits:
+
+        | Plan | Meters | Readings / month |
+        | --- | --- | --- |
+        | `free` | 1 | 100 |
+        | `paid` | unlimited | unlimited |
+
+        Requires an operator JWT scoped to the cooperative.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BillingCheckoutRequest'
+            example:
+              plan: paid
+              interval: monthly
+              success_url: https://solarproof.vercel.app/settings/billing?status=success
+              cancel_url: https://solarproof.vercel.app/settings/billing?status=cancelled
+      responses:
+        '200':
+          description: Checkout session created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillingCheckoutResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/billing/webhook:
+    post:
+      operationId: stripeBillingWebhook
+      tags: [billing]
+      summary: Stripe webhook receiver
+      description: |
+        Receives Stripe events. On `checkout.session.completed` and
+        `customer.subscription.updated` the cooperative's `plan` column in
+        Supabase is updated to `paid`; on `customer.subscription.deleted` it is
+        reverted to `free`.
+
+        Requests are authenticated by the Stripe signature header
+        (`Stripe-Signature`) rather than a Bearer JWT.
+      security: []
+      parameters:
+        - name: Stripe-Signature
+          in: header
+          required: true
+          description: Stripe webhook signature used to verify the payload
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Raw Stripe event object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Event received and processed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  received:
+                    type: boolean
+                    example: true
+        '400':
+          description: Invalid signature or malformed payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Invalid Stripe signature
+
+  /api/billing/invoices:
+    get:
+      operationId: listBillingInvoices
+      tags: [billing]
+      summary: List subscription invoices for the cooperative
+      description: |
+        Returns the cooperative's Stripe invoices, newest first, for display on
+        `/settings/billing`. Each invoice includes a hosted invoice URL and a
+        PDF download link when available.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - name: cursor
+          in: query
+          description: Opaque cursor from `next_cursor` in a previous response
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Paginated list of invoices
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillingInvoiceListResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '500':
@@ -1958,10 +2220,19 @@ components:
 
     CooperativeReportTotals:
       type: object
-      required: [kwh_produced, certificates_issued, certificates_retired]
+      required: [kwh_produced, co2_avoided_kg, certificates_issued, certificates_retired]
       properties:
         kwh_produced:
           type: number
+        co2_avoided_kg:
+          type: number
+          description: Estimated CO2 avoided in kg (`kwh_produced * co2_kg_per_kwh`)
+          example: 29928.02
+        co2_kg_per_kwh:
+          type: number
+          description: CO2 conversion factor used for this report
+          default: 0.233
+          example: 0.233
         certificates_issued:
           type: integer
         certificates_retired:
@@ -2101,6 +2372,165 @@ components:
         certificates_issued:
           type: integer
           description: Total number of certificates issued to the cooperative
+        logo_url:
+          type: ['string', 'null']
+          format: uri
+          description: |
+            Public URL of the cooperative logo. Null when unset — clients should
+            fall back to the default SolarProof logo.
+        primary_color:
+          type: ['string', 'null']
+          pattern: '^#[0-9a-fA-F]{6}$'
+          description: Primary brand colour as a 6-digit hex string
+          example: '#16a34a'
+
+    # ── Branding ──────────────────────────────────────────────────────────────
+    CooperativeBranding:
+      type: object
+      description: |
+        Cooperative branding and report settings, persisted in the
+        `cooperative_settings` table.
+      required: [cooperative_id, logo_url, primary_color, co2_kg_per_kwh, report_email_enabled]
+      properties:
+        cooperative_id:
+          type: string
+          format: uuid
+        logo_url:
+          type: ['string', 'null']
+          format: uri
+          description: |
+            Public URL of the uploaded logo in Supabase storage. Null when unset;
+            clients fall back to the default SolarProof logo.
+        primary_color:
+          type: ['string', 'null']
+          pattern: '^#[0-9a-fA-F]{6}$'
+          example: '#16a34a'
+        co2_kg_per_kwh:
+          type: number
+          minimum: 0
+          maximum: 10
+          default: 0.233
+          description: CO2 conversion factor (kg CO2 avoided per kWh)
+        report_email_enabled:
+          type: boolean
+          default: false
+          description: Whether the monthly sustainability report is emailed automatically
+        report_email_recipients:
+          type: array
+          items:
+            type: string
+            format: email
+          description: Recipients for the automated monthly sustainability report
+        updated_at:
+          type: string
+          format: date-time
+
+    CooperativeBrandingUpdate:
+      type: object
+      description: Partial update of cooperative branding settings
+      properties:
+        logo_url:
+          type: ['string', 'null']
+          format: uri
+          description: Set to null to clear the logo and use the default SolarProof logo
+        primary_color:
+          type: ['string', 'null']
+          pattern: '^#[0-9a-fA-F]{6}$'
+          example: '#16a34a'
+        co2_kg_per_kwh:
+          type: number
+          minimum: 0
+          maximum: 10
+          example: 0.233
+        report_email_enabled:
+          type: boolean
+        report_email_recipients:
+          type: array
+          items:
+            type: string
+            format: email
+
+    # ── Billing ───────────────────────────────────────────────────────────────
+    BillingCheckoutRequest:
+      type: object
+      required: [plan, interval]
+      properties:
+        plan:
+          type: string
+          enum: [paid]
+          description: Target subscription plan
+        interval:
+          type: string
+          enum: [monthly, annual]
+          description: Billing interval
+        success_url:
+          type: string
+          format: uri
+          description: URL to redirect to after successful checkout
+        cancel_url:
+          type: string
+          format: uri
+          description: URL to redirect to if checkout is cancelled
+
+    BillingCheckoutResponse:
+      type: object
+      required: [checkout_url, session_id]
+      properties:
+        checkout_url:
+          type: string
+          format: uri
+          description: Hosted Stripe Checkout URL
+        session_id:
+          type: string
+          description: Stripe Checkout session identifier
+
+    BillingInvoice:
+      type: object
+      required: [id, amount_due, currency, status, created_at]
+      properties:
+        id:
+          type: string
+          description: Stripe invoice identifier
+        amount_due:
+          type: integer
+          description: Amount due in the smallest currency unit (e.g. cents)
+        amount_paid:
+          type: integer
+        currency:
+          type: string
+          example: usd
+        status:
+          type: string
+          enum: [draft, open, paid, void, uncollectible]
+        hosted_invoice_url:
+          type: ['string', 'null']
+          format: uri
+        invoice_pdf:
+          type: ['string', 'null']
+          format: uri
+        period_start:
+          type: ['string', 'null']
+          format: date-time
+        period_end:
+          type: ['string', 'null']
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+
+    BillingInvoiceListResponse:
+      type: object
+      required: [data, next_cursor, has_more]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/BillingInvoice'
+        next_cursor:
+          type: ['string', 'null']
+          description: Pass as `cursor` in the next request; null when no more pages
+        has_more:
+          type: boolean
 
     # ── Marketplace ───────────────────────────────────────────────────────────
     CreateMarketplaceListingRequest:

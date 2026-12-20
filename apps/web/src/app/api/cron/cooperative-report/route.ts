@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@cubelake/db';
 import { sendCooperativeSummaryReport } from '@cubelake/email';
-import { generateCooperativeSummaryReport } from '@/lib/cooperative-report';
+import { generateSustainabilityReport } from '@/lib/cooperative-report';
 
 export const dynamic = 'force-dynamic';
 
@@ -30,6 +30,7 @@ export async function GET(request: NextRequest) {
         id: true,
         name: true,
         contactEmail: true,
+        co2ConversionFactor: true,
       },
     });
 
@@ -50,10 +51,11 @@ export async function GET(request: NextRequest) {
           continue;
         }
 
-        const report = await generateCooperativeSummaryReport({
+        const report = await generateSustainabilityReport({
           cooperativeId: cooperative.id,
           startDate: start,
           endDate: end,
+          co2ConversionFactor: cooperative.co2ConversionFactor ?? undefined,
         });
 
         await sendCooperativeSummaryReport({

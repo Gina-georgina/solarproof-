@@ -4,10 +4,59 @@ export interface Database {
   public: {
     Tables: {
       cooperatives: {
-        Row: { id: string; name: string; admin_address: string; created_at: string; suspended: boolean; account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean }
-        Insert: { name: string; admin_address: string; suspended?: boolean; account_type?: 'individual' | 'cooperative'; evm_nft_enabled?: boolean }
-        Update: Partial<{ name: string; admin_address: string; suspended: boolean; account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean }>
+        Row: {
+          id: string; name: string; admin_address: string; created_at: string; suspended: boolean
+          account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean
+          plan: 'free' | 'paid'
+          stripe_customer_id: string | null
+          stripe_subscription_id: string | null
+          stripe_subscription_status: string | null
+          current_period_end: string | null
+        }
+        Insert: {
+          name: string; admin_address: string; suspended?: boolean
+          account_type?: 'individual' | 'cooperative'; evm_nft_enabled?: boolean
+          plan?: 'free' | 'paid'
+          stripe_customer_id?: string | null
+          stripe_subscription_id?: string | null
+          stripe_subscription_status?: string | null
+          current_period_end?: string | null
+        }
+        Update: Partial<{
+          name: string; admin_address: string; suspended: boolean
+          account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean
+          plan: 'free' | 'paid'
+          stripe_customer_id: string | null
+          stripe_subscription_id: string | null
+          stripe_subscription_status: string | null
+          current_period_end: string | null
+        }>
         Relationships: []
+      }
+      cooperative_settings: {
+        Row: {
+          cooperative_id: string
+          logo_url: string | null
+          primary_color: string | null
+          co2_conversion_factor: number
+          monthly_report_enabled: boolean
+          created_at: string; updated_at: string
+        }
+        Insert: {
+          cooperative_id: string
+          logo_url?: string | null
+          primary_color?: string | null
+          co2_conversion_factor?: number
+          monthly_report_enabled?: boolean
+        }
+        Update: Partial<{
+          cooperative_id: string
+          logo_url: string | null
+          primary_color: string | null
+          co2_conversion_factor: number
+          monthly_report_enabled: boolean
+        }>
+        Relationships: [{ foreignKeyName: 'cooperative_settings_cooperative_id_fkey'; columns: ['cooperative_id']; referencedRelation: 'cooperatives'; referencedColumns: ['id'] }]
       }
       proposals: {
         Row: {
