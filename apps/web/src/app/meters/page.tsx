@@ -599,7 +599,12 @@ export default function MetersPage() {
         </div>
 
         {!isLoading && isRestored && !error && meters && meters.length === 0 ? (
-          <MetersEmptyState />
+          <MetersEmptyState
+            title="No meters registered yet"
+            description="Register your first meter to start collecting readings, or follow the hardware integration guide to connect a device."
+            ctaLabel="Read the hardware integration guide"
+            ctaHref="/docs/hardware-integration"
+          />
         ) : (
         <ErrorBoundary inline label="Meter list">
         <div className="overflow-hidden rounded-xl border border-gray-200 dark:border-gray-800">

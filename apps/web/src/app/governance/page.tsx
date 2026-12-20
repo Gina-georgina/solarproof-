@@ -9,6 +9,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { ProposalListSkeleton } from '@/components/skeleton'
 import { ErrorBoundary } from '@/components/error-boundary'
 import { GovernanceEmptyState } from '@/components/empty-states'
+import { useTranslations } from 'next-intl'
 
 const PAGE_SIZES = [10, 25, 50] as const
 type PageSize = typeof PAGE_SIZES[number]
@@ -478,6 +479,7 @@ function Field({
 
 export default function GovernancePage() {
   const { connected } = useWallet()
+  const t = useTranslations('emptyStates.governance')
   const qc = useQueryClient()
   const router = useRouter()
   const pathname = usePathname()
@@ -641,8 +643,11 @@ export default function GovernancePage() {
         </section>
       )}
 
-      {!isLoading && !error && active.length === 0 && closed.length === 0 && (
+      {!isLoading && !error && total === 0 && active.length === 0 && closed.length === 0 && (
         <GovernanceEmptyState
+          heading={t('heading')}
+          description={t('description')}
+          ctaLabel={t('cta')}
           onCreateProposal={() => {
             setShowForm(true)
             if (typeof document !== 'undefined') {

@@ -2,8 +2,16 @@
 
 import { useTheme } from 'next-themes'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Moon, Sun, Building2, User, Bell } from 'lucide-react'
+import { Moon, Sun, Monitor, Building2, User, Bell } from 'lucide-react'
 import { useEffect, useState } from 'react'
+
+type ThemePreference = 'light' | 'dark' | 'system'
+
+const THEME_OPTIONS: { value: ThemePreference; label: string; icon: typeof Sun }[] = [
+  { value: 'light', label: 'Light', icon: Sun },
+  { value: 'dark', label: 'Dark', icon: Moon },
+  { value: 'system', label: 'System', icon: Monitor }
+]
 
 type NotificationPreferences = {
   inApp: boolean
@@ -24,12 +32,14 @@ const DEFAULT_PREFERENCES: NotificationPreferences = {
 }
 
 export default function SettingsPage() {
-  const { resolvedTheme, setTheme } = useTheme()
+  const { theme, resolvedTheme, setTheme } = useTheme()
   const [mounted, setMounted] = useState(false)
   const [filtersReset, setFiltersReset] = useState(false)
   useEffect(() => setMounted(true), [])
 
   const isDark = mounted && resolvedTheme === 'dark'
+  const currentTheme: ThemePreference =
+    theme === 'light' || theme === 'dark' || theme === 'system' ? theme : 'system'
 
   const { data: coop, isLoading } = useQuery({
     queryKey: ['my-cooperative'],
@@ -84,8 +94,8 @@ export default function SettingsPage() {
     setPreferences((prev) => ({ ...prev, [key]: value }))
   }
 
-  function toggleTheme() {
-    setTheme(isDark ? 'light' : 'dark')
+  function selectTheme(next: ThemePreference) {
+    setTheme(next)
   }
 
   function resetDashboardFilters() {
@@ -133,25 +143,42 @@ export default function SettingsPage() {
           </div>
         </section>
 
-        {/* Theme Settings - Issue #22: Dark mode toggle with localStorage persistence */}
+        {/* Theme Settings - Issue #880: Persistent Light/Dark/System theme preference */}
         <section className="rounded-xl border border-gray-200 bg-white p-6 dark:border-gray-800 dark:bg-gray-950">
-          <div className="flex items-center justify-between gap-4">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Theme</h2>
               <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">
-                Use dark mode for better low-light readability.
+                Choose a theme or follow your system setting. Your preference is saved on this device.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={toggleTheme}
-              aria-pressed={isDark}
-              aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
-              className="inline-flex items-center gap-2 rounded-full border border-gray-300 bg-gray-50 px-4 py-2 text-sm font-semibold text-gray-900 transition hover:bg-gray-100 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100 dark:hover:bg-gray-800"
+            <div
+              role="radiogroup"
+              aria-label="Theme preference"
+              className="inline-flex rounded-full border border-gray-300 bg-gray-50 p-1 dark:border-gray-700 dark:bg-gray-900"
             >
-              {isDark ? <Sun className="h-4 w-4" aria-hidden="true" /> : <Moon className="h-4 w-4" aria-hidden="true" />}
-              {isDark ? 'Light mode' : 'Dark mode'}
-            </button>
+              {THEME_OPTIONS.map(({ value, label, icon: Icon }) => {
+                const selected = mounted && currentTheme === value
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    aria-label={`${label} theme`}
+                    onClick={() => selectTheme(value)}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-semibold transition ${
+                      selected
+                        ? 'bg-yellow-400 text-gray-900'
+                        : 'text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800'
+                    }`}
+                  >
+                    <Icon className="h-4 w-4" aria-hidden="true" />
+                    {label}
+                  </button>
+                )
+              })}
+            </div>
           </div>
         </section>
 

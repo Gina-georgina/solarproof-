@@ -8,3 +8,6 @@ create index if not exists certificates_status_created_at_idx
 
 create index if not exists audit_anchors_tx_hash_idx
   on audit_anchors(tx_hash);
+
+create index if not exists cooperatives_created_at_idx
+  on cooperatives(created_at);

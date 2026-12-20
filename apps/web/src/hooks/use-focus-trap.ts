@@ -53,7 +53,21 @@ export interface UseFocusTrapOptions {
 export function useFocusTrap<T extends HTMLElement = HTMLElement>(
   containerRef: RefObject<T | null>,
   options: UseFocusTrapOptions = {},
+): void;
+export function useFocusTrap<T extends HTMLElement = HTMLElement>(
+  containerRef: RefObject<T | null>,
+  active: boolean,
+  onClose?: () => void,
+): void;
+export function useFocusTrap<T extends HTMLElement = HTMLElement>(
+  containerRef: RefObject<T | null>,
+  optionsOrActive: UseFocusTrapOptions | boolean = {},
+  onCloseArg?: () => void,
 ): void {
+  const options: UseFocusTrapOptions =
+    typeof optionsOrActive === 'boolean'
+      ? { active: optionsOrActive, onClose: onCloseArg }
+      : optionsOrActive;
   const { active = true, onClose, initialFocusRef, restoreFocus = true } = options;
 
   const triggerRef = useRef<HTMLElement | null>(null);
@@ -79,7 +93,7 @@ export function useFocusTrap<T extends HTMLElement = HTMLElement>(
     // Move initial focus.
     const focusInitial = () => {
       const preferred = initialFocusRefRef.current?.current;
-      if (preferred) {
+      if (preferred && typeof preferred.focus === 'function') {
         preferred.focus();
         return;
       }
@@ -133,6 +147,14 @@ export function useFocusTrap<T extends HTMLElement = HTMLElement>(
         }
       }
     };
+
+    // If focus is already outside the container when the trap activates, pull it in.
+    if (
+      document.activeElement instanceof HTMLElement &&
+      !container.contains(document.activeElement)
+    ) {
+      focusInitial();
+    }
 
     // Also handle focus escaping the container (e.g. via mouse or programmatic focus).
     const handleFocusIn = (event: FocusEvent) => {

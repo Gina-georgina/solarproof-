@@ -600,7 +600,7 @@ export default function CertificatesPage() {
         )}
 
         {!isLoading && !error && data.length === 0 ? (
-          <CertificatesEmptyState onRegisterMeter={() => router.push('/meters')} />
+          <CertificatesEmptyState onRegisterMeter={() => router.push('/meters/register')} />
         ) : (
         <ErrorBoundary inline label="Certificate table">
         <div className="overflow-hidden rounded-xl border border-gray-200 dark:border-gray-800">

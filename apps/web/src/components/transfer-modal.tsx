@@ -30,12 +30,13 @@ export function TransferModal({ certificateId, kwh, onConfirm, onClose }: Props)
   const [touched, setTouched] = useState(false)
   const dialogRef = useRef<HTMLDivElement>(null)
 
-  // Trap focus inside the dialog, move initial focus to the heading, close on
-  // Escape (unless submitting), and restore focus to the trigger on unmount.
+  // Trap focus inside the dialog, move initial focus to the first focusable
+  // element, close on Escape (unless submitting), and restore focus to the
+  // trigger on unmount.
   useFocusTrap(dialogRef, {
     onEscape: onClose,
     escapeEnabled: !submitting,
-    initialFocus: 'heading',
+    initialFocus: 'first',
   })
 
   function handleAddressChange(value: string) {

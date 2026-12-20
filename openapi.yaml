@@ -100,6 +100,8 @@ tags:
     description: Cooperative-level reporting and summaries
   - name: health
     description: Service health check
+  - name: admin
+    description: Administrative endpoints (admin JWT required)
 
 paths:
   # ---------------------------------------------------------------------------
@@ -1467,6 +1469,51 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /api/admin/operators:
+    get:
+      operationId: listAdminOperators
+      tags: [admin]
+      summary: List operators (cursor-based pagination)
+      description: |
+        Returns operators ordered by `created_at` (descending), paginated with
+        an opaque cursor. Requires an admin JWT.
+
+        Pass `cursor` (the `next_cursor` from the previous response) to fetch
+        the next page. `next_cursor` is `null` when there are no more pages.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - name: cursor
+          in: query
+          description: |
+            Opaque cursor from `next_cursor` in a previous response.
+            Encodes the `created_at` timestamp of the last-seen row.
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Paginated list of operators
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminOperatorListResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not an admin
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Forbidden
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /api/health:
     get:
       operationId: healthCheck
@@ -2277,6 +2324,47 @@ components:
           type: string
           format: date-time
         updated_at:
+          type: string
+          format: date-time
+
+    # ── Admin ─────────────────────────────────────────────────────────────────
+    AdminOperatorListResponse:
+      type: object
+      required: [data, next_cursor, total]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminOperator'
+        next_cursor:
+          type: ['string', 'null']
+          format: date-time
+          description: |
+            Opaque cursor encoding the `created_at` of the last returned row.
+            Pass as `cursor` in the next request. Null when no more pages exist.
+        total:
+          type: integer
+          description: Total number of operators matching the query
+
+    AdminOperator:
+      type: object
+      required: [id, email, role, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        role:
+          type: string
+          enum: [admin, operator]
+        cooperative_id:
+          type: ['string', 'null']
+          format: uuid
+        active:
+          type: boolean
+        created_at:
           type: string
           format: date-time
 
