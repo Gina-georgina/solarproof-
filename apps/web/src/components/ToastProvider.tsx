@@ -44,6 +44,12 @@ export function ToastProvider({ children, cooperativeId }: ToastProviderProps) {
     setToasts((current) => [...current, { ...toast, id: crypto.randomUUID() }])
   }, [])
 
+  // Stable reference for callbacks registered outside React (e.g. offline queue replay).
+  const pushToastRef = useRef(pushToast)
+  useEffect(() => {
+    pushToastRef.current = pushToast
+  }, [pushToast])
+
   const dismissToast = useCallback((id: string) => {
     setToasts((current) => current.filter((toast) => toast.id !== id))
   }, [])
