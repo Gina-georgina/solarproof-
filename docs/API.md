@@ -160,11 +160,12 @@ Public, unauthenticated listing of all verified certificates. Powers the public 
 | `date_to` | ISO date | — | Inclusive upper bound on `issued_at` |
 | `kwh_min` | `number` | — | Inclusive lower bound on `kwh` |
 | `kwh_max` | `number` | — | Inclusive upper bound on `kwh` |
+| `energy_type` | `string` | — | Filter by energy type: `solar`, `wind`, `hydro`, or `biomass` (issue #854) |
 
 **Example request**
 
 ```http
-GET /api/explore/certificates?cooperative=Sunshine&date_from=2026-01-01&kwh_min=1&kwh_max=100&page=2
+GET /api/explore/certificates?cooperative=Sunshine&date_from=2026-01-01&kwh_min=1&kwh_max=100&energy_type=wind&page=2
 ```
 
 **200 response body**
@@ -178,6 +179,8 @@ GET /api/explore/certificates?cooperative=Sunshine&date_from=2026-01-01&kwh_min=
       "issued_at": "2026-04-23T10:00:00.000Z",
       "expires_at": "2027-04-23T10:00:00.000Z",
       "retired": false,
+      "energy_type": "solar",
+      "gs1_link": "https://id.gs1.org/01/09506000134352/21/cert-uuid",
       "cooperative_id": "coop-uuid",
       "cooperative_name": "Sunshine Coop",
       "meter_id": "meter-uuid",
@@ -259,7 +262,9 @@ The same `404` response is returned for a well-formed but unknown 64-char hex ha
     "expired": false,
     "retired": false,
     "retired_at": null,
-    "retired_by": null
+    "retired_by": null,
+    "energy_type": "solar",
+    "gs1_link": "https://id.gs1.org/01/09506000134352/21/uuid"
   },
   "on_chain": {
     "anchor_tx": "stellar-tx-hash",
@@ -281,6 +286,23 @@ The same `404` response is returned for a well-formed but unknown 64-char hex ha
 `meter_proof` is `null` if the associated reading record cannot be found.
 
 `expires_at` is `null` when the certificate has no validity period. `expired` is `true` when `expires_at` is in the past and the certificate has not been retired.
+
+**GS1 Digital Link (issue #853)**
+
+Each certificate carries a GS1 Digital Link URI in the `gs1_link` column of the `certificates` table, formatted as:
+
+```
+https://id.gs1.org/01/<gtin>/21/<cert_id>
+```
+
+- `01` is the GS1 Application Identifier for the GTIN of the issuing cooperative's product.
+- `21` is the GS1 Application Identifier for the serial number, which is the certificate ID.
+- The URI is generated when the certificate is minted and stored in `certificates.gs1_link`.
+- It is displayed on the certificate detail page and encoded in the QR code shown on the `/verify` page, so scanning the code resolves to the GS1 Digital Link URI.
+
+**Energy type (issue #854)**
+
+`energy_type` identifies the generation source of the certificate and is one of `solar`, `wind`, `hydro`, or `biomass`. Certificates minted before the field was introduced default to `solar`. The value is passed through to I-REC(E) issuance and is used to colour-code dashboard charts.
 
 ---
 
@@ -713,6 +735,7 @@ Register a new meter for the authenticated cooperative.
 | `pubkey_hex` | `string` | ✅ | Ed25519 public key — exactly 64 hex chars (32 bytes) |
 | `meter_group` | `string` | ✗ | Logical group label (max 64 chars) |
 | `tags` | `string[]` | ✗ | Array of tag strings (each max 32 chars) |
+| `energy_type` | `string` | ✗ | Energy source for certificates minted from this meter: `solar` (default), `wind`, `hydro`, or `biomass` (issue #854) |
 
 > **Note:** Individual accounts are limited to 1 meter. Cooperative accounts may register unlimited meters.
 
@@ -728,7 +751,8 @@ Content-Type: application/json
   "serial_number": "METER-001",
   "pubkey_hex": "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899",
   "meter_group": "rooftop",
-  "tags": ["phase-1", "south-facing"]
+  "tags": ["phase-1", "south-facing"],
+  "energy_type": "solar"
 }
 ```
 
@@ -869,13 +893,14 @@ List energy certificates with cursor-based pagination.
 | `cursor` | `string` | — | ISO timestamp of `issued_at` from previous page's `next_cursor` |
 | `q` | `string` | — | Prefix search on certificate ID or meter ID |
 | `status` | `"active"` \| `"retired"` | — | Filter by retirement status |
+| `energy_type` | `"solar"` \| `"wind"` \| `"hydro"` \| `"biomass"` | — | Filter by energy type (issue #854) |
 | `date_from` | ISO date | — | Inclusive lower bound on `issued_at` |
 | `date_to` | ISO date | — | Inclusive upper bound on `issued_at` |
 
 **Example request**
 
 ```http
-GET /api/v1/certificates?limit=10&status=active&date_from=2026-01-01
+GET /api/v1/certificates?limit=10&status=active&energy_type=hydro&date_from=2026-01-01
 ```
 
 **200 response body**
@@ -892,6 +917,8 @@ GET /api/v1/certificates?limit=10&status=active&date_from=2026-01-01
       "retired": false,
       "retired_at": null,
       "retired_by": null,
+      "energy_type": "solar",
+      "gs1_link": "https://id.gs1.org/01/09506000134352/21/cert-uuid",
       "mint_tx_hash": "stellar-tx-hash",
       "meter_id": "meter-uuid"
     }
@@ -963,6 +990,7 @@ Authorization: Bearer <jwt>
   "productionStart": "2026-04-23T00:00:00.000Z",
   "productionEnd": "2026-04-23T23:59:59.000Z",
   "volume": 0.0000125,
+  "energyType": "solar",
   "validityPeriod": {
     "start": "2026-04-23T00:00:00.000Z",
     "end": "2027-04-23T00:00:00.000Z"
@@ -971,7 +999,7 @@ Authorization: Bearer <jwt>
 }
 ```
 
-`validityPeriod.end` is derived from the certificate's `expires_at`; it is `null` when the certificate has no expiry.
+`validityPeriod.end` is derived from the certificate's `expires_at`; it is `null` when the certificate has no expiry. `energyType` is the certificate's `energy_type` (`solar`, `wind`, `hydro`, or `biomass`) and is forwarded to EAC issuance by the I-REC bridge (issue #854).
 
 **Responses**
 

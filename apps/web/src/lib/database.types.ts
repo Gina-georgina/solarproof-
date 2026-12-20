@@ -4,9 +4,9 @@ export interface Database {
   public: {
     Tables: {
       cooperatives: {
-        Row: { id: string; name: string; admin_address: string; created_at: string; suspended: boolean; account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean }
-        Insert: { name: string; admin_address: string; suspended?: boolean; account_type?: 'individual' | 'cooperative'; evm_nft_enabled?: boolean }
-        Update: Partial<{ name: string; admin_address: string; suspended: boolean; account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean }>
+        Row: { id: string; name: string; admin_address: string; created_at: string; suspended: boolean; account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean; onboarding_steps: Json | null }
+        Insert: { name: string; admin_address: string; suspended?: boolean; account_type?: 'individual' | 'cooperative'; evm_nft_enabled?: boolean; onboarding_steps?: Json | null }
+        Update: Partial<{ name: string; admin_address: string; suspended: boolean; account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean; onboarding_steps: Json | null }>
         Relationships: []
       }
       proposals: {
@@ -35,16 +35,19 @@ export interface Database {
           name: string; pubkey_hex: string; active: boolean; created_at: string
           api_key: string; meter_group: string | null; tags: string[]
           revoked_at: string | null; revocation_reason: string | null
+          energy_type: 'solar' | 'wind' | 'hydro' | 'biomass'
         }
         Insert: {
           cooperative_id: string; serial_number: string; name: string; pubkey_hex: string
           active: boolean; api_key?: string; meter_group?: string | null; tags?: string[]
           revoked_at?: string | null; revocation_reason?: string | null
+          energy_type?: 'solar' | 'wind' | 'hydro' | 'biomass'
         }
         Update: Partial<{
           cooperative_id: string; serial_number: string; name: string; pubkey_hex: string
           active: boolean; api_key: string; meter_group: string | null; tags: string[]
           revoked_at: string | null; revocation_reason: string | null
+          energy_type: 'solar' | 'wind' | 'hydro' | 'biomass'
         }>
         Relationships: []
       }
@@ -94,6 +97,8 @@ export interface Database {
           evm_tx_hash: string | null
           evm_issuance_status: 'pending' | 'issued' | 'failed' | null
           evm_issued_at: string | null
+          gs1_link: string | null
+          energy_type: 'solar' | 'wind' | 'hydro' | 'biomass'
         }
         Insert: {
           cooperative_id: string; reading_id: string
@@ -109,6 +114,8 @@ export interface Database {
           evm_tx_hash?: string | null
           evm_issuance_status?: 'pending' | 'issued' | 'failed' | null
           evm_issued_at?: string | null
+          gs1_link?: string | null
+          energy_type?: 'solar' | 'wind' | 'hydro' | 'biomass'
         }
         Update: Partial<{
           cooperative_id: string; reading_id: string
@@ -125,6 +132,8 @@ export interface Database {
           evm_tx_hash: string | null
           evm_issuance_status: 'pending' | 'issued' | 'failed' | null
           evm_issued_at: string | null
+          gs1_link: string | null
+          energy_type: 'solar' | 'wind' | 'hydro' | 'biomass'
         }>
         Relationships: [{ foreignKeyName: 'certificates_reading_id_fkey'; columns: ['reading_id']; referencedRelation: 'readings'; referencedColumns: ['id'] }]
       }

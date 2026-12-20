@@ -5,9 +5,36 @@ import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YA
 import { Wifi, WifiOff, Radio } from 'lucide-react'
 import { ErrorBoundary } from '@/components/error-boundary'
 
+type EnergyType = 'solar' | 'wind' | 'hydro' | 'biomass'
+
+const ENERGY_TYPES: EnergyType[] = ['solar', 'wind', 'hydro', 'biomass']
+
+// Okabe–Ito derived hues, each >=4.5:1 contrast on white (WCAG 2.1 AA) and
+// distinguishable under deuteranopia, protanopia, and tritanopia simulations.
+const ENERGY_TYPE_COLORS: Record<EnergyType, string> = {
+  solar: 'var(--chart-energy-solar, #b45309)',
+  wind: 'var(--chart-energy-wind, #005a8f)',
+  hydro: 'var(--chart-energy-hydro, #0f766e)',
+  biomass: 'var(--chart-energy-biomass, #7c3aed)',
+}
+
+const ENERGY_TYPE_LABELS: Record<EnergyType, string> = {
+  solar: 'Solar',
+  wind: 'Wind',
+  hydro: 'Hydro',
+  biomass: 'Biomass',
+}
+
+function normalizeEnergyType(value: unknown): EnergyType {
+  return typeof value === 'string' && (ENERGY_TYPES as string[]).includes(value)
+    ? (value as EnergyType)
+    : 'solar'
+}
+
 interface ChartPoint {
   label: string
   energy: number
+  energy_type: EnergyType
 }
 
 const POLL_INTERVAL_MS = 30_000
@@ -17,13 +44,14 @@ async function fetchRecentReadings(): Promise<ChartPoint[]> {
     const res = await fetch('/api/readings?limit=20')
     if (!res.ok) return []
     const json = await res.json()
-    const rows: { timestamp: string; kwh: number }[] = json.data ?? []
+    const rows: { timestamp: string; kwh: number; energy_type?: string }[] = json.data ?? []
     return rows
       .slice()
       .reverse()
       .map((r) => ({
         label: new Date(r.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         energy: r.kwh,
+        energy_type: normalizeEnergyType(r.energy_type),
       }))
   } catch {
     return []
@@ -52,11 +80,12 @@ function DashboardChartContent() {
     if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null }
   }, [])
 
-  const appendReading = useCallback((kwh: number, timestamp: string) => {
+  const appendReading = useCallback((kwh: number, timestamp: string, energyType?: string) => {
     setData((prev) => {
       const point: ChartPoint = {
         label: new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         energy: kwh,
+        energy_type: normalizeEnergyType(energyType),
       }
       const next = [...prev, point]
       return next.length > 20 ? next.slice(next.length - 20) : next
@@ -85,7 +114,7 @@ function DashboardChartContent() {
         if (!mountedRef.current) return
         try {
           const reading = JSON.parse(event.data as string)
-          appendReading(reading.kwh, reading.timestamp)
+          appendReading(reading.kwh, reading.timestamp, reading.energy_type)
         } catch { /* ignore malformed messages */ }
       }
 
@@ -167,21 +196,29 @@ function DashboardChartContent() {
   // docs/COLOR_CONTRAST_AUDIT.md). Okabe–Ito derived hues remain distinguishable
   // under deuteranopia, protanopia, and tritanopia simulations.
   const CHART_COLORS = {
-    // #005a8f on white yields ~6.4:1 contrast (WCAG 2.1 AA compliant).
-    energy: 'var(--chart-energy, #005a8f)',
-    energyPattern: 'var(--chart-energy-pattern, #005a8f)',
     // Axis/tick text color with >=4.5:1 contrast on white.
     axis: 'var(--chart-axis, #4b5563)',
   }
 
-  const legendItems = [
-    {
-      value: 'Energy (kWh)',
-      color: CHART_COLORS.energy,
-      pattern: 'diagonal',
-      description: 'Energy output in kilowatt-hours shown as a blue filled area with a diagonal hatch pattern',
-    },
-  ]
+  // Energy types present in the current data set, in stable display order.
+  const presentEnergyTypes = ENERGY_TYPES.filter((t) => data.some((p) => p.energy_type === t))
+
+  // One series per energy type; points without a matching type are omitted from
+  // that series so each type renders with its own colour, gradient, and pattern.
+  const seriesData = data.map((point) => {
+    const row: Record<string, string | number | null> = { label: point.label }
+    for (const type of ENERGY_TYPES) {
+      row[type] = point.energy_type === type ? point.energy : null
+    }
+    return row
+  })
+
+  const legendItems = presentEnergyTypes.map((type) => ({
+    value: `${ENERGY_TYPE_LABELS[type]} (kWh)`,
+    color: ENERGY_TYPE_COLORS[type],
+    pattern: 'diagonal',
+    description: `${ENERGY_TYPE_LABELS[type]} energy output in kilowatt-hours, shown as a filled area with a diagonal hatch pattern in its energy-type colour`,
+  }))
 
   return (
     <section className="rounded-3xl border border-gray-200 bg-white p-6 shadow-sm">
@@ -208,10 +245,10 @@ function DashboardChartContent() {
         </div>
 
         <p id="live-generation-desc" className="sr-only">
-          Area chart of the most recent meter readings showing kilowatt-hours generated over time. {updateMode} {dataSummary}
+          Area chart of the most recent meter readings showing kilowatt-hours generated over time, colour-coded by energy type. {updateMode} {dataSummary}
         </p>
         <p id="live-generation-legend" className="sr-only">
-          Legend: Energy output in kWh, shown as a blue filled area with a diagonal hatch pattern.
+          Legend: Energy output in kWh is colour-coded by energy type — solar in amber, wind in blue, hydro in teal, and biomass in violet — each with a diagonal hatch pattern.
         </p>
 
         {/* Keyboard-navigable chart region */}
@@ -229,44 +266,63 @@ function DashboardChartContent() {
               onBlur={() => setFocusedIndex(null)}
             >
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={data} margin={{ top: 10, right: 0, left: 0, bottom: 0 }}>
+                <AreaChart data={seriesData} margin={{ top: 10, right: 0, left: 0, bottom: 0 }}>
                   <defs>
-                    <linearGradient id="energyGradient" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor={CHART_COLORS.energy} stopOpacity={0.4} />
-                      <stop offset="95%" stopColor={CHART_COLORS.energy} stopOpacity={0.05} />
-                    </linearGradient>
+                    {ENERGY_TYPES.map((type) => (
+                      <linearGradient key={`gradient-${type}`} id={`energyGradient-${type}`} x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor={ENERGY_TYPE_COLORS[type]} stopOpacity={0.4} />
+                        <stop offset="95%" stopColor={ENERGY_TYPE_COLORS[type]} stopOpacity={0.05} />
+                      </linearGradient>
+                    ))}
                     {/* Pattern fills act as a secondary differentiator alongside color */}
-                    <pattern id="energyPattern" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-                      <rect width="8" height="8" fill={CHART_COLORS.energy} fillOpacity={0.12} />
-                      <line x1="0" y1="0" x2="0" y2="8" stroke={CHART_COLORS.energyPattern} strokeWidth={2} strokeOpacity={0.55} />
-                    </pattern>
+                    {ENERGY_TYPES.map((type) => (
+                      <pattern
+                        key={`pattern-${type}`}
+                        id={`energyPattern-${type}`}
+                        width="8"
+                        height="8"
+                        patternUnits="userSpaceOnUse"
+                        patternTransform="rotate(45)"
+                      >
+                        <rect width="8" height="8" fill={ENERGY_TYPE_COLORS[type]} fillOpacity={0.12} />
+                        <line x1="0" y1="0" x2="0" y2="8" stroke={ENERGY_TYPE_COLORS[type]} strokeWidth={2} strokeOpacity={0.55} />
+                      </pattern>
+                    ))}
                   </defs>
                   <CartesianGrid stroke="#e5e7eb" strokeDasharray="3 3" vertical={false} />
                   <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fill: CHART_COLORS.axis }} />
                   <YAxis axisLine={false} tickLine={false} tick={{ fill: CHART_COLORS.axis }} />
                   <Tooltip wrapperStyle={{ borderRadius: 12, border: 'none', boxShadow: '0 10px 30px rgba(15, 23, 42, 0.08)' }} />
-                  <Area
-                    type="monotone"
-                    dataKey="energy"
-                    stroke={CHART_COLORS.energy}
-                    fill="url(#energyGradient)"
-                    strokeWidth={3}
-                    isAnimationActive={false}
-                    name="Energy (kWh)"
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="energy"
-                    stroke="none"
-                    fill="url(#energyPattern)"
-                    strokeWidth={0}
-                    isAnimationActive={false}
-                    name="Energy pattern"
-                    legendType="none"
-                    tooltipType="none"
-                    activeDot={false}
-                    dot={false}
-                  />
+                  {ENERGY_TYPES.map((type) => (
+                    <Area
+                      key={type}
+                      type="monotone"
+                      dataKey={type}
+                      stroke={ENERGY_TYPE_COLORS[type]}
+                      fill={`url(#energyGradient-${type})`}
+                      strokeWidth={3}
+                      isAnimationActive={false}
+                      connectNulls={false}
+                      name={`${ENERGY_TYPE_LABELS[type]} (kWh)`}
+                    />
+                  ))}
+                  {ENERGY_TYPES.map((type) => (
+                    <Area
+                      key={`${type}-pattern`}
+                      type="monotone"
+                      dataKey={type}
+                      stroke="none"
+                      fill={`url(#energyPattern-${type})`}
+                      strokeWidth={0}
+                      isAnimationActive={false}
+                      connectNulls={false}
+                      name={`${ENERGY_TYPE_LABELS[type]} pattern`}
+                      legendType="none"
+                      tooltipType="none"
+                      activeDot={false}
+                      dot={false}
+                    />
+                  ))}
                 </AreaChart>
               </ResponsiveContainer>
             </div>
@@ -278,18 +334,20 @@ function DashboardChartContent() {
                 <thead>
                   <tr>
                     <th scope="col">Time</th>
+                    <th scope="col">Energy type</th>
                     <th scope="col">Energy (kWh)</th>
                   </tr>
                 </thead>
                 <tbody>
                   {data.length === 0 ? (
                     <tr>
-                      <td colSpan={2}>No readings loaded yet.</td>
+                      <td colSpan={3}>No readings loaded yet.</td>
                     </tr>
                   ) : (
                     data.map((point, i) => (
                       <tr key={i}>
                         <th scope="row">{point.label}</th>
+                        <td>{ENERGY_TYPE_LABELS[point.energy_type]}</td>
                         <td>{point.energy.toFixed(3)}</td>
                       </tr>
                     ))
@@ -306,7 +364,7 @@ function DashboardChartContent() {
                 aria-atomic="true"
                 className="mt-2 rounded-md border border-yellow-200 bg-yellow-50 px-3 py-1.5 text-xs text-yellow-800 dark:border-yellow-800 dark:bg-yellow-950/30 dark:text-yellow-300"
               >
-                Point {(focusedIndex ?? 0) + 1} of {data.length}: {focusedPoint.label} — {focusedPoint.energy.toFixed(3)} kWh
+                Point {(focusedIndex ?? 0) + 1} of {data.length}: {focusedPoint.label} — {focusedPoint.energy.toFixed(3)} kWh ({ENERGY_TYPE_LABELS[focusedPoint.energy_type]})
               </div>
             )}
             {data.length > 0 && (
@@ -321,16 +379,16 @@ function DashboardChartContent() {
               aria-label="Chart legend"
               className="mt-3 flex items-center gap-4 text-xs text-gray-600 dark:text-gray-400"
             >
-              {legendItems.map((item) => (
+              {legendItems.map((item, idx) => (
                 <div key={item.value} className="flex items-center gap-1.5">
                   <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" className="inline-block">
                     <defs>
-                      <pattern id="legendEnergyPattern" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                      <pattern id={`legendEnergyPattern-${idx}`} width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
                         <rect width="6" height="6" fill={item.color} fillOpacity={0.12} />
                         <line x1="0" y1="0" x2="0" y2="6" stroke={item.color} strokeWidth={1.5} strokeOpacity={0.55} />
                       </pattern>
                     </defs>
-                    <rect width="12" height="12" rx="2" fill={`url(#legendEnergyPattern)`} stroke={item.color} strokeWidth={1.5} />
+                    <rect width="12" height="12" rx="2" fill={`url(#legendEnergyPattern-${idx})`} stroke={item.color} strokeWidth={1.5} />
                   </svg>
                   <span aria-label={item.description}>{item.value}</span>
                 </div>
@@ -350,6 +408,7 @@ function DashboardChartContent() {
                 <thead>
                   <tr>
                     <th scope="col" className="py-2 pr-4 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Time</th>
+                    <th scope="col" className="py-2 pr-4 text-left text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Energy type</th>
                     <th scope="col" className="py-2 text-right text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Energy (kWh)</th>
                   </tr>
                 </thead>
@@ -357,6 +416,16 @@ function DashboardChartContent() {
                   {data.map((point, i) => (
                     <tr key={i} className="hover:bg-gray-50 dark:hover:bg-gray-800/40">
                       <td className="py-2 pr-4 text-gray-700 dark:text-gray-300">{point.label}</td>
+                      <td className="py-2 pr-4 text-gray-700 dark:text-gray-300">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            aria-hidden="true"
+                            className="inline-block h-2.5 w-2.5 rounded-sm"
+                            style={{ backgroundColor: ENERGY_TYPE_COLORS[point.energy_type] }}
+                          />
+                          {ENERGY_TYPE_LABELS[point.energy_type]}
+                        </span>
+                      </td>
                       <td className="py-2 text-right font-mono text-gray-900 dark:text-gray-100">{point.energy.toFixed(3)}</td>
                     </tr>
                   ))}

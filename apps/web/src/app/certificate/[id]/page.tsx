@@ -226,9 +226,34 @@ export default async function CertificatePage({
               {cert.anchor_tx_hash ?? '—'}
             </dd>
           </div>
+          {cert.gs1_link && (
+            <div className="sm:col-span-2">
+              <dt className="text-xs font-medium uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                GS1 Digital Link
+              </dt>
+              <dd className="break-all">
+                <a
+                  href={cert.gs1_link}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-mono text-xs text-blue-600 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-yellow-400 rounded dark:text-blue-400"
+                >
+                  {cert.gs1_link}
+                  <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                </a>
+                <div className="mt-1">
+                  <CopyableText
+                    value={cert.gs1_link}
+                    displayValue="Copy GS1 URI"
+                    className="text-xs text-gray-500 dark:text-gray-400"
+                  />
+                </div>
+              </dd>
+            </div>
+          )}
         </dl>
         <div className="print-qr shrink-0 self-center sm:self-start">
-          <CertificateQRCode certificateId={id} />
+          <CertificateQRCode certificateId={id} gs1Link={cert.gs1_link ?? undefined} />
         </div>
       </section>
 
