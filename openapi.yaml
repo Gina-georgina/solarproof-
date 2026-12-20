@@ -49,6 +49,25 @@ info:
     | `POST /api/readings` | 10 requests | 60 seconds | Client IP |
     | `GET /api/verify` (and `/api/verify/{id}`, `/api/v1/verify/{certificateId}`) | 30 requests | 60 seconds | Client IP |
     | Meter reading submissions (`POST /api/readings`) | 60 requests | 60 seconds | Meter public key |
+    | Batch reading submissions (`POST /api/v1/readings/batch`) | 1 request | 10 seconds | Meter public key |
+    | Public API key requests (`GET /api/v1/certificates`, `GET /api/v1/verify`) | 100 requests | 60 seconds | API key |
+
+    ## Public API keys
+
+    Third-party developers (auditors, marketplaces) can access read-only certificate
+    data without an operator account by presenting a public API key in the
+    `X-API-Key` header:
+
+    ```
+    X-API-Key: <public_api_key>
+    ```
+
+    Public API keys are created and revoked by cooperative admins via
+    `POST /api/admin/api-keys` and `POST /api/admin/api-keys/{id}/revoke`.
+    Keys are read-only: they grant access only to `GET /api/v1/certificates` and
+    `GET /api/v1/verify` (scopes `certificates:read` and `verify:read`), and are
+    rate limited to 100 requests per minute per key. Revoked keys are rejected
+    with `401 Unauthorized`.
 
     ### Rate limit headers
 
@@ -100,6 +119,8 @@ tags:
     description: Cooperative-level reporting and summaries
   - name: health
     description: Service health check
+  - name: admin
+    description: Cooperative admin operations (API key management)
 
 paths:
   # ---------------------------------------------------------------------------
@@ -476,17 +497,38 @@ paths:
               schema:
                 $ref: '#/components/schemas/ReadingError'
 
-  /api/readings/batch:
+  /api/v1/readings/batch:
     post:
-      operationId: submitReadingsBatch
+      operationId: submitReadingsBatchV1
       tags: [readings]
-      summary: Submit up to 100 signed meter readings in one request
-      deprecated: true
+      summary: Submit up to 50 signed meter readings in one request
       description: |
-        Each reading is validated, anchored, and minted independently.
-        Returns per-reading status. HTTP 207 Multi-Status when at least one
-        reading succeeded; HTTP 400 when all failed.
+        High-frequency meters that buffer readings locally can submit multiple
+        readings in a single HTTP call to reduce network overhead.
+
+        Each reading is validated, anchored, and minted independently. Partial
+        success is returned: the response contains the readings that succeeded
+        and, for each failure, the index of the reading in the request array
+        and an error message.
+
+        **Idempotency:** send an `Idempotency-Key` header to make the entire
+        batch idempotent. Replaying the same key returns the cached response
+        for the batch instead of re-processing the readings.
+
+        **Rate limit:** 1 batch per 10 seconds per meter (meter public key).
       security: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: |
+            Unique key for the entire batch. Replaying the same key returns the
+            cached batch response without re-processing any reading.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+          example: batch-2026-01-15-meter-001
       requestBody:
         required: true
         content:
@@ -496,7 +538,7 @@ paths:
               items:
                 $ref: '#/components/schemas/ReadingRequest'
               minItems: 1
-              maxItems: 100
+              maxItems: 50
             example:
               - meter_id: a1b2c3d4-e5f6-7890-abcd-ef1234567890
                 kwh: 12.5
@@ -508,9 +550,62 @@ paths:
                 timestamp: 1745366460
                 signature_hex: "4b3e9f0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f09b"
                 nonce: "unique-nonce-def456"
+      x-rate-limit-limit: 1
+      x-rate-limit-window-seconds: 10
+      x-rate-limit-scope: meter
       responses:
-        '207':
-          description: Partial or full success — check per-reading status
+        '200':
+          description: Batch processed — check `succeeded` and `failed` for per-reading results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchReadingResponse'
+              example:
+                succeeded:
+                  - index: 0
+                    reading_id: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+                    anchor_tx_hash: abc123def456
+                    mint_tx_hash: def456abc123
+                failed:
+                  - index: 1
+                    error: Invalid meter signature
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /api/readings/batch:
+    post:
+      operationId: submitReadingsBatch
+      tags: [readings]
+      summary: "[Deprecated] Use /api/v1/readings/batch"
+      deprecated: true
+      description: |
+        Legacy alias of `POST /api/v1/readings/batch`. Accepts up to 50 readings
+        and returns partial success as `{ succeeded, failed }`.
+      security: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Unique key for the entire batch
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: '#/components/schemas/ReadingRequest'
+              minItems: 1
+              maxItems: 50
+      responses:
+        '200':
+          description: Batch processed — check `succeeded` and `failed` for per-reading results
           headers:
             Deprecation:
               $ref: '#/components/headers/Deprecation'
@@ -523,18 +618,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/BatchReadingResponse'
         '400':
-          description: All readings failed or request body invalid
-          headers:
-            Deprecation:
-              $ref: '#/components/headers/Deprecation'
-            Sunset:
-              $ref: '#/components/headers/Sunset'
-            Link:
-              $ref: '#/components/headers/Link'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/BatchReadingResponse'
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
 
   /api/verify:
     get:
@@ -662,7 +748,13 @@ paths:
         as the `certificateId` path parameter.
 
         Results are cached for 60 seconds. Rate limited to 30 requests per minute per IP.
-      security: []
+
+        **Public API keys:** a read-only public API key with the `verify:read` scope
+        may be supplied via the `X-API-Key` header instead of a JWT. API key
+        requests are rate limited to 100 requests per minute per key.
+      security:
+        - {}
+        - publicApiKey: []
       x-rate-limit-limit: 30
       x-rate-limit-window-seconds: 60
       x-rate-limit-scope: ip
@@ -850,6 +942,165 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalError'
+
+  /api/v1/certificates:
+    get:
+      operationId: listCertificatesV1
+      tags: [certificates]
+      summary: List certificates (cursor-based pagination, v1)
+      description: |
+        Supports filtering by status, date range, and text search.
+        No authentication required.
+
+        **Public API keys:** a read-only public API key with the `certificates:read`
+        scope may be supplied via the `X-API-Key` header. API key requests are
+        rate limited to 100 requests per minute per key.
+      security:
+        - {}
+        - publicApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - name: cursor
+          in: query
+          description: |
+            Opaque cursor from `next_cursor` in a previous response.
+            Encodes the `issued_at` timestamp of the last-seen row.
+            Takes precedence over `page` when both are provided.
+          schema:
+            type: string
+            format: date-time
+        - name: page
+          in: query
+          deprecated: true
+          description: |
+            **Deprecated** — use `cursor` instead.
+            1-based page number for backward-compatible offset pagination.
+          schema:
+            type: integer
+            minimum: 1
+        - name: q
+          in: query
+          description: Prefix search on certificate ID or meter ID
+          schema:
+            type: string
+        - name: status
+          in: query
+          description: Filter by retirement status
+          schema:
+            type: string
+            enum: [active, retired]
+        - name: date_from
+          in: query
+          description: Inclusive lower bound on `issued_at` (ISO date)
+          schema:
+            type: string
+            format: date
+        - name: date_to
+          in: query
+          description: Inclusive upper bound on `issued_at` (ISO date)
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Paginated list of certificates
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CertificateListResponse'
+        '401':
+          description: API key invalid or revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Invalid or revoked API key
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/admin/api-keys:
+    post:
+      operationId: createPublicApiKey
+      tags: [admin]
+      summary: Create a read-only public API key for a cooperative
+      description: |
+        Creates a public (non-operator) API key scoped to the caller's cooperative.
+        The key is read-only and grants access only to `GET /api/v1/certificates`
+        and `GET /api/v1/verify` (scopes `certificates:read` and `verify:read`).
+        Requests made with the key are rate limited to 100 requests per minute
+        per key.
+
+        The full key value is returned only once, at creation time.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateApiKeyRequest'
+            example:
+              name: Auditor read-only key
+              scopes: [certificates:read, verify:read]
+      responses:
+        '201':
+          description: API key created — the key value is shown only once
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiKeyWithSecret'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not a cooperative admin
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Admin role required
+
+  /api/admin/api-keys/{id}/revoke:
+    post:
+      operationId: revokePublicApiKey
+      tags: [admin]
+      summary: Revoke a public API key
+      description: |
+        Permanently revokes a public API key. Subsequent requests using the key
+        are rejected with `401 Unauthorized`.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: API key UUID
+          schema:
+            type: string
+            format: uuid
+          example: 5c4b3a29-1f0e-4d3c-8b7a-6f5e4d3c2b1a
+      responses:
+        '200':
+          description: API key revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiKey'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not a cooperative admin
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          $ref: '#/components/responses/NotFound'
 
   /api/certificates:
     get:
@@ -1524,6 +1775,15 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: Supabase JWT obtained from `POST /api/auth/login`
+    publicApiKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        Read-only public API key created via `POST /api/admin/api-keys`.
+        Grants access only to `GET /api/v1/certificates` (scope `certificates:read`)
+        and `GET /api/v1/verify` (scope `verify:read`). Rate limited to 100
+        requests per minute per key.
 
   headers:
     ApiVersion:
@@ -1785,43 +2045,46 @@ components:
 
     BatchReadingResponse:
       type: object
-      required: [succeeded, failed, results]
+      description: |
+        Partial-success result of a batch reading submission. Each reading in
+        the request is validated independently; successful readings appear in
+        `succeeded` and failures appear in `failed` with their request index.
+      required: [succeeded, failed]
       properties:
         succeeded:
-          type: integer
-        failed:
-          type: integer
-        results:
           type: array
+          description: Readings that were accepted, anchored, and minted
           items:
-            oneOf:
-              - type: object
-                required: [index, status, reading_id, anchor_tx_hash, mint_tx_hash]
-                properties:
-                  index:
-                    type: integer
-                  status:
-                    type: string
-                    enum: [success]
-                  reading_id:
-                    type: string
-                    format: uuid
-                  anchor_tx_hash:
-                    type: string
-                  mint_tx_hash:
-                    type: string
-              - type: object
-                required: [index, status, error, code]
-                properties:
-                  index:
-                    type: integer
-                  status:
-                    type: string
-                    enum: [error]
-                  error:
-                    type: string
-                  code:
-                    type: integer
+            type: object
+            required: [index, reading_id, anchor_tx_hash, mint_tx_hash]
+            properties:
+              index:
+                type: integer
+                description: Zero-based index of the reading in the request array
+              reading_id:
+                type: string
+                format: uuid
+              anchor_tx_hash:
+                type: string
+              mint_tx_hash:
+                type: string
+        failed:
+          type: array
+          description: Readings that failed validation or processing
+          items:
+            type: object
+            required: [index, error]
+            properties:
+              index:
+                type: integer
+                description: Zero-based index of the reading in the request array
+              error:
+                type: string
+                description: Human-readable reason the reading was rejected
+              code:
+                type: integer
+                description: Optional HTTP-style status code for the failure
+=======
 
     TracerDiagnosis:
       type: object
@@ -1836,6 +2099,70 @@ components:
         replayed_at:
           type: string
           format: date-time
+
+    # ── API keys ──────────────────────────────────────────────────────────────
+    CreateApiKeyRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Human-readable label for the key
+          example: Auditor read-only key
+        scopes:
+          type: array
+          description: |
+            Read-only scopes granted to the key. Defaults to both
+            `certificates:read` and `verify:read` when omitted.
+          items:
+            type: string
+            enum: [certificates:read, verify:read]
+          default: [certificates:read, verify:read]
+          example: [certificates:read, verify:read]
+
+    ApiKey:
+      type: object
+      required: [id, name, type, scopes, cooperative_id, created_at, revoked]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        type:
+          type: string
+          enum: [public]
+          description: Public (non-operator) read-only API key
+        scopes:
+          type: array
+          items:
+            type: string
+            enum: [certificates:read, verify:read]
+        cooperative_id:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        revoked:
+          type: boolean
+        revoked_at:
+          type: ['string', 'null']
+          format: date-time
+
+    ApiKeyWithSecret:
+      allOf:
+        - $ref: '#/components/schemas/ApiKey'
+        - type: object
+          required: [key]
+          properties:
+            key:
+              type: string
+              description: |
+                The full API key value. Returned only once at creation time;
+                send it in the `X-API-Key` header.
 
     # ── Certificates ──────────────────────────────────────────────────────────
     CertificateListResponse:

@@ -64,6 +64,42 @@ export function checkUnverifiedVerifyRateLimit(ip: string): RateLimitResult {
   )
 }
 
+/** Batch readings endpoint policy: 1 batch per 10 s per meter. */
+export const BATCH_RATE_LIMIT = {
+  limit: 1,
+  windowMs: 10_000,
+} as const
+
+/** Public (read-only) API key policy: 100 requests / 60 s per key. */
+export const PUBLIC_API_KEY_RATE_LIMIT = {
+  limit: 100,
+  windowMs: 60_000,
+} as const
+
+/**
+ * Rate-limit helper for the batch readings endpoint.
+ * Uses the key `meter:batch:<meterId>` so it never collides with other routes.
+ */
+export function checkBatchRateLimit(meterId: string): RateLimitResult {
+  return checkRateLimit(
+    `meter:batch:${meterId}`,
+    BATCH_RATE_LIMIT.limit,
+    BATCH_RATE_LIMIT.windowMs,
+  )
+}
+
+/**
+ * Rate-limit helper for public (read-only) API keys.
+ * Uses the key `apikey:<keyId>` so it never collides with IP-based buckets.
+ */
+export function checkPublicApiKeyRateLimit(keyId: string): RateLimitResult {
+  return checkRateLimit(
+    `apikey:${keyId}`,
+    PUBLIC_API_KEY_RATE_LIMIT.limit,
+    PUBLIC_API_KEY_RATE_LIMIT.windowMs,
+  )
+}
+
 /**
  * Returns true when the request carries a valid internal admin token,
  * allowing verification (bot challenge + rate limit) to be bypassed for

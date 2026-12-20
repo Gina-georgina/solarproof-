@@ -56,7 +56,18 @@ function getPoolSize(): number {
 
 export const supabase = createClient<Database>(
   env.NEXT_PUBLIC_SUPABASE_URL || 'http://localhost',
-  env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'placeholder'
+  env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'placeholder',
+  {
+    auth: {
+      // PKCE (OAuth 2.1) — prevents authorization code interception.
+      // The code verifier is stored in browser storage and the auth code is
+      // exchanged server-side in the Next.js callback route.
+      flowType: 'pkce',
+      detectSessionInUrl: true,
+      persistSession: true,
+      autoRefreshToken: true,
+    },
+  }
 )
 
 /**

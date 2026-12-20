@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { createClient } from '@supabase/supabase-js'
-import { randomUUID } from 'crypto'
+import { createHash, randomBytes, randomUUID } from 'crypto'
 import { env } from '@/env'
 import {
   isAccountLocked,
@@ -11,6 +11,22 @@ import {
 } from '@/lib/account-lockout'
 import { sendLockoutEmail } from '@/lib/email'
 import { hashRefreshToken, storeRefreshToken } from '@/lib/refresh-token-store'
+import { PKCE_VERIFIER_COOKIE, PKCE_COOKIE_MAX_AGE } from '@/lib/pkce'
+
+/**
+ * Generates a PKCE code verifier (RFC 7636 §4.1): 43–128 characters from the
+ * unreserved set, using 32 random bytes base64url-encoded (43 chars).
+ */
+export function generateCodeVerifier(): string {
+  return randomBytes(32).toString('base64url')
+}
+
+/**
+ * Derives the S256 code challenge from a code verifier (RFC 7636 §4.2).
+ */
+export function generateCodeChallenge(verifier: string): string {
+  return createHash('sha256').update(verifier).digest('base64url')
+}
 
 const LoginSchema = z.object({
   email: z.string().trim().email(),
@@ -118,6 +134,68 @@ export async function POST(req: NextRequest) {
   res.cookies.set(REFRESH_TOKEN_COOKIE, data.session.refresh_token, {
     ...cookieOptions,
     maxAge: 60 * 24 * 60 * 60, // 60 days
+  })
+
+  return res
+}
+
+/**
+ * GET /api/auth/login?provider=<provider>&redirect_to=<path>
+ *
+ * Initiates the Supabase OAuth flow using PKCE (issue #868).
+ *
+ * The code verifier is generated server-side and stored in an HttpOnly cookie;
+ * only the S256 code_challenge is sent to Supabase. The authorization code is
+ * exchanged for a session server-side in /api/auth/callback, so no access
+ * token is ever exposed in the URL fragment (implicit flow is not used).
+ */
+export async function GET(req: NextRequest) {
+  const provider = req.nextUrl.searchParams.get('provider') ?? 'github'
+  const redirectTo = req.nextUrl.searchParams.get('redirect_to') ?? '/'
+
+  // Only allow same-origin relative redirect targets to avoid open redirects.
+  const safeRedirectTo = redirectTo.startsWith('/') && !redirectTo.startsWith('//')
+    ? redirectTo
+    : '/'
+
+  const codeVerifier = generateCodeVerifier()
+  const codeChallenge = generateCodeChallenge(codeVerifier)
+
+  const supabase = createClient(
+    env.NEXT_PUBLIC_SUPABASE_URL,
+    env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+    { auth: { persistSession: false, flowType: 'pkce' } }
+  )
+
+  const callbackUrl = new URL('/api/auth/callback', req.nextUrl.origin)
+  callbackUrl.searchParams.set('redirect_to', safeRedirectTo)
+
+  const { data, error } = await supabase.auth.signInWithOAuth({
+    provider: provider as Parameters<typeof supabase.auth.signInWithOAuth>[0]['provider'],
+    options: {
+      redirectTo: callbackUrl.toString(),
+      skipBrowserRedirect: true,
+      queryParams: {
+        code_challenge: codeChallenge,
+        code_challenge_method: 'S256',
+      },
+    },
+  })
+
+  if (error || !data?.url) {
+    console.error('[oauth] failed to initiate PKCE flow', error)
+    return NextResponse.json({ error: 'Failed to initiate OAuth login' }, { status: 500 })
+  }
+
+  const isProduction = process.env.NODE_ENV === 'production'
+  const res = NextResponse.redirect(data.url, { status: 302 })
+
+  res.cookies.set(PKCE_VERIFIER_COOKIE, codeVerifier, {
+    httpOnly: true,
+    secure: isProduction,
+    sameSite: 'lax' as const,
+    path: '/',
+    maxAge: PKCE_COOKIE_MAX_AGE,
   })
 
   return res

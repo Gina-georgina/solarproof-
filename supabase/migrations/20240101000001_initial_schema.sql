@@ -12,7 +12,7 @@ create table meters (
   id uuid primary key default gen_random_uuid(),
   cooperative_id uuid not null references cooperatives(id) on delete cascade,
   serial_number text not null unique,
-  pubkey_hex text not null,   -- Ed25519 public key (64 hex chars = 32 bytes)
+  pubkey_hex text not null unique,   -- Ed25519 public key (64 hex chars = 32 bytes), globally unique
   active boolean not null default true,
   created_at timestamptz not null default now()
 );
@@ -43,3 +43,28 @@ create table certificates (
   retired_at timestamptz,
   retired_by text
 );
+
+-- Migration 002: harden meter registration (#864)
+-- pubkey_hex must be globally unique so one cooperative cannot verify
+-- another cooperative's readings by reusing the same Ed25519 public key.
+
+do $$
+declare
+  dup_keys text;
+begin
+  select string_agg(pubkey_hex, ', ')
+    into dup_keys
+  from (
+    select pubkey_hex
+    from meters
+    group by pubkey_hex
+    having count(*) > 1
+  ) d;
+
+  if dup_keys is not null then
+    raise exception 'Cannot add global UNIQUE constraint on meters.pubkey_hex: duplicate public keys found: %', dup_keys;
+  end if;
+end $$;
+
+alter table meters
+  add constraint meters_pubkey_hex_key unique (pubkey_hex);
