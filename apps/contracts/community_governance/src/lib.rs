@@ -762,11 +762,12 @@ impl CommunityGovernance {
         env.storage().instance().get(&DataKey::TokenContract)
     }
 
-    /// Set the maximum vote weight per voter (issue #61).
+    /// Set the maximum vote weight per voter (issue #61, #833).
     ///
     /// Any voter whose token balance exceeds `cap` is counted as if they hold
     /// exactly `cap` tokens.  This prevents single large holders from dominating
-    /// governance outcomes.
+    /// governance outcomes.  The cap is stored in instance storage and read by
+    /// `vote()` on every call, so it can be tuned without a contract upgrade.
     ///
     /// # Arguments
     /// * `cap` — maximum weight per voter; must be ≥ 1.
@@ -777,6 +778,9 @@ impl CommunityGovernance {
     /// # Panics
     /// * `"cap must be >= 1"` if `cap` is zero.
     /// * `"not initialized"` if the contract has not been initialised.
+    ///
+    /// # Events
+    /// Emits `(topic: "vw_cap", data: cap)`.
     pub fn set_vote_weight_cap(env: Env, admin: Address, cap: i128) {
         let stored_admin: Address = env
             .storage()
@@ -789,6 +793,7 @@ impl CommunityGovernance {
         env.storage()
             .instance()
             .set(&DataKey::VoteWeightCap, &cap);
+        env.events().publish((symbol_short!("vw_cap"),), cap);
     }
 
     /// Returns the current vote weight cap (default: `1_000_000`).
@@ -1800,6 +1805,69 @@ mod tests {
         let (_env, admin, client) = setup();
         client.set_vote_weight_cap(&admin, &500_000_i128);
         assert_eq!(client.get_vote_weight_cap(), 500_000_i128);
+    }
+
+    /// set_vote_weight_cap emits a VoteWeightCapUpdated ("vw_cap") event.
+    #[test]
+    fn test_set_vote_weight_cap_emits_event() {
+        let (env, admin, client) = setup();
+        client.set_vote_weight_cap(&admin, &250_000_i128);
+        let events = env.events().all();
+        let cap_event = events.iter().find(|(_, topics, _)| {
+            topics
+                == &soroban_sdk::vec![
+                    &env,
+                    soroban_sdk::IntoVal::<Env, soroban_sdk::Val>::into_val(
+                        &symbol_short!("vw_cap"),
+                        &env
+                    )
+                ]
+        });
+        let (_, _, data) = cap_event.expect("vw_cap event not emitted");
+        let new_cap: i128 = soroban_sdk::FromVal::from_val(&env, &data);
+        assert_eq!(new_cap, 250_000_i128);
+    }
+
+    /// Changing the cap affects subsequent votes (issue #833).
+    #[test]
+    fn test_vote_uses_updated_vote_weight_cap() {
+        use energy_token::{EnergyToken, EnergyTokenClient};
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let token_id = env.register(EnergyToken, ());
+        let token_client = EnergyTokenClient::new(&env, &token_id);
+        let token_admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+        token_client.initialize(&token_admin, &minter);
+
+        let gov_id = env.register(CommunityGovernance, ());
+        let gov_client = CommunityGovernanceClient::new(&env, &gov_id);
+        let gov_admin = Address::generate(&env);
+        gov_client.initialize(&gov_admin, &100_u32, &100_u32);
+        gov_client.set_token_contract(&gov_admin, &token_id);
+
+        let whale = Address::generate(&env);
+        token_client.mint(&whale, &2_000_000_i128);
+
+        let proposer = Address::generate(&env);
+        let id = gov_client.propose(
+            &proposer,
+            &String::from_str(&env, "Cap change"),
+            &String::from_str(&env, "Vote after cap update"),
+        );
+
+        // Lower the cap before the vote; the whale's weight must be clamped.
+        gov_client.set_vote_weight_cap(&gov_admin, &100_000_i128);
+        gov_client.vote(&whale, &id, &true);
+
+        let p = gov_client.get_proposal(&id).unwrap();
+        assert_eq!(
+            p.yes_weight, 100_000_i128,
+            "vote must use the updated cap of 100_000"
+        );
+        assert_eq!(p.yes_votes, 1);
     }
 
     /// The default vote weight cap is DEFAULT_VOTE_WEIGHT_CAP = 1_000_000.

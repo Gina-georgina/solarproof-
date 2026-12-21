@@ -36,6 +36,14 @@ services:
         max-file: "5"
         labels: "service"
         env: "NODE_ENV"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 768M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
 
   log-shipper:
     image: fluent/fluent-bit:3.1
@@ -55,6 +63,14 @@ services:
       - ./infra/logging/fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro
       - ./infra/logging/parsers.conf:/fluent-bit/etc/parsers.conf:ro
     command: ["/fluent-bit/bin/fluent-bit", "-c", "/fluent-bit/etc/fluent-bit.conf"]
+    deploy:
+      resources:
+        limits:
+          cpus: "0.10"
+          memory: 64M
+        reservations:
+          cpus: "0.05"
+          memory: 32M
 
   supabase-db:
     image: supabase/postgres:15.1.0.147
@@ -71,6 +87,14 @@ services:
       timeout: 5s
       retries: 5
       start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
 
   # Cache instance — session tokens, rate-limit counters, idempotency keys, operator suspension state.
   # Eviction policy: allkeys-lru — it is safe to evict the least-recently-used key when memory is full
@@ -79,7 +103,7 @@ services:
   # Connect via REDIS_URL (default: redis://localhost:6379). See: docs/adr/010-redis-dual-instance.md
   redis-cache:
     image: redis:7-alpine
-    command: redis-server --maxmemory 512mb --maxmemory-policy allkeys-lru
+    command: redis-server --maxmemory 160mb --maxmemory-policy allkeys-lru
     ports:
       - "6379:6379"
     volumes:
@@ -90,6 +114,14 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 192M
+        reservations:
+          cpus: "0.10"
+          memory: 96M
 
   # Queue instance — BullMQ job state (anchor_and_mint, notification_delivery, erc1888-issuance).
   # Eviction policy: noeviction — Redis must NEVER evict a job key; job loss is silent and unrecoverable.
@@ -98,7 +130,7 @@ services:
   # Connect via REDIS_QUEUE_URL (default: redis://localhost:6380). See: docs/adr/010-redis-dual-instance.md
   redis-queue:
     image: redis:7-alpine
-    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction
+    command: redis-server --appendonly yes --maxmemory 160mb --maxmemory-policy noeviction
     ports:
       - "6380:6379"
     volumes:
@@ -109,6 +141,14 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 192M
+        reservations:
+          cpus: "0.10"
+          memory: 96M
 
 volumes:
   supabase_data:
