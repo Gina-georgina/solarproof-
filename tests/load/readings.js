@@ -44,6 +44,15 @@
  * exercises the full request-processing path and satisfies latency SLOs.
  * For cryptographically valid payloads use scripts/gen-load-payloads.mjs
  * to produce a payload pool and pass PAYLOAD_FILE=<path> instead.
+ *
+ * Usage — certificates pagination (issue #845):
+ *   Requires 50 000 seeded certificates (see scripts/seed-certificates-load.mjs).
+ *   50 VUs paginate through 10 pages of GET /api/certificates.
+ *   Acceptance: p95 < 200 ms.
+ *
+ *   k6 run tests/load/readings.js \
+ *     -e API_URL=http://localhost:3000 \
+ *     -e SCENARIO=certificates
  */
 
 import http from 'k6/http'
@@ -61,6 +70,12 @@ const requestCount = new Counter('request_count')
 const connectionPoolErrors = new Counter('connection_pool_errors')
 // Rate of requests that hit a pool-related failure (0 is the only acceptable value).
 const connectionPoolErrorRate = new Rate('connection_pool_error_rate')
+// Issue #845 — latency of GET /api/certificates cursor-paginated reads.
+const certificatesDuration = new Trend('certificates_duration_ms', true)
+// Number of pages successfully fetched per VU iteration.
+const certificatesPages = new Counter('certificates_pages')
+// Rate of certificate page requests that failed (non-2xx / network error).
+const certificatesErrorRate = new Rate('certificates_error_rate')
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -73,6 +88,10 @@ const SCENARIO = __ENV.SCENARIO || 'baseline'
 // Endpoint exercised by the pool scenario. Defaults to the readings endpoint;
 // set POOL_ENDPOINT=/api/readings/verify to exercise the verify path instead.
 const POOL_ENDPOINT = __ENV.POOL_ENDPOINT || '/api/readings'
+// Issue #845 — certificates pagination scenario configuration.
+const CERTIFICATES_PAGE_SIZE = Number(__ENV.CERTIFICATES_PAGE_SIZE || 50)
+const CERTIFICATES_PAGES = Number(__ENV.CERTIFICATES_PAGES || 10)
+const CERTIFICATES_VUS = Number(__ENV.CERTIFICATES_VUS || 50)
 
 // ---------------------------------------------------------------------------
 // Scenarios
@@ -134,6 +153,20 @@ const poolScenario = {
   },
 }
 
+/**
+ * Certificates pagination (issue #845): 50 VUs each walk through 10 pages of
+ * GET /api/certificates against a dataset of 50 000 seeded certificates.
+ * Acceptance: p95 < 200 ms.
+ */
+const certificatesScenario = {
+  certificates_pagination: {
+    executor: 'per-vu-iterations',
+    vus: CERTIFICATES_VUS,
+    iterations: 1,
+    maxDuration: '5m',
+  },
+}
+
 // ---------------------------------------------------------------------------
 // Thresholds (applied to all scenarios)
 // ---------------------------------------------------------------------------
@@ -159,6 +192,16 @@ const regressionThresholds = {
   'http_req_failed': ['rate<0.001'],
 }
 
+/** Thresholds for the certificates pagination scenario (issue #845). */
+const certificatesThresholds = {
+  // Acceptance criterion: p95 response time < 200 ms
+  'certificates_duration_ms': ['p(95)<200'],
+  // Certificate page requests must not fail
+  'certificates_error_rate': ['rate<0.01'],
+  // k6 built-in; consistent with certificates_error_rate above
+  'http_req_failed': ['rate<0.01'],
+}
+
 function selectScenario() {
   if (SCENARIO === 'breakpoint') return breakpointScenario
   if (SCENARIO === 'regression') return regressionScenario
@@ -171,8 +214,10 @@ export const options = {
       ? breakpointScenario
       : SCENARIO === 'pool'
         ? poolScenario
-        : baselineScenario,
-  thresholds,
+        : SCENARIO === 'certificates'
+          ? certificatesScenario
+          : baselineScenario,
+  thresholds: SCENARIO === 'certificates' ? certificatesThresholds : thresholds,
 }
 
 // ---------------------------------------------------------------------------
@@ -223,9 +268,63 @@ function isConnectionPoolError(res) {
 }
 
 // ---------------------------------------------------------------------------
+// Certificates pagination (issue #845)
+// ---------------------------------------------------------------------------
+
+/**
+ * Walk through CERTIFICATES_PAGES pages of GET /api/certificates using the
+ * cursor returned by the previous page. Each page request is timed and
+ * checked; the loop stops early if a page fails or no cursor is returned.
+ */
+function runCertificatesPagination() {
+  const params = {
+    headers: {
+      'X-API-Key': API_KEY,
+      'Accept': 'application/json',
+    },
+  }
+
+  let cursor = null
+  for (let page = 0; page < CERTIFICATES_PAGES; page++) {
+    const query = cursor
+      ? `?limit=${CERTIFICATES_PAGE_SIZE}&cursor=${encodeURIComponent(cursor)}`
+      : `?limit=${CERTIFICATES_PAGE_SIZE}`
+    const res = http.get(`${API_URL}/api/certificates${query}`, params)
+
+    certificatesDuration.add(res.timings.duration)
+    requestCount.add(1)
+
+    const ok = check(res, {
+      'certificates page status 200': (r) => r.status === 200,
+      'certificates page has body': (r) => r.body !== null && r.body.length > 0,
+      'certificates page p95 < 200ms': (r) => r.timings.duration < 200,
+    })
+    certificatesErrorRate.add(!ok)
+
+    if (!ok) break
+    certificatesPages.add(1)
+
+    let nextCursor = null
+    try {
+      const body = res.json()
+      nextCursor = body?.next_cursor ?? body?.nextCursor ?? body?.cursor ?? null
+    } catch (_e) {
+      nextCursor = null
+    }
+    if (!nextCursor) break
+    cursor = nextCursor
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Default function — executed once per VU per iteration
 // ---------------------------------------------------------------------------
 export default function () {
+  if (SCENARIO === 'certificates') {
+    runCertificatesPagination()
+    return
+  }
+
   const payload = buildPayload(__VU)
   const params = {
     headers: {
@@ -269,11 +368,14 @@ export default function () {
 // Teardown — write a summary to stdout for CI logs and docs update
 // ---------------------------------------------------------------------------
 export function handleSummary(data) {
-  const p50  = data.metrics['reading_duration_ms']?.values?.['p(50)']  ?? 'N/A'
-  const p95  = data.metrics['reading_duration_ms']?.values?.['p(95)']  ?? 'N/A'
-  const p99  = data.metrics['reading_duration_ms']?.values?.['p(99)']  ?? 'N/A'
+  const isCertificates = SCENARIO === 'certificates'
+  const durationMetric = isCertificates ? 'certificates_duration_ms' : 'reading_duration_ms'
+  const errorMetric = isCertificates ? 'certificates_error_rate' : 'error_rate'
+  const p50  = data.metrics[durationMetric]?.values?.['p(50)']  ?? 'N/A'
+  const p95  = data.metrics[durationMetric]?.values?.['p(95)']  ?? 'N/A'
+  const p99  = data.metrics[durationMetric]?.values?.['p(99)']  ?? 'N/A'
   const rps  = data.metrics['http_reqs']?.values?.rate                  ?? 'N/A'
-  const errs = (data.metrics['error_rate']?.values?.rate ?? 0) * 100
+  const errs = (data.metrics[errorMetric]?.values?.rate ?? 0) * 100
   const reqs = data.metrics['http_reqs']?.values?.count                 ?? 0
   const poolErrs = data.metrics['connection_pool_errors']?.values?.count ?? 0
 
@@ -292,7 +394,7 @@ export function handleSummary(data) {
   console.log(`║  Pool errors     : ${String(poolErrs).padEnd(18)}║`)
   console.log('╚══════════════════════════════════════╝\n')
 
-  const p95Limit = SCENARIO === 'regression' ? 300 : 500
+  const p95Limit = SCENARIO === 'regression' ? 300 : isCertificates ? 200 : 500
   const passedP95 = typeof p95 === 'number' && p95 < p95Limit
   console.log(passedP95
     ? `✅ PASSED — p95 < ${p95Limit} ms (acceptance criterion met)`
@@ -303,10 +405,12 @@ export function handleSummary(data) {
   const summaryPath = __ENV.SUMMARY_PATH || `load-summary-${SCENARIO}.json`
 
   // Issue #715 — connection-pool acceptance criterion
-  const passedPool = poolErrs === 0
-  console.log(passedPool
-    ? '✅ PASSED — zero connection-pool errors (PgBouncer criterion met)'
-    : `❌ FAILED — ${poolErrs} connection-pool error(s) detected (PgBouncer criterion NOT met)`)
+  if (!isCertificates) {
+    const passedPool = poolErrs === 0
+    console.log(passedPool
+      ? '✅ PASSED — zero connection-pool errors (PgBouncer criterion met)'
+      : `❌ FAILED — ${poolErrs} connection-pool error(s) detected (PgBouncer criterion NOT met)`)
+  }
 
   return {
     stdout: JSON.stringify(data, null, 2),
