@@ -17,13 +17,16 @@ updates:
       patch-updates:
         applies-to: version-updates
         update-types: [patch]
+        labels:
+          - patch-updates
       minor-updates:
         applies-to: version-updates
         update-types: [minor]
+        labels:
+          - minor-updates
     labels:
       - dependencies
       - javascript
-      - security-advisory
     ignore:
       # Flag major version bumps for manual review
       - dependency-name: "*"
@@ -46,13 +49,16 @@ updates:
       patch-updates:
         applies-to: version-updates
         update-types: [patch]
+        labels:
+          - patch-updates
       minor-updates:
         applies-to: version-updates
         update-types: [minor]
+        labels:
+          - minor-updates
     labels:
       - dependencies
       - rust
-      - security-advisory
     ignore:
       # Flag major version bumps for manual review
       - dependency-name: "*"
@@ -78,13 +84,16 @@ updates:
       patch-updates:
         applies-to: version-updates
         update-types: [patch]
+        labels:
+          - patch-updates
       minor-updates:
         applies-to: version-updates
         update-types: [minor]
+        labels:
+          - minor-updates
     labels:
       - dependencies
       - github-actions
-      - security-advisory
     ignore:
       # Flag major version bumps for manual review
       - dependency-name: "*"
