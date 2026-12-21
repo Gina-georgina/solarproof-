@@ -172,6 +172,14 @@ pub enum DataKey {
     /// Maximum vote weight per voter (i128). Default: 1_000_000.
     /// Prevents single large holders from dominating the vote.
     VoteWeightCap,
+    /// delegator_address → delegatee_address (issue #888).
+    /// Presence of this entry means the delegator's voting weight is
+    /// transferred to the delegatee.  Removed on revocation.
+    Delegate(Address),
+    /// delegatee_address → list of delegator addresses pointing to them
+    /// (issue #888).  Maintained alongside `Delegate` so effective-weight
+    /// computation does not require a full scan of all delegators.
+    Delegators(Address),
 }
 
 /// Pending contract upgrade proposal.
@@ -518,7 +526,33 @@ impl CommunityGovernance {
     ///
     /// The cap prevents a single large token holder from unilaterally deciding
     /// the outcome of any proposal.
+    ///
+    /// # Delegation (issue #888)
+    /// The effective weight is the voter's own weight plus the own weight of
+    /// every delegator currently pointing at them.  Delegators' own weights are
+    /// computed with the same base-weight rules (token balance capped, or 1).
     fn compute_vote_weight(env: &Env, voter: &Address) -> i128 {
+        let mut total = Self::base_vote_weight(env, voter);
+
+        let delegators: soroban_sdk::Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Delegators(voter.clone()))
+            .unwrap_or_else(|| soroban_sdk::Vec::new(env));
+
+        for i in 0..delegators.len() {
+            if let Some(delegator) = delegators.get(i) {
+                total += Self::base_vote_weight(env, &delegator);
+            }
+        }
+        total
+    }
+
+    /// Base (non-delegated) vote weight for a single address.
+    ///
+    /// Returns `min(token_balance, cap)` when a `TokenContract` is configured,
+    /// or `1` when no token contract has been set (backwards-compatible mode).
+    fn base_vote_weight(env: &Env, voter: &Address) -> i128 {
         let cap: i128 = env
             .storage()
             .instance()
@@ -539,6 +573,138 @@ impl CommunityGovernance {
                 // Clamp to [0, cap] — negative balances treated as 0.
                 balance.max(0).min(cap)
             }
+        }
+    }
+
+    // ── vote delegation (issue #888) ──────────────────────────────────────────
+
+    /// Delegate the caller's voting weight to `delegatee`.
+    ///
+    /// After a successful call, `delegatee`'s effective vote weight includes
+    /// the delegator's base weight.  Delegation may be changed at any time by
+    /// calling `delegate` again, and revoked with `revoke_delegation`.
+    ///
+    /// # Arguments
+    /// * `delegator` — address delegating its weight (must authorise).
+    /// * `delegatee` — address receiving the delegated weight.
+    ///
+    /// # Authorization
+    /// Requires `delegator` authorisation.
+    ///
+    /// # Panics
+    /// * `"cannot delegate to self"` if `delegator == delegatee`.
+    /// * `"delegation cycle"` if following the delegation chain from
+    ///   `delegatee` reaches `delegator`.
+    ///
+    /// # Events
+    /// Emits `(topic: "delegate", data: (delegator, delegatee))`.
+    pub fn delegate(env: Env, delegator: Address, delegatee: Address) {
+        delegator.require_auth();
+        assert!(delegator != delegatee, "cannot delegate to self");
+
+        // Walk the chain starting at `delegatee`; if we reach `delegator` a
+        // cycle would be created.  The chain is finite because each address
+        // has at most one outgoing delegation.
+        let mut cursor = delegatee.clone();
+        loop {
+            if cursor == delegator {
+                panic!("delegation cycle");
+            }
+            match env
+                .storage()
+                .instance()
+                .get::<_, Address>(&DataKey::Delegate(cursor.clone()))
+            {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+
+        // Remove any previous delegation from this delegator.
+        if let Some(old_delegatee) = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::Delegate(delegator.clone()))
+        {
+            Self::remove_delegator(&env, &old_delegatee, &delegator);
+        }
+
+        // Record the new delegation.
+        env.storage()
+            .instance()
+            .set(&DataKey::Delegate(delegator.clone()), &delegatee);
+        let mut list: soroban_sdk::Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Delegators(delegatee.clone()))
+            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+        list.push_back(delegator.clone());
+        env.storage()
+            .instance()
+            .set(&DataKey::Delegators(delegatee.clone()), &list);
+
+        env.events()
+            .publish((symbol_short!("delegate"),), (delegator, delegatee));
+    }
+
+    /// Revoke the caller's current delegation, if any.
+    ///
+    /// After revocation the delegator's weight is no longer counted towards
+    /// any delegatee.  Calling this when no delegation exists is a no-op.
+    ///
+    /// # Authorization
+    /// Requires `delegator` authorisation.
+    ///
+    /// # Events
+    /// Emits `(topic: "revoke", data: delegator)` when a delegation existed.
+    pub fn revoke_delegation(env: Env, delegator: Address) {
+        delegator.require_auth();
+        if let Some(old_delegatee) = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::Delegate(delegator.clone()))
+        {
+            Self::remove_delegator(&env, &old_delegatee, &delegator);
+            env.storage()
+                .instance()
+                .remove(&DataKey::Delegate(delegator.clone()));
+            env.events()
+                .publish((symbol_short!("revoke"),), delegator);
+        }
+    }
+
+    /// Returns the address `delegator` currently delegates to, if any.
+    pub fn get_delegate(env: Env, delegator: Address) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Delegate(delegator))
+    }
+
+    /// Returns the list of addresses currently delegating to `delegatee`.
+    pub fn get_delegators(env: Env, delegatee: Address) -> soroban_sdk::Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Delegators(delegatee))
+            .unwrap_or_else(|| soroban_sdk::Vec::new(&env))
+    }
+
+    /// Remove `delegator` from `delegatee`'s delegator list, if present.
+    fn remove_delegator(env: &Env, delegatee: &Address, delegator: &Address) {
+        let key = DataKey::Delegators(delegatee.clone());
+        if let Some(list) = env
+            .storage()
+            .instance()
+            .get::<_, soroban_sdk::Vec<Address>>(&key)
+        {
+            let mut filtered: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(env);
+            for i in 0..list.len() {
+                if let Some(addr) = list.get(i) {
+                    if &addr != delegator {
+                        filtered.push_back(addr);
+                    }
+                }
+            }
+            env.storage().instance().set(&key, &filtered);
         }
     }
 
@@ -2166,5 +2332,115 @@ mod tests {
         assert_eq!(p.yes_weight, 0_i128,
             "voter with zero balance should contribute 0 weight when token contract is set");
         assert_eq!(p.yes_votes, 1, "head count should still increment");
+    }
+
+    // ── vote delegation tests (issue #888) ───────────────────────────────────
+
+    /// Delegating transfers the delegator's weight to the delegatee.
+    #[test]
+    fn test_delegate_adds_weight_to_delegatee() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let delegator = Address::generate(&env);
+        let delegatee = Address::generate(&env);
+
+        client.delegate(&delegator, &delegatee);
+        assert_eq!(client.get_delegate(&delegator), Some(delegatee.clone()));
+        assert_eq!(client.get_delegators(&delegatee).len(), 1);
+
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "Delegated"),
+            &String::from_str(&env, "Weight"),
+        );
+        client.vote(&delegatee, &id, &true);
+
+        let p = client.get_proposal(&id).unwrap();
+        // delegatee's own weight (1) + delegator's weight (1) = 2
+        assert_eq!(p.yes_weight, 2_i128);
+        assert_eq!(p.yes_votes, 1);
+    }
+
+    /// Revoking a delegation removes the delegated weight.
+    #[test]
+    fn test_revoke_delegation_removes_weight() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let delegator = Address::generate(&env);
+        let delegatee = Address::generate(&env);
+
+        client.delegate(&delegator, &delegatee);
+        client.revoke_delegation(&delegator);
+        assert!(client.get_delegate(&delegator).is_none());
+        assert_eq!(client.get_delegators(&delegatee).len(), 0);
+
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "Revoked"),
+            &String::from_str(&env, "Weight"),
+        );
+        client.vote(&delegatee, &id, &true);
+
+        let p = client.get_proposal(&id).unwrap();
+        // Only delegatee's own weight remains
+        assert_eq!(p.yes_weight, 1_i128);
+    }
+
+    /// Re-delegating moves weight from the old delegatee to the new one.
+    #[test]
+    fn test_redelegate_moves_weight() {
+        let (env, _admin, client) = setup();
+        let delegator = Address::generate(&env);
+        let first = Address::generate(&env);
+        let second = Address::generate(&env);
+
+        client.delegate(&delegator, &first);
+        client.delegate(&delegator, &second);
+
+        assert_eq!(client.get_delegate(&delegator), Some(second.clone()));
+        assert_eq!(client.get_delegators(&first).len(), 0);
+        assert_eq!(client.get_delegators(&second).len(), 1);
+    }
+
+    /// Self-delegation is rejected.
+    #[test]
+    #[should_panic(expected = "cannot delegate to self")]
+    fn test_delegate_to_self_rejected() {
+        let (env, _admin, client) = setup();
+        let addr = Address::generate(&env);
+        client.delegate(&addr, &addr);
+    }
+
+    /// A direct two-node cycle (A → B, then B → A) is rejected.
+    #[test]
+    #[should_panic(expected = "delegation cycle")]
+    fn test_delegate_direct_cycle_rejected() {
+        let (env, _admin, client) = setup();
+        let a = Address::generate(&env);
+        let b = Address::generate(&env);
+        client.delegate(&a, &b);
+        client.delegate(&b, &a);
+    }
+
+    /// A longer cycle (A → B → C, then C → A) is rejected.
+    #[test]
+    #[should_panic(expected = "delegation cycle")]
+    fn test_delegate_indirect_cycle_rejected() {
+        let (env, _admin, client) = setup();
+        let a = Address::generate(&env);
+        let b = Address::generate(&env);
+        let c = Address::generate(&env);
+        client.delegate(&a, &b);
+        client.delegate(&b, &c);
+        client.delegate(&c, &a);
+    }
+
+    /// Revoking when no delegation exists is a no-op.
+    #[test]
+    fn test_revoke_without_delegation_is_noop() {
+        let (env, _admin, client) = setup();
+        let addr = Address::generate(&env);
+        client.revoke_delegation(&addr);
+        assert!(client.get_delegate(&addr).is_none());
     }
 }

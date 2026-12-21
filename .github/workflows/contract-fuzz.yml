@@ -49,7 +49,9 @@ jobs:
 
       - name: Fuzz audit_registry.anchor
         working-directory: apps/contracts/fuzz
-        run: cargo fuzz run fuzz_anchor -- -max_total_time=30 -max_len=128
+        # Run for at least 60 seconds; libFuzzer exits non-zero on any panic or
+        # crash, which fails the job.
+        run: cargo fuzz run fuzz_anchor -- -max_total_time=60 -max_len=128
 
       - name: Fuzz community_governance.vote
         working-directory: apps/contracts/fuzz

@@ -122,9 +122,13 @@ function DashboardChartContent() {
   }
 
   const { icon, label, color } = statusConfig[status]
+  const totalEnergy = data.reduce((sum, point) => sum + point.energy, 0)
   const dataSummary = data.length
-    ? `${data.length} recent readings from ${data[0].label} to ${data[data.length - 1].label}. Latest value: ${data[data.length - 1].energy.toFixed(3)} kWh.`
+    ? `${data.length} recent readings from ${data[0].label} to ${data[data.length - 1].label}. Total: ${totalEnergy.toFixed(3)} kWh. Latest value: ${data[data.length - 1].energy.toFixed(3)} kWh.`
     : 'No readings loaded yet.'
+  const chartAriaLabel = data.length
+    ? `Energy generation last 30 days: ${totalEnergy.toFixed(3)} kWh across ${data.length} readings.`
+    : 'Energy generation last 30 days: no readings loaded yet.'
   const updateMode = status === 'live'
     ? 'Updates in real time from the meter feed.'
     : status === 'polling'
@@ -217,14 +221,40 @@ function DashboardChartContent() {
         {/* Keyboard-navigable chart region */}
         {!showDataTable && (
           <>
+            <style>{`
+              @media (forced-colors: active) {
+                .dashboard-chart-region {
+                  border: 1px solid CanvasText;
+                  background: Canvas;
+                  forced-color-adjust: none;
+                }
+                .dashboard-chart-region svg {
+                  forced-color-adjust: none;
+                }
+                .dashboard-chart-region .recharts-cartesian-grid line {
+                  stroke: CanvasText;
+                }
+                .dashboard-chart-region .recharts-cartesian-axis-tick-value {
+                  fill: CanvasText;
+                }
+                .dashboard-chart-region .recharts-area-area,
+                .dashboard-chart-region .recharts-area-curve {
+                  stroke: Highlight;
+                  fill: Highlight;
+                }
+                .dashboard-chart-legend-swatch {
+                  border: 1px solid CanvasText;
+                  forced-color-adjust: none;
+                }
+              }
+            `}</style>
             <div
               ref={chartRegionRef}
-              className="h-72 min-h-[18rem] w-full focus:outline-none focus:ring-2 focus:ring-yellow-400 focus:ring-offset-2 rounded"
+              className="dashboard-chart-region h-72 min-h-[18rem] w-full focus:outline-none focus:ring-2 focus:ring-yellow-400 focus:ring-offset-2 rounded"
               role="img"
-              aria-labelledby="live-generation-title"
+              aria-label={chartAriaLabel}
               aria-describedby="live-generation-desc live-generation-legend"
               tabIndex={data.length ? 0 : -1}
-              aria-label={data.length ? `Energy chart. Use arrow keys to navigate ${data.length} data points.` : 'Energy chart, no data loaded yet.'}
               onKeyDown={handleChartKeyDown}
               onBlur={() => setFocusedIndex(null)}
             >
@@ -273,7 +303,7 @@ function DashboardChartContent() {
 
             {/* Visually hidden data table fallback for screen readers */}
             <div className="sr-only">
-              <table>
+              <table aria-describedby="live-generation-desc">
                 <caption>Energy readings — kilowatt-hours by time</caption>
                 <thead>
                   <tr>
@@ -323,7 +353,7 @@ function DashboardChartContent() {
             >
               {legendItems.map((item) => (
                 <div key={item.value} className="flex items-center gap-1.5">
-                  <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" className="inline-block">
+                  <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" className="dashboard-chart-legend-swatch inline-block">
                     <defs>
                       <pattern id="legendEnergyPattern" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
                         <rect width="6" height="6" fill={item.color} fillOpacity={0.12} />

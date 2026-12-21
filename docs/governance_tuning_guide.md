@@ -165,3 +165,80 @@ soroban contract invoke --id $GOV_CONTRACT_ID \
 Set `TokenContract` to an invalid address or simply do not call
 `set_token_contract`.  The contract will use unit weight (1 per vote)
 automatically.
+
+---
+
+## 7. Vote Delegation (issue #888)
+
+Cooperative members who cannot participate in every vote can delegate their
+voting weight to a trusted representative.  Delegation keeps quorum reachable
+in low-turnout cooperatives without lowering the quorum threshold itself.
+
+### How it works
+
+1. A member calls `delegate(delegator, delegatee)` to point their voting
+   weight at a representative.
+2. The delegator's own weight is **added to** the delegatee's effective weight
+   when the delegatee votes.  The delegator does not vote separately while the
+   delegation is active.
+3. Delegation is **revocable at any time** by the delegator (see below).
+4. Delegations are validated at call time — self-delegation and delegation
+   cycles are rejected immediately.
+
+### Effective weight aggregation
+
+A voter's effective weight is the sum of:
+
+* their own snapshot balance (clamped to `VoteWeightCap`, as in §6), **plus**
+* the snapshot balances of every delegator currently pointing at them.
+
+The aggregated weight is what gets accumulated into `yes_weight` /
+`no_weight` when the delegatee calls `vote()`.  Because the per-voter cap is
+applied to the voter's *own* balance, a representative who gathers many
+delegators can legitimately exceed `VoteWeightCap` in total weight.  Plan your
+cap and quorum with that in mind: delegation concentrates influence, so the
+cap is a guard on individual holdings, not on delegated blocs.
+
+### Revocation
+
+A delegator can revoke at any time by calling `delegate(delegator, delegator)`
+or the dedicated revoke entry point, depending on the contract version.  Once
+revoked:
+
+* the delegator's weight is no longer counted toward the former delegatee;
+* the delegator may vote directly again, or re-delegate to someone else.
+
+Revocation takes effect for votes cast **after** the revocation.  Votes
+already recorded on a proposal are not retroactively recalculated.
+
+### Rejected delegations
+
+The contract rejects the following at call time:
+
+| Case | Behaviour |
+|---|---|
+| `delegator == delegatee` (self-delegation) | Rejected |
+| Delegation that would close a cycle (A → B → … → A) | Rejected |
+| Delegator not registered / unknown address | Rejected |
+
+Cycle detection walks the existing delegation chain from the proposed
+delegatee; if it reaches the delegator, the call fails.  This guarantees the
+delegation graph is always a forest of chains rooted at non-delegating
+voters, so effective-weight aggregation always terminates.
+
+### Recommended operational practices
+
+* **Delegate to active, accountable representatives.** Delegation is a trust
+  relationship; publish delegate profiles and voting records off-chain so
+  members can choose informedly.
+* **Keep delegations short-lived for high-stakes votes.** Ask members to
+  revoke and vote directly on protocol upgrades or large fund movements.
+* **Watch concentration.** If a handful of delegates hold most of the
+  delegated weight, consider lowering `VoteWeightCap` or raising
+  `ThresholdBps` so a single bloc cannot unilaterally pass proposals.
+* **Re-check quorum assumptions.** Delegation raises effective turnout per
+  voter but not the head count used for `QuorumBps` (§6).  If your quorum is
+  head-count based, delegation alone will not satisfy it — members still need
+  to show up or delegate to someone who does.
+* **Audit the delegation graph periodically.** Off-chain tooling can read the
+  delegation map to spot stale delegations to inactive representatives.

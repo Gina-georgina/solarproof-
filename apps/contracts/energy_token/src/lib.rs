@@ -26,7 +26,12 @@
 #![allow(clippy::unreadable_literal)] // Token amounts are written with `_` separators for readability.
 
 #[allow(deprecated)]
-use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, Address, Env, String};
+use soroban_sdk::{
+    contract, contractimpl, contracttype, symbol_short, Address, BytesN, Env, String,
+};
+
+/// Minimum delay between proposing an upgrade and executing it (24 hours).
+pub const UPGRADE_TIMELOCK_SECS: u64 = 24 * 60 * 60;
 
 // ---------------------------------------------------------------------------
 // Storage keys
@@ -43,6 +48,10 @@ pub enum DataKey {
     Allowance(Address, Address),
     /// Retired: address -> bool
     Retired(Address),
+    /// Pending upgrade: wasm hash proposed by the admin.
+    PendingUpgradeHash,
+    /// Ledger timestamp at which the pending upgrade was proposed.
+    PendingUpgradeAt,
 }
 
 #[contract]
@@ -409,6 +418,145 @@ impl EnergyToken {
             .instance()
             .get(&DataKey::Paused)
             .unwrap_or(false)
+    }
+
+    // ── Upgrade path (admin-gated, timelocked) ───────────────────────────────
+
+    /// Propose a contract upgrade to `new_wasm_hash`. Admin-only.
+    ///
+    /// The proposal becomes executable once [`UPGRADE_TIMELOCK_SECS`] (24 h)
+    /// have elapsed since the proposal timestamp. Proposing again replaces any
+    /// previously pending proposal and restarts the timelock.
+    ///
+    /// # Arguments
+    /// * `new_wasm_hash` — hash of the new contract WASM already uploaded to the ledger.
+    ///
+    /// # Authorization
+    /// Requires `admin` authorisation.
+    ///
+    /// # Panics
+    /// * `"not initialized"` if the contract has not been initialised.
+    ///
+    /// # Events
+    /// Emits `(topic: "upg_prop", data: (new_wasm_hash, executable_at))`.
+    pub fn propose_upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        admin.require_auth();
+
+        let now = env.ledger().timestamp();
+        let executable_at = now.saturating_add(UPGRADE_TIMELOCK_SECS);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingUpgradeHash, &new_wasm_hash);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingUpgradeAt, &now);
+        env.events().publish(
+            (symbol_short!("upg_prop"),),
+            (new_wasm_hash, executable_at),
+        );
+    }
+
+    /// Cancel a pending upgrade proposal. Admin-only.
+    ///
+    /// # Authorization
+    /// Requires `admin` authorisation.
+    ///
+    /// # Panics
+    /// * `"not initialized"` if the contract has not been initialised.
+    /// * `"no pending upgrade"` if there is no pending proposal.
+    ///
+    /// # Events
+    /// Emits `(topic: "upg_cncl", data: admin)`.
+    pub fn cancel_upgrade(env: Env) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        admin.require_auth();
+        assert!(
+            env.storage().instance().has(&DataKey::PendingUpgradeHash),
+            "no pending upgrade"
+        );
+        env.storage().instance().remove(&DataKey::PendingUpgradeHash);
+        env.storage().instance().remove(&DataKey::PendingUpgradeAt);
+        env.events().publish((symbol_short!("upg_cncl"),), admin);
+    }
+
+    /// Execute a previously proposed contract upgrade. Admin-only.
+    ///
+    /// The `new_wasm_hash` must match the pending proposal and at least
+    /// [`UPGRADE_TIMELOCK_SECS`] (24 h) must have elapsed since it was proposed.
+    ///
+    /// # Arguments
+    /// * `new_wasm_hash` — hash of the new contract WASM; must equal the pending proposal.
+    ///
+    /// # Authorization
+    /// Requires `admin` authorisation.
+    ///
+    /// # Panics
+    /// * `"not initialized"` if the contract has not been initialised.
+    /// * `"no pending upgrade"` if no upgrade has been proposed.
+    /// * `"upgrade hash mismatch"` if `new_wasm_hash` differs from the pending proposal.
+    /// * `"upgrade timelock not elapsed"` if fewer than 24 h have passed since the proposal.
+    ///
+    /// # Events
+    /// Emits `(topic: "upgraded", data: new_wasm_hash)`.
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        admin.require_auth();
+
+        let pending_hash: BytesN<32> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgradeHash)
+            .expect("no pending upgrade");
+        assert!(pending_hash == new_wasm_hash, "upgrade hash mismatch");
+
+        let proposed_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgradeAt)
+            .expect("no pending upgrade");
+        let now = env.ledger().timestamp();
+        assert!(
+            now >= proposed_at.saturating_add(UPGRADE_TIMELOCK_SECS),
+            "upgrade timelock not elapsed"
+        );
+
+        env.storage().instance().remove(&DataKey::PendingUpgradeHash);
+        env.storage().instance().remove(&DataKey::PendingUpgradeAt);
+
+        env.events()
+            .publish((symbol_short!("upgraded"),), new_wasm_hash.clone());
+        env.deployer().update_current_contract_wasm(new_wasm_hash);
+    }
+
+    /// Returns the pending upgrade hash and the timestamp at which it was
+    /// proposed, or `None` if no upgrade is pending.
+    #[must_use]
+    pub fn pending_upgrade(env: Env) -> Option<(BytesN<32>, u64)> {
+        let hash: Option<BytesN<32>> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgradeHash);
+        let proposed_at: Option<u64> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgradeAt);
+        match (hash, proposed_at) {
+            (Some(h), Some(t)) => Some((h, t)),
+            _ => None,
+        }
     }
 
     /// Returns the admin address.
@@ -1638,6 +1786,213 @@ mod tests {
         client.retire(&holder, &5_000_i128, &String::from_str(&env, "REC compliance"));
         assert_eq!(client.balance(&holder), 0);
         assert_eq!(client.total_supply(), 0);
+    }
+
+    // ── upgrade path tests (#887) ────────────────────────────────────────────
+
+    fn dummy_wasm_hash(env: &Env, seed: u8) -> BytesN<32> {
+        BytesN::from_array(env, &[seed; 32])
+    }
+
+    #[test]
+    fn test_propose_upgrade_records_pending() {
+        let (env, client) = setup();
+        let hash = dummy_wasm_hash(&env, 7);
+        client.propose_upgrade(&hash);
+        let (pending_hash, proposed_at) = client.pending_upgrade().expect("pending upgrade");
+        assert_eq!(pending_hash, hash);
+        assert_eq!(proposed_at, env.ledger().timestamp());
+    }
+
+    #[test]
+    #[should_panic(expected = "upgrade timelock not elapsed")]
+    fn test_upgrade_before_timelock_panics() {
+        let (env, client) = setup();
+        let hash = dummy_wasm_hash(&env, 1);
+        client.propose_upgrade(&hash);
+        // Advance less than the 24 h timelock.
+        env.ledger().set_timestamp(env.ledger().timestamp() + UPGRADE_TIMELOCK_SECS - 1);
+        client.upgrade(&hash);
+    }
+
+    #[test]
+    #[should_panic(expected = "no pending upgrade")]
+    fn test_upgrade_without_proposal_panics() {
+        let (env, client) = setup();
+        let hash = dummy_wasm_hash(&env, 2);
+        client.upgrade(&hash);
+    }
+
+    #[test]
+    #[should_panic(expected = "upgrade hash mismatch")]
+    fn test_upgrade_with_wrong_hash_panics() {
+        let (env, client) = setup();
+        let proposed = dummy_wasm_hash(&env, 3);
+        let other = dummy_wasm_hash(&env, 4);
+        client.propose_upgrade(&proposed);
+        env.ledger().set_timestamp(env.ledger().timestamp() + UPGRADE_TIMELOCK_SECS);
+        client.upgrade(&other);
+    }
+
+    #[test]
+    fn test_cancel_upgrade_clears_pending() {
+        let (env, client) = setup();
+        let hash = dummy_wasm_hash(&env, 5);
+        client.propose_upgrade(&hash);
+        client.cancel_upgrade();
+        assert!(client.pending_upgrade().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "no pending upgrade")]
+    fn test_cancel_upgrade_without_proposal_panics() {
+        let (_, client) = setup();
+        client.cancel_upgrade();
+    }
+
+    #[test]
+    fn test_repropose_upgrade_restarts_timelock() {
+        let (env, client) = setup();
+        let first = dummy_wasm_hash(&env, 6);
+        let second = dummy_wasm_hash(&env, 8);
+        client.propose_upgrade(&first);
+        env.ledger().set_timestamp(env.ledger().timestamp() + UPGRADE_TIMELOCK_SECS / 2);
+        client.propose_upgrade(&second);
+        let (pending_hash, proposed_at) = client.pending_upgrade().expect("pending upgrade");
+        assert_eq!(pending_hash, second);
+        assert_eq!(proposed_at, env.ledger().timestamp());
+    }
+
+    /// Non-admin cannot propose an upgrade — host auth failure causes a panic.
+    #[test]
+    #[should_panic]
+    fn test_propose_upgrade_unauthorized_panics() {
+        let env = Env::default();
+        let id = env.register(EnergyToken, ());
+        let client = EnergyTokenClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+        let attacker = Address::generate(&env);
+
+        env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &admin,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &id,
+                fn_name: "initialize",
+                args: (&admin, &minter).into_val(&env),
+                sub_invokes: &[],
+            },
+        }]);
+        client.initialize(&admin, &minter);
+
+        let hash = dummy_wasm_hash(&env, 9);
+        // Only the attacker signs; `propose_upgrade` requires the admin's auth.
+        env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &attacker,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &id,
+                fn_name: "propose_upgrade",
+                args: (&hash,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }]);
+        client.propose_upgrade(&hash);
+    }
+
+    /// Non-admin cannot execute an upgrade — host auth failure causes a panic.
+    #[test]
+    #[should_panic]
+    fn test_upgrade_unauthorized_panics() {
+        let env = Env::default();
+        let id = env.register(EnergyToken, ());
+        let client = EnergyTokenClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        let hash = dummy_wasm_hash(&env, 10);
+
+        env.mock_auths(&[
+            soroban_sdk::testutils::MockAuth {
+                address: &admin,
+                invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                    contract: &id,
+                    fn_name: "initialize",
+                    args: (&admin, &minter).into_val(&env),
+                    sub_invokes: &[],
+                },
+            },
+            soroban_sdk::testutils::MockAuth {
+                address: &admin,
+                invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                    contract: &id,
+                    fn_name: "propose_upgrade",
+                    args: (&hash,).into_val(&env),
+                    sub_invokes: &[],
+                },
+            },
+        ]);
+        client.initialize(&admin, &minter);
+        client.propose_upgrade(&hash);
+        env.ledger().set_timestamp(env.ledger().timestamp() + UPGRADE_TIMELOCK_SECS);
+
+        // Only the attacker signs; `upgrade` requires the admin's auth.
+        env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &attacker,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &id,
+                fn_name: "upgrade",
+                args: (&hash,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }]);
+        client.upgrade(&hash);
+    }
+
+    /// Non-admin cannot cancel a pending upgrade — host auth failure causes a panic.
+    #[test]
+    #[should_panic]
+    fn test_cancel_upgrade_unauthorized_panics() {
+        let env = Env::default();
+        let id = env.register(EnergyToken, ());
+        let client = EnergyTokenClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        let hash = dummy_wasm_hash(&env, 11);
+
+        env.mock_auths(&[
+            soroban_sdk::testutils::MockAuth {
+                address: &admin,
+                invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                    contract: &id,
+                    fn_name: "initialize",
+                    args: (&admin, &minter).into_val(&env),
+                    sub_invokes: &[],
+                },
+            },
+            soroban_sdk::testutils::MockAuth {
+                address: &admin,
+                invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                    contract: &id,
+                    fn_name: "propose_upgrade",
+                    args: (&hash,).into_val(&env),
+                    sub_invokes: &[],
+                },
+            },
+        ]);
+        client.initialize(&admin, &minter);
+        client.propose_upgrade(&hash);
+
+        env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &attacker,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &id,
+                fn_name: "cancel_upgrade",
+                args: ().into_val(&env),
+                sub_invokes: &[],
+            },
+        }]);
+        client.cancel_upgrade();
     }
 }
 
