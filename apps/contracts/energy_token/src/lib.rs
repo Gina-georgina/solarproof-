@@ -41,6 +41,8 @@ pub enum DataKey {
     Paused,
     /// Allowance: (from, spender) -> i128
     Allowance(Address, Address),
+    /// Allowance expiry: (from, spender) -> u64 (ledger timestamp, seconds)
+    AllowanceExpiry(Address, Address),
     /// Retired: address -> bool
     Retired(Address),
 }
@@ -135,9 +137,12 @@ impl EnergyToken {
     // ── SEP-41 allowance / approve ───────────────────────────────────────────
 
     /// Returns the amount `spender` is allowed to spend on behalf of `from`.
-    /// Returns `0` if no allowance has been set.
+    /// Returns `0` if no allowance has been set or if the allowance has expired.
     #[must_use]
     pub fn allowance(env: Env, from: Address, spender: Address) -> i128 {
+        if Self::is_allowance_expired(&env, &from, &spender) {
+            return 0;
+        }
         env.storage()
             .persistent()
             .get(&DataKey::Allowance(from, spender))
@@ -167,8 +172,63 @@ impl EnergyToken {
         env.storage()
             .persistent()
             .set(&DataKey::Allowance(from.clone(), spender.clone()), &amount);
+        // A plain `approve` clears any previously configured expiry.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::AllowanceExpiry(from.clone(), spender.clone()));
         env.events()
             .publish((symbol_short!("approve"),), (from, spender, amount));
+    }
+
+    /// Approve `spender` to spend up to `amount` tokens from `from`, with the
+    /// allowance expiring at ledger timestamp `expires_at` (seconds since epoch).
+    ///
+    /// The allowance is valid while `env.ledger().timestamp() < expires_at`.
+    /// At or after `expires_at` the allowance is treated as `0` and any
+    /// `transfer_from` / `burn_from` using it panics with
+    /// `"allowance expired"`.
+    ///
+    /// # Arguments
+    /// * `from`       — token owner (must authorise).
+    /// * `spender`    — address being granted the allowance.
+    /// * `amount`     — maximum tokens `spender` may spend (must be ≥ 0).
+    /// * `expires_at` — ledger timestamp (seconds) at which the allowance expires.
+    ///
+    /// # Authorization
+    /// Requires `from` authorisation.
+    ///
+    /// # Panics
+    /// * `"amount must be non-negative"` if `amount < 0`.
+    ///
+    /// # Events
+    /// Emits `(topic: "approve", data: (from, spender, amount))`.
+    pub fn approve_with_expiry(
+        env: Env,
+        from: Address,
+        spender: Address,
+        amount: i128,
+        expires_at: u64,
+    ) {
+        from.require_auth();
+        assert!(amount >= 0, "amount must be non-negative");
+        env.storage()
+            .persistent()
+            .set(&DataKey::Allowance(from.clone(), spender.clone()), &amount);
+        env.storage().persistent().set(
+            &DataKey::AllowanceExpiry(from.clone(), spender.clone()),
+            &expires_at,
+        );
+        env.events()
+            .publish((symbol_short!("approve"),), (from, spender, amount));
+    }
+
+    /// Returns the expiry timestamp of the allowance granted by `from` to
+    /// `spender`, or `None` if the allowance has no expiry.
+    #[must_use]
+    pub fn allowance_expiry(env: Env, from: Address, spender: Address) -> Option<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AllowanceExpiry(from, spender))
     }
 
     /// Transfer `amount` tokens from `from` to `to` using caller's allowance.
@@ -186,6 +246,7 @@ impl EnergyToken {
     /// * `"amount must be positive"` if `amount <= 0`.
     /// * `"contract is paused"` if the contract is paused.
     /// * `"token is retired"` if `from` has been retired.
+    /// * `"allowance expired"` if the allowance's expiry timestamp has been reached.
     /// * `"insufficient allowance"` if `spender`'s allowance is less than `amount`.
     /// * `"insufficient balance"` if `from` has fewer tokens than `amount`.
     ///
@@ -196,6 +257,7 @@ impl EnergyToken {
         assert!(amount > 0, "amount must be positive");
         Self::require_not_paused(&env);
         Self::require_not_retired(&env, &from);
+        Self::require_allowance_not_expired(&env, &from, &spender);
         Self::spend_allowance(&env, &from, &spender, amount);
         Self::move_balance(&env, &from, &to, amount);
         env.events()
@@ -215,6 +277,7 @@ impl EnergyToken {
     /// # Panics
     /// * `"amount must be positive"` if `amount <= 0`.
     /// * `"contract is paused"` if the contract is paused.
+    /// * `"allowance expired"` if the allowance's expiry timestamp has been reached.
     /// * `"insufficient allowance"` if `spender`'s allowance is less than `amount`.
     /// * `"insufficient balance"` if `from` has fewer tokens than `amount`.
     ///
@@ -224,6 +287,7 @@ impl EnergyToken {
         spender.require_auth();
         assert!(amount > 0, "amount must be positive");
         Self::require_not_paused(&env);
+        Self::require_allowance_not_expired(&env, &from, &spender);
         Self::spend_allowance(&env, &from, &spender, amount);
         Self::deduct_balance(&env, &from, amount);
         Self::add_burned(&env, amount);
@@ -521,6 +585,24 @@ impl EnergyToken {
         env.storage()
             .instance()
             .set(&DataKey::TotalBurned, &new_total);
+    }
+
+    fn is_allowance_expired(env: &Env, from: &Address, spender: &Address) -> bool {
+        let expiry: Option<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AllowanceExpiry(from.clone(), spender.clone()));
+        match expiry {
+            Some(expires_at) => env.ledger().timestamp() >= expires_at,
+            None => false,
+        }
+    }
+
+    fn require_allowance_not_expired(env: &Env, from: &Address, spender: &Address) {
+        assert!(
+            !Self::is_allowance_expired(env, from, spender),
+            "allowance expired"
+        );
     }
 
     fn spend_allowance(env: &Env, from: &Address, spender: &Address, amount: i128) {
@@ -1652,3 +1734,7 @@ mod storage_cost_tests;
 #[cfg(test)]
 #[allow(clippy::pedantic)]
 mod option_none_edge_cases_test;
+
+#[cfg(test)]
+#[allow(clippy::pedantic)]
+mod allowance_expiry_tests;
