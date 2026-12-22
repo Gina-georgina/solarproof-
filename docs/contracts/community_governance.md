@@ -36,7 +36,7 @@ For best practices on configuring these parameters, see the [Governance Paramete
 
 ## Functions
 
-### `initialize(env, admin, quorum, voting_period_ledgers)`
+### `initialize(env, admin, quorum, voting_period_ledgers, max_proposal_days)`
 
 One-time setup. Panics if called again.
 
@@ -45,6 +45,7 @@ One-time setup. Panics if called again.
 | `admin` | `Address` | Contract admin |
 | `quorum` | `u32` | Minimum yes-vote percentage to pass (1–100) |
 | `voting_period_ledgers` | `u32` | Number of ledgers a proposal stays open |
+| `max_proposal_days` | `u32` | Maximum allowed proposal duration in days (default `30`) |
 
 ---
 
@@ -59,6 +60,7 @@ Creates a new proposal. Requires `proposer` auth.
 | `description` | `String` | Full description |
 
 Returns: new proposal ID (`u32`)  
+Panics if the requested duration in days exceeds `max_proposal_days` set in `initialize`.  
 Emits event: `("propose", proposal_id)`
 
 **Example:**
@@ -132,6 +134,25 @@ Returns the total number of proposals created.
 
 ---
 
+### `get_voter_count(env, proposal_id) → u32`
+
+Returns the number of unique voters that have participated in a proposal, counted as the set bits in the proposal's voter bitmap.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `proposal_id` | `u32` | Target proposal |
+
+- **Read-only:** no state is mutated.
+- **Bounded:** the bitmap scan is capped by the `MAX_BITMAP_WORDS` constant, so gas cost is bounded regardless of the number of voters.
+
+**Example:**
+```bash
+stellar contract invoke --id <CONTRACT_ID> -- get_voter_count \
+  --proposal_id 1
+```
+
+---
+
 ### `active_proposals(env) → Vec<u32>`
 
 Returns the IDs of all proposals currently in `Active` status.
@@ -161,6 +182,7 @@ stellar contract invoke --id <CONTRACT_ID> -- active_proposals
 | `"voting period ended"` | `vote` called after `end_ledger` |
 | `"already finalized"` | `finalize` called on a non-`Active` proposal |
 | `"voting still open"` | `finalize` called before `end_ledger` has passed |
+| `"proposal duration exceeds max"` | Requested proposal duration in days exceeds `max_proposal_days` |
 
 ---
 

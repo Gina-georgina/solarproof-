@@ -318,3 +318,91 @@ proptest! {
         prop_assert!(no_weight >= 0, "no_weight must be non-negative");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Issue #835: get_voter_count() view
+//
+// Acceptance criteria:
+//   - get_voter_count(proposal_id) counts set bits in the bitmap
+//   - Read-only; no state mutation
+//   - Gas-bounded by MAX_BITMAP_WORDS constant
+//   - Unit test for 0, 1, N voters
+// ---------------------------------------------------------------------------
+
+/// No votes cast → voter count is 0.
+#[test]
+fn voter_count_zero_voters() {
+    let (env, _admin, client) = setup();
+    let proposer = soroban_sdk::Address::generate(&env);
+
+    let pid = client.propose(&proposer, &s(&env, "No votes"), &s(&env, "Desc"));
+
+    assert_eq!(
+        client.get_voter_count(&pid),
+        0,
+        "proposal with no votes should report 0 voters"
+    );
+}
+
+/// A single vote → voter count is 1.
+#[test]
+fn voter_count_single_voter() {
+    let (env, _admin, client) = setup();
+    let proposer = soroban_sdk::Address::generate(&env);
+
+    let pid = client.propose(&proposer, &s(&env, "One vote"), &s(&env, "Desc"));
+    client.vote(&soroban_sdk::Address::generate(&env), &pid, &true);
+
+    assert_eq!(
+        client.get_voter_count(&pid),
+        1,
+        "proposal with one vote should report 1 voter"
+    );
+}
+
+/// N voters (spanning multiple bitmap words) → voter count is N.
+#[test]
+fn voter_count_many_voters_spans_bitmap_words() {
+    let (env, _admin, client) = setup();
+    let proposer = soroban_sdk::Address::generate(&env);
+
+    let pid = client.propose(&proposer, &s(&env, "Many votes"), &s(&env, "Desc"));
+
+    // 200 voters exceeds a single 128-bit word, exercising multiple words.
+    let n: u32 = 200;
+    for i in 0..n {
+        let for_vote = i % 2 == 0;
+        client.vote(&soroban_sdk::Address::generate(&env), &pid, &for_vote);
+    }
+
+    assert_eq!(
+        client.get_voter_count(&pid),
+        n,
+        "proposal with {n} unique voters should report {n}"
+    );
+}
+
+/// get_voter_count is a pure view: calling it does not mutate proposal state
+/// or the vote tallies.
+#[test]
+fn voter_count_is_read_only() {
+    let (env, _admin, client) = setup();
+    let proposer = soroban_sdk::Address::generate(&env);
+
+    let pid = client.propose(&proposer, &s(&env, "Read only"), &s(&env, "Desc"));
+    for _ in 0..3 {
+        client.vote(&soroban_sdk::Address::generate(&env), &pid, &true);
+    }
+    client.vote(&soroban_sdk::Address::generate(&env), &pid, &false);
+
+    let before = client.get_proposal(&pid).unwrap();
+    let count_first = client.get_voter_count(&pid);
+    let count_second = client.get_voter_count(&pid);
+    let after = client.get_proposal(&pid).unwrap();
+
+    assert_eq!(count_first, 4);
+    assert_eq!(count_first, count_second, "repeated calls must be stable");
+    assert_eq!(before.yes_votes, after.yes_votes);
+    assert_eq!(before.no_votes, after.no_votes);
+    assert_eq!(before.status, after.status);
+}

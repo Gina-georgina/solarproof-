@@ -21,8 +21,8 @@ fn setup() -> (Env, CommunityGovernanceClient<'static>) {
     let id = env.register(CommunityGovernance, ());
     let client = CommunityGovernanceClient::new(&env, &id);
     let admin = soroban_sdk::Address::generate(&env);
-    // quorum=100 (1%), voting_period=100 ledgers
-    client.initialize(&admin, &100_u32, &VOTING_PERIOD);
+    // quorum=100 (1%), voting_period=100 ledgers, max_proposal_days=30
+    client.initialize(&admin, &100_u32, &VOTING_PERIOD, &30_u32);
     (env, client)
 }
 
@@ -221,4 +221,57 @@ fn active_proposals_filters_finalized() {
     assert_eq!(active.len(), 2);
     assert_eq!(active.get(0).unwrap(), active_a);
     assert_eq!(active.get(1).unwrap(), active_b);
+}
+
+/// #839: create_proposal() panics when days exceeds max_proposal_days.
+#[test]
+#[should_panic(expected = "proposal duration exceeds max")]
+fn create_proposal_rejects_days_above_max() {
+    let (env, client) = setup();
+    let proposer = soroban_sdk::Address::generate(&env);
+
+    // Default max_proposal_days is 30, so 31 must be rejected.
+    client.propose(
+        &proposer,
+        &title(&env, "Too long"),
+        &title(&env, "Desc"),
+        &(30_u32 + 1),
+    );
+}
+
+/// #839: create_proposal() accepts days exactly equal to max_proposal_days.
+#[test]
+fn create_proposal_accepts_days_at_max() {
+    let (env, client) = setup();
+    let proposer = soroban_sdk::Address::generate(&env);
+
+    let id = client.propose(
+        &proposer,
+        &title(&env, "At limit"),
+        &title(&env, "Desc"),
+        &30_u32,
+    );
+
+    let proposal = client.get_proposal(&id).unwrap();
+    assert_eq!(proposal.status, ProposalStatus::Active);
+}
+
+/// #839: valid durations below the limit still succeed (no regression).
+#[test]
+fn create_proposal_accepts_valid_durations() {
+    let (env, client) = setup();
+    let proposer = soroban_sdk::Address::generate(&env);
+
+    for days in [1_u32, 7, 15, 29] {
+        let id = client.propose(
+            &proposer,
+            &title(&env, "Valid duration"),
+            &title(&env, "Desc"),
+            &days,
+        );
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Active
+        );
+    }
 }

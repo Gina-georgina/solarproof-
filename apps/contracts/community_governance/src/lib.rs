@@ -172,6 +172,8 @@ pub enum DataKey {
     /// Maximum vote weight per voter (i128). Default: 1_000_000.
     /// Prevents single large holders from dominating the vote.
     VoteWeightCap,
+    /// Maximum allowed proposal duration in days (issue #839). Default: 30.
+    MaxProposalDays,
 }
 
 /// Pending contract upgrade proposal.
@@ -201,6 +203,13 @@ const DEFAULT_VOTE_WEIGHT_CAP: i128 = 1_000_000;
 /// Maximum number of active proposal IDs returned by `active_proposals()`
 /// (issue #699). Bounds the gas cost of the read-only query.
 pub const MAX_ACTIVE_PROPOSALS: u32 = 100;
+
+/// Maximum number of bitmap words scanned by `get_voter_count()` (issue #835).
+/// Bounds the gas cost of the read-only query.
+pub const MAX_BITMAP_WORDS: u32 = 256;
+
+/// Default maximum proposal duration in days (issue #839).
+pub const DEFAULT_MAX_PROPOSAL_DAYS: u32 = 30;
 
 /// Cooperative governance contract.
 #[contract]
@@ -236,6 +245,30 @@ fn bitmap_set(env: &Env, proposal_id: u32, idx: u32) {
         .set(&key, &(word | (1_u128 << bit)));
 }
 
+/// Counts the number of set bits in the bitmap for `proposal_id`.
+///
+/// Read-only: performs no storage writes. The scan is bounded by
+/// `MAX_BITMAP_WORDS` so the gas cost stays predictable.
+fn bitmap_count(env: &Env, proposal_id: u32) -> u32 {
+    let mut total: u32 = 0;
+    let mut word_idx: u32 = 0;
+    while word_idx < MAX_BITMAP_WORDS {
+        let word: u128 = env
+            .storage()
+            .persistent()
+            .get(&bitmap_key(proposal_id, word_idx))
+            .unwrap_or(0_u128);
+        if word == 0 {
+            // Words are allocated densely from index 0, so the first empty
+            // word marks the end of the populated range.
+            break;
+        }
+        total += word.count_ones();
+        word_idx += 1;
+    }
+    total
+}
+
 /// Return the voter's stable index, registering them if first seen.
 fn voter_index(env: &Env, voter: &Address) -> u32 {
     let key = DataKey::VoterIndex(voter.clone());
@@ -264,14 +297,23 @@ impl CommunityGovernance {
     /// * `admin`                 — administrator address.
     /// * `quorum`                — minimum yes-vote percentage required to pass (1–10000 bps).
     /// * `voting_period_ledgers` — number of ledgers each proposal stays open.
+    /// * `max_proposal_days`     — maximum proposal duration in days (issue #839).
     ///
     /// # Panics
     /// * `"already initialized"` if called more than once.
-    pub fn initialize(env: Env, admin: Address, quorum: u32, voting_period_ledgers: u32) {
+    /// * `"max_proposal_days must be >= 1"` if `max_proposal_days` is zero.
+    pub fn initialize(
+        env: Env,
+        admin: Address,
+        quorum: u32,
+        voting_period_ledgers: u32,
+        max_proposal_days: u32,
+    ) {
         if env.storage().instance().has(&DataKey::Admin) {
             panic!("already initialized");
         }
         assert!((1..=10_000).contains(&quorum), "quorum_bps must be 1-10000");
+        assert!(max_proposal_days >= 1, "max_proposal_days must be >= 1");
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
             .instance()
@@ -284,6 +326,9 @@ impl CommunityGovernance {
             .set(&DataKey::VotingPeriod, &voting_period_ledgers);
         env.storage()
             .instance()
+            .set(&DataKey::MaxProposalDays, &max_proposal_days);
+        env.storage()
+            .instance()
             .set(&DataKey::ProposalCount, &0_u32);
         env.storage().instance().set(&DataKey::VoterCount, &0_u32);
         let proposals: Map<u32, Proposal> = Map::new(&env);
@@ -293,6 +338,14 @@ impl CommunityGovernance {
         env.storage()
             .instance()
             .set(&DataKey::Version, &String::from_str(&env, VERSION));
+    }
+
+    /// Returns the maximum allowed proposal duration in days (issue #839).
+    pub fn get_max_proposal_days(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MaxProposalDays)
+            .unwrap_or(DEFAULT_MAX_PROPOSAL_DAYS)
     }
 
     /// Returns the contract version string (e.g. `"1.0.0"`).
@@ -423,6 +476,87 @@ impl CommunityGovernance {
             .set(&DataKey::Proposals, &proposals);
         env.events().publish((symbol_short!("propose"),), count);
         count
+    }
+
+    /// Submit a new proposal with an explicit duration in days (issue #839).
+    ///
+    /// # Arguments
+    /// * `proposer`    — address submitting the proposal (must authorise).
+    /// * `title`       — short title.
+    /// * `description` — full description.
+    /// * `days`        — proposal duration in days; must not exceed
+    ///   `max_proposal_days` configured at `initialize()`.
+    ///
+    /// # Authorization
+    /// Requires `proposer` authorisation.
+    ///
+    /// # Panics
+    /// * `"days exceeds max_proposal_days"` if `days > max_proposal_days`.
+    ///
+    /// # Returns
+    /// The new proposal's ID.
+    pub fn create_proposal(
+        env: Env,
+        proposer: Address,
+        title: String,
+        description: String,
+        days: u32,
+    ) -> u32 {
+        proposer.require_auth();
+        let max_days: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxProposalDays)
+            .unwrap_or(DEFAULT_MAX_PROPOSAL_DAYS);
+        assert!(days <= max_days, "days exceeds max_proposal_days");
+
+        let mut count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProposalCount)
+            .unwrap_or(0);
+        count += 1;
+        let snapshot_ledger = env.ledger().sequence();
+        // 1 day = 8_640 ledgers (10-second ledger time).
+        let period = days.saturating_mul(8_640);
+        let proposal = Proposal {
+            id: count,
+            proposer,
+            title,
+            description,
+            yes_votes: 0,
+            no_votes: 0,
+            end_ledger: snapshot_ledger.saturating_add(period),
+            status: ProposalStatus::Active,
+            execute_after: 0,
+            snapshot_ledger,
+            yes_weight: 0,
+            no_weight: 0,
+        };
+        let mut proposals: Map<u32, Proposal> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Proposals)
+            .expect("not initialized");
+        proposals.set(count, proposal);
+        env.storage()
+            .instance()
+            .set(&DataKey::ProposalCount, &count);
+        env.storage()
+            .instance()
+            .set(&DataKey::Proposals, &proposals);
+        env.events().publish((symbol_short!("propose"),), count);
+        count
+    }
+
+    /// Returns the number of unique voters that have participated in a
+    /// proposal (issue #835).
+    ///
+    /// Read-only: performs no state mutation. Counts set bits in the
+    /// proposal's voter bitmap, scanning at most `MAX_BITMAP_WORDS` words so
+    /// the gas cost stays bounded. Returns `0` when no votes exist.
+    pub fn get_voter_count(env: Env, proposal_id: u32) -> u32 {
+        bitmap_count(&env, proposal_id)
     }
 
     /// Cast a vote on an active proposal.
@@ -938,7 +1072,7 @@ mod tests {
         let id = env.register(CommunityGovernance, ());
         let client = CommunityGovernanceClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin, &100_u32, &100_u32);
+        client.initialize(&admin, &100_u32, &100_u32, &DEFAULT_MAX_PROPOSAL_DAYS);
         (env, admin, client)
     }
 
@@ -957,7 +1091,7 @@ mod tests {
         let id = env.register(CommunityGovernance, ());
         let client = CommunityGovernanceClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin, &2_500_u32, &100_u32);
+        client.initialize(&admin, &2_500_u32, &100_u32, &DEFAULT_MAX_PROPOSAL_DAYS);
         assert_eq!(client.get_quorum_bps(), 2_500);
         assert_eq!(client.get_threshold_bps(), 5_100); // default threshold
     }
@@ -969,7 +1103,12 @@ mod tests {
         env.mock_all_auths();
         let id = env.register(CommunityGovernance, ());
         let client = CommunityGovernanceClient::new(&env, &id);
-        client.initialize(&Address::generate(&env), &0_u32, &100_u32);
+        client.initialize(
+            &Address::generate(&env),
+            &0_u32,
+            &100_u32,
+            &DEFAULT_MAX_PROPOSAL_DAYS,
+        );
     }
 
     /// Exactly at quorum: 1 yes out of 1 total, quorum_bps=10000 (100%) → Passed
@@ -981,7 +1120,7 @@ mod tests {
         let client = CommunityGovernanceClient::new(&env, &id);
         let admin = Address::generate(&env);
         // quorum_bps=1 (0.01%) — any single vote satisfies quorum
-        client.initialize(&admin, &1_u32, &100_u32);
+        client.initialize(&admin, &1_u32, &100_u32, &DEFAULT_MAX_PROPOSAL_DAYS);
         let proposer = Address::generate(&env);
         let pid = client.propose(
             &proposer,
@@ -1002,7 +1141,7 @@ mod tests {
         let id = env.register(CommunityGovernance, ());
         let client = CommunityGovernanceClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin, &5_000_u32, &100_u32);
+        client.initialize(&admin, &5_000_u32, &100_u32, &DEFAULT_MAX_PROPOSAL_DAYS);
         let proposer = Address::generate(&env);
         let pid = client.propose(
             &proposer,
@@ -1220,7 +1359,12 @@ mod tests {
         env.mock_all_auths();
         let id = env.register(CommunityGovernance, ());
         let client = CommunityGovernanceClient::new(&env, &id);
-        client.initialize(&Address::generate(&env), &1_000_u32, &1_100_u32);
+        client.initialize(
+            &Address::generate(&env),
+            &1_000_u32,
+            &1_100_u32,
+            &DEFAULT_MAX_PROPOSAL_DAYS,
+        );
 
         let proposer = Address::generate(&env);
         let pid = client.propose(
@@ -1908,7 +2052,7 @@ mod tests {
         let gov_id = env.register(CommunityGovernance, ());
         let gov_client = CommunityGovernanceClient::new(&env, &gov_id);
         let gov_admin = Address::generate(&env);
-        gov_client.initialize(&gov_admin, &100_u32, &100_u32);
+        gov_client.initialize(&gov_admin, &100_u32, &100_u32, &DEFAULT_MAX_PROPOSAL_DAYS);
 
         // Set the cap to 500_000 and configure the token contract
         gov_client.set_vote_weight_cap(&gov_admin, &500_000_i128);
@@ -1965,7 +2109,7 @@ mod tests {
             let id = env.register(CommunityGovernance, ());
             let client = CommunityGovernanceClient::new(&env, &id);
             let admin = Address::generate(&env);
-            client.initialize(&admin, &100_u32, &100_u32);
+            client.initialize(&admin, &100_u32, &100_u32, &DEFAULT_MAX_PROPOSAL_DAYS);
             (env, admin, client)
         }
 
@@ -2146,7 +2290,7 @@ mod tests {
         let gov_id = env.register(CommunityGovernance, ());
         let gov_client = CommunityGovernanceClient::new(&env, &gov_id);
         let gov_admin = Address::generate(&env);
-        gov_client.initialize(&gov_admin, &100_u32, &100_u32);
+        gov_client.initialize(&gov_admin, &100_u32, &100_u32, &DEFAULT_MAX_PROPOSAL_DAYS);
         gov_client.set_token_contract(&gov_admin, &token_id);
 
         // Voter with no tokens
@@ -2166,5 +2310,91 @@ mod tests {
         assert_eq!(p.yes_weight, 0_i128,
             "voter with zero balance should contribute 0 weight when token contract is set");
         assert_eq!(p.yes_votes, 1, "head count should still increment");
+    }
+
+    // ── get_voter_count tests (issue #835) ────────────────────────────────────
+
+    /// No votes cast → voter count is 0.
+    #[test]
+    fn test_get_voter_count_zero() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "Zero"),
+            &String::from_str(&env, "No votes"),
+        );
+        assert_eq!(client.get_voter_count(&id), 0);
+    }
+
+    /// A single voter → voter count is 1.
+    #[test]
+    fn test_get_voter_count_one() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "One"),
+            &String::from_str(&env, "Single vote"),
+        );
+        client.vote(&Address::generate(&env), &id, &true);
+        assert_eq!(client.get_voter_count(&id), 1);
+    }
+
+    /// N voters spanning multiple bitmap words → voter count is N.
+    #[test]
+    fn test_get_voter_count_n() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "Many"),
+            &String::from_str(&env, "Multiple votes"),
+        );
+        for _ in 0..300 {
+            client.vote(&Address::generate(&env), &id, &true);
+        }
+        assert_eq!(client.get_voter_count(&id), 300);
+    }
+
+    // ── max proposal duration tests (issue #839) ──────────────────────────────
+
+    /// initialize() stores the configured max_proposal_days.
+    #[test]
+    fn test_initialize_sets_max_proposal_days() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(CommunityGovernance, ());
+        let client = CommunityGovernanceClient::new(&env, &id);
+        client.initialize(&Address::generate(&env), &100_u32, &100_u32, &7_u32);
+        assert_eq!(client.get_max_proposal_days(), 7);
+    }
+
+    /// create_proposal() accepts a duration equal to max_proposal_days.
+    #[test]
+    fn test_create_proposal_at_max_days_succeeds() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.create_proposal(
+            &proposer,
+            &String::from_str(&env, "Max"),
+            &String::from_str(&env, "At limit"),
+            &DEFAULT_MAX_PROPOSAL_DAYS,
+        );
+        assert_eq!(client.get_proposal(&id).unwrap().status, ProposalStatus::Active);
+    }
+
+    /// create_proposal() panics when days > max_proposal_days.
+    #[test]
+    #[should_panic(expected = "days exceeds max_proposal_days")]
+    fn test_create_proposal_over_max_days_panics() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        client.create_proposal(
+            &proposer,
+            &String::from_str(&env, "Too long"),
+            &String::from_str(&env, "Over limit"),
+            &(DEFAULT_MAX_PROPOSAL_DAYS + 1),
+        );
     }
 }
