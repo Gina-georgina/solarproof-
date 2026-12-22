@@ -120,6 +120,85 @@ The `INTERNAL_BRIDGE_SECRET` follows the same rotation process:
 
 ---
 
+## Database column encryption (Supabase Vault / pgsodium)
+
+Sensitive columns stored in Postgres are encrypted at rest using [pgsodium](https://github.com/michelp/pgsodium) through Supabase Vault. The current scope is:
+
+| Table | Column | Notes |
+|---|---|---|
+| `webhooks` | `webhook_secret` | Per-webhook HMAC signing secret |
+| `cooperative_notification_preferences` | `webhook_secret` | Per-cooperative notification signing secret |
+
+### How it works
+
+- Each secret is stored as a Vault secret (`vault.secrets`) and the table column holds only the Vault secret UUID (`vault_secret_id`), never the plaintext.
+- Encryption/decryption is performed by pgsodium using the Vault root key. The root key is **never** stored in the database, in application code, or in environment variables — it lives in the Supabase-managed key store (or, for self-hosted instances, in the `PGSODIUM_ROOT_KEY` secret supplied to the Postgres container).
+- Application code never reads `vault.secrets` directly. Decryption happens through the `SECURITY DEFINER` helper functions `public.decrypt_webhook_secret(secret_id uuid)` and `public.get_webhook_secret_for_webhook(webhook_id uuid)`, which are `EXECUTE`-granted only to `service_role` (and `authenticated` only where explicitly required by an RLS policy).
+- The API layer decrypts on read. Plaintext is returned **only** from authenticated routes (see below); list/detail endpoints that do not need the secret return a masked value (`••••••••`) or omit the field entirely.
+
+### API routes that decrypt secrets
+
+| Route | Method | Who can call it | Returns plaintext? |
+|---|---|---|---|
+| `/api/webhooks/[id]/secret` | `GET` | Authenticated owner of the webhook (session + RLS) | Yes — single secret, audited |
+| `/api/webhooks/[id]/rotate-secret` | `POST` | Authenticated owner of the webhook | Yes — returns the newly generated secret once |
+| `/api/cooperatives/[id]/notification-preferences` | `GET` | Authenticated cooperative admin | Yes — only for the caller's own cooperative |
+| `/api/cooperatives/[id]/notification-preferences` | `PATCH` | Authenticated cooperative admin | No — write-only; returns masked value |
+| `/api/webhooks` (list) | `GET` | Authenticated owner | No — masked |
+| `/api/webhooks/[id]/deliveries` | `GET` | Authenticated owner | No — masked |
+
+All decrypting routes require a valid Supabase session, enforce RLS on the owning row, and log an audit entry (`audit_log` with action `secret.read`) including the actor, route, and resource ID. Secrets are never logged, never included in error responses, and never returned to unauthenticated or cross-tenant callers.
+
+### Vault root key management
+
+- **Managed Supabase projects:** the root key is generated and held by Supabase. No action is required; it is not visible to the project or to application code.
+- **Self-hosted / staging:** the root key is provided to Postgres via the `PGSODIUM_ROOT_KEY` environment variable (or the `pgsodium.key` table when using the legacy key-loading path). Store it in AWS Secrets Manager under `PGSODIUM_ROOT_KEY_ARN` and inject it into the Postgres container at start-up. It must never be committed, logged, or placed in `.env.local`.
+- **Access control:** only the database superuser / `pgsodium_keyholder` role may read the root key. Application roles (`anon`, `authenticated`, `service_role`) have no access to `pgsodium.key` or `vault.secrets` directly; they may only call the `SECURITY DEFINER` decrypt helpers. Revoke `ALL` on `vault.secrets` and `pgsodium.key` from `anon` and `authenticated` in every migration that touches them.
+
+### Rotating the Vault root key
+
+1. Take a database backup (the root key is required to decrypt existing ciphertext).
+2. Generate a new root key (`openssl rand -base64 32`) and store it as a new version in AWS Secrets Manager (`PGSODIUM_ROOT_KEY_ARN`).
+3. Run the pgsodium key-rotation procedure in a maintenance window:
+   ```sql
+   -- Re-encrypts all Vault secrets under the new root key.
+   SELECT pgsodium.rotate_root_key('<new_root_key>');
+   ```
+   (On managed Supabase, use the dashboard's Vault key-rotation action instead; it performs the same re-encryption.)
+4. Restart the Postgres instance so the new root key is loaded from the secret store.
+5. Verify decryption of a sample webhook secret through the API route, then clear the old key version after the grace window.
+6. If the root key is ever suspected compromised, rotate immediately and rotate every `webhook_secret` (see below) — rotating the root key alone does not invalidate previously exfiltrated plaintext.
+
+### Rotating an individual webhook secret
+
+1. Call `POST /api/webhooks/[id]/rotate-secret` (or the cooperative equivalent).
+2. The handler generates a new random secret, writes it to Vault, updates `vault_secret_id`, and returns the plaintext **once**.
+3. The old Vault secret is deleted after the response is sent; in-flight deliveries signed with the old secret fail verification, so notify integrators before rotating.
+
+### Migrating existing plaintext rows
+
+Migration `supabase/migrations/<timestamp>_encrypt_webhook_secrets.sql` performs the backfill:
+
+1. Adds `vault_secret_id uuid` to `webhooks` and `cooperative_notification_preferences`.
+2. For every row where `webhook_secret IS NOT NULL` and `vault_secret_id IS NULL`, creates a Vault secret (`vault.create_secret(webhook_secret, ...)`) and stores the returned UUID in `vault_secret_id`.
+3. Nulls out the plaintext column (`UPDATE ... SET webhook_secret = NULL`) once the Vault secret is confirmed readable.
+4. Drops the plaintext column in a follow-up migration after the application has been deployed reading from `vault_secret_id`.
+
+Operational steps for running the migration:
+
+1. Deploy the application version that reads `vault_secret_id` (backwards-compatible: falls back to the plaintext column if `vault_secret_id` is null).
+2. Apply the migration in a transaction; the backfill is idempotent and safe to re-run.
+3. Verify: `SELECT count(*) FROM webhooks WHERE webhook_secret IS NOT NULL AND vault_secret_id IS NULL;` must return `0`.
+4. Spot-check decryption via `SELECT public.decrypt_webhook_secret(vault_secret_id) FROM webhooks LIMIT 1;` as `service_role`.
+5. Apply the follow-up migration that drops the plaintext columns.
+6. Confirm no application code references the dropped columns (`grep -r webhook_secret apps/`).
+
+### Local development
+
+Local Supabase (`supabase start`) ships with Vault enabled and a development root key. No extra configuration is needed; the migration runs as part of `supabase db reset`. Never copy a production root key into a local environment.
+
+---
+
 ## Secret scanning
 
 GitHub secret scanning is enabled on this repository. Pre-commit hooks run [gitleaks](https://github.com/gitleaks/gitleaks) to catch accidental secret commits before they reach the remote. See `.gitleaks.toml` and `.pre-commit-config.yaml`.
