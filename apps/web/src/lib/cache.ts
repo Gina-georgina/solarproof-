@@ -36,25 +36,41 @@ async function redisFetch(path: string, options: RequestInit = {}) {
 }
 
 async function redisGet<T>(key: string): Promise<T | null> {
-  const json = await redisFetch(`/get/${encodeURIComponent(key)}`)
-  if (json.result == null) return null
-  console.log(`[cache] HIT ${key}`)
-  return JSON.parse(json.result) as T
+  if (!UPSTASH_REDIS_REST_URL) return null
+  try {
+    const json = await redisFetch(`/get/${encodeURIComponent(key)}`)
+    if (json.result == null) return null
+    console.log(`[cache] HIT ${key}`)
+    return JSON.parse(json.result) as T
+  } catch (err) {
+    console.warn(`[cache] GET failed for ${key}, falling back to DB:`, err)
+    return null
+  }
 }
 
 async function redisSet(key: string, value: unknown, ttl: number): Promise<void> {
-  await redisFetch(`/set/${encodeURIComponent(key)}`, {
-    method: 'POST',
-    body: JSON.stringify({ value: JSON.stringify(value), ex: ttl }),
-  })
-  console.log(`[cache] SET ${key} ttl=${ttl}s`)
+  if (!UPSTASH_REDIS_REST_URL) return
+  try {
+    await redisFetch(`/set/${encodeURIComponent(key)}`, {
+      method: 'POST',
+      body: JSON.stringify({ value: JSON.stringify(value), ex: ttl }),
+    })
+    console.log(`[cache] SET ${key} ttl=${ttl}s`)
+  } catch (err) {
+    console.warn(`[cache] SET failed for ${key}, continuing without cache:`, err)
+  }
 }
 
 async function redisDel(key: string): Promise<void> {
-  await redisFetch(`/del/${encodeURIComponent(key)}`, {
-    method: 'POST',
-  })
-  console.log(`[cache] DEL ${key}`)
+  if (!UPSTASH_REDIS_REST_URL) return
+  try {
+    await redisFetch(`/del/${encodeURIComponent(key)}`, {
+      method: 'POST',
+    })
+    console.log(`[cache] DEL ${key}`)
+  } catch (err) {
+    console.warn(`[cache] DEL failed for ${key}, continuing without cache:`, err)
+  }
 }
 
 /**
@@ -122,7 +138,11 @@ export function revocationCacheKey(jti: string) {
  */
 export async function getCachedRevocation(jti: string): Promise<boolean | null> {
   if (!UPSTASH_REDIS_REST_URL) return null
-  return redisGet<boolean>(revocationCacheKey(jti))
+  try {
+    return await redisGet<boolean>(revocationCacheKey(jti))
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -134,7 +154,11 @@ export async function getCachedRevocation(jti: string): Promise<boolean | null> 
  */
 export async function setCachedRevocation(jti: string, revoked: boolean): Promise<void> {
   if (!UPSTASH_REDIS_REST_URL) return
-  await redisSet(revocationCacheKey(jti), revoked, REVOCATION_TTL)
+  try {
+    await redisSet(revocationCacheKey(jti), revoked, REVOCATION_TTL)
+  } catch {
+    // The database remains authoritative when Redis is unavailable.
+  }
 }
 
 const METER_REVOCATION_TTL = 300 // seconds
@@ -195,21 +219,32 @@ export async function checkRateLimit(pubkeyHex: string): Promise<{ allowed: true
     ['EXPIRE', key, String(RATE_LIMIT_WINDOW * 2)],
   ]
 
-  const res = await fetch(redisUrl('/pipeline'), {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${UPSTASH_REDIS_REST_TOKEN}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(pipeline),
-    cache: 'no-store',
-  })
+  try {
+    const res = await fetch(redisUrl('/pipeline'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${UPSTASH_REDIS_REST_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(pipeline),
+      cache: 'no-store',
+    })
 
-  const results = await res.json() as Array<{ result: unknown }>
-  const count = results[2]?.result as number ?? 0
+    if (!res.ok) {
+      console.warn(`[cache] rate limit pipeline failed (status ${res.status}), failing open`)
+      return { allowed: true }
+    }
 
-  if (count > RATE_LIMIT_MAX) {
-    return { allowed: false, retryAfter: RATE_LIMIT_WINDOW }
+    const results = await res.json() as Array<{ result: unknown }>
+    const count = results[2]?.result as number ?? 0
+
+    if (count > RATE_LIMIT_MAX) {
+      return { allowed: false, retryAfter: RATE_LIMIT_WINDOW }
+    }
+    return { allowed: true }
+  } catch (err) {
+    // Fail open: never block all traffic because the rate-limit store is down.
+    console.warn('[cache] rate limit check failed, failing open:', err)
+    return { allowed: true }
   }
-  return { allowed: true }
 }

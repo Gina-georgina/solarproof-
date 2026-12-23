@@ -31,6 +31,7 @@ import { Providers } from './providers'
 import { Navbar } from '@/components/navbar'
 import { ErrorBoundary } from '@/components/error-boundary'
 import { NavigationProgress } from '@/components/navigation-progress'
+import { OfflineBanner } from '@/components/offline-banner'
 import { Analytics } from '@vercel/analytics/next'
 import { SpeedInsights } from '@vercel/speed-insights/next'
 import { NextIntlClientProvider } from 'next-intl'
@@ -101,6 +102,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
         </a>
         <NextIntlClientProvider locale={locale} messages={messages}>
           <Providers>
+            <OfflineBanner />
             <NavigationProgress />
             <Navbar locale={locale as Locale} />
             <main id="main-content" tabIndex={-1} className="min-h-screen bg-gray-50 dark:bg-gray-950">

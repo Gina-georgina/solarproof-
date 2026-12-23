@@ -6,10 +6,12 @@
 //!   AC3: quorum not met → proposal cannot execute
 //!   AC4: quorum met, majority for → proposal executes
 
-use community_governance::{CommunityGovernance, CommunityGovernanceClient, ProposalStatus};
+use community_governance::{
+    CommunityGovernance, CommunityGovernanceClient, ProposalStatus, VoteWeightCapUpdated,
+};
 use proptest::prelude::*;
 use soroban_sdk::{
-    testutils::{Address as _, Ledger},
+    testutils::{Address as _, Events, Ledger},
     Env, String,
 };
 
@@ -249,6 +251,50 @@ fn tally_vote_counts_preserved_after_execution() {
     assert_eq!(proposal.yes_votes, 5);
     assert_eq!(proposal.no_votes, 2);
     assert_eq!(proposal.status, ProposalStatus::Executed);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #833: admin-adjustable vote weight cap
+// ---------------------------------------------------------------------------
+
+/// Admin can lower the vote weight cap; the new cap is persisted, the
+/// `VoteWeightCapUpdated` event is emitted, and subsequent votes are clamped
+/// to the new cap instead of the compile-time constant.
+#[test]
+fn set_vote_weight_cap_clamps_subsequent_votes() {
+    let (env, admin, client) = setup();
+    let proposer = soroban_sdk::Address::generate(&env);
+
+    // Default cap is the compile-time constant; lower it to 5.
+    let new_cap: i128 = 5;
+    client.set_vote_weight_cap(&new_cap);
+
+    assert_eq!(
+        client.get_vote_weight_cap(),
+        new_cap,
+        "stored cap should reflect the admin update"
+    );
+
+    // The update event must be emitted with the new cap.
+    let events = env.events().all();
+    let found = events.iter().any(|(_, topics, data)| {
+        topics
+            .iter()
+            .any(|t| VoteWeightCapUpdated::try_from_val(&env, &t).is_ok())
+            && i128::try_from_val(&env, &data).map(|v| v == new_cap).unwrap_or(false)
+    });
+    assert!(found, "VoteWeightCapUpdated event with new cap was not emitted");
+
+    // Cast a vote whose weight would exceed the new cap; it must be clamped.
+    let pid = client.propose(&proposer, &s(&env, "Cap test"), &s(&env, "Desc"));
+    let voter = soroban_sdk::Address::generate(&env);
+    client.vote(&voter, &pid, &true);
+
+    let proposal = client.get_proposal(&pid).unwrap();
+    assert_eq!(
+        proposal.yes_votes, new_cap,
+        "vote weight should be clamped to the updated cap"
+    );
 }
 
 // ---------------------------------------------------------------------------

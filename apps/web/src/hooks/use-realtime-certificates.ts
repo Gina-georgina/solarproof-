@@ -2,6 +2,20 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import type { RealtimeChannel, RealtimePostgresChangesPayload } from '@supabase/supabase-js';
+import { createClient } from '@/lib/supabase/client';
+
+export interface CertificateRealtimeRow {
+  id: string;
+  cooperative_id: string;
+  status?: string;
+  certificate_number?: string | null;
+  issued_at?: string | null;
+  retired_at?: string | null;
+  [key: string]: unknown;
+}
+
+export type CertificateChangeEvent = RealtimePostgresChangesPayload<CertificateRealtimeRow>;
 
 export type CertificateEventType = 'issued' | 'verified' | 'failed' | 'retired';
 
@@ -30,10 +44,10 @@ export interface UseRealtimeCertificatesOptions {
 }
 
 export interface UseRealtimeCertificatesResult {
+  latestEvent: CertificateEvent | CertificateChangeEvent | null;
   isConnected: boolean;
   error: Error | null;
   events: CertificateEvent[];
-  latestEvent: CertificateEvent | null;
   clearEvents: () => void;
   reconnect: () => void;
 }
@@ -79,9 +93,26 @@ function normalizeEvent(raw: Record<string, unknown>, replayed: boolean): Certif
   };
 }
 
+/**
+ * Subscribes to certificate status changes.
+ *
+ * - When a `cooperativeId` is provided, subscribes to Supabase Realtime
+ *   postgres_changes on the `certificates` table (INSERT and UPDATE) scoped to
+ *   that cooperative, invalidating the `['certificates']` React Query cache.
+ * - When no `cooperativeId` is provided, connects to the `/api/ws/certificates`
+ *   WebSocket route, which pushes issued/verified/failed/retired events and
+ *   replays the last 10 events on reconnect.
+ */
 export function useRealtimeCertificates(
-  options: UseRealtimeCertificatesOptions = {},
+  cooperativeIdOrOptions?: string | null | UseRealtimeCertificatesOptions,
 ): UseRealtimeCertificatesResult {
+  const options: UseRealtimeCertificatesOptions =
+    typeof cooperativeIdOrOptions === 'object' && cooperativeIdOrOptions !== null
+      ? cooperativeIdOrOptions
+      : {};
+  const cooperativeId =
+    typeof cooperativeIdOrOptions === 'string' ? cooperativeIdOrOptions : null;
+
   const {
     url,
     enabled = true,
@@ -95,7 +126,11 @@ export function useRealtimeCertificates(
   const [isConnected, setIsConnected] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [events, setEvents] = useState<CertificateEvent[]>([]);
+  const [latestEvent, setLatestEvent] = useState<
+    CertificateEvent | CertificateChangeEvent | null
+  >(null);
 
+  const channelRef = useRef<RealtimeChannel | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
@@ -133,6 +168,7 @@ export function useRealtimeCertificates(
           ? next.slice(next.length - maxEventsRef.current)
           : next;
       });
+      setLatestEvent(event);
       invalidateCaches();
       onEventRef.current?.(event);
     },
@@ -254,7 +290,70 @@ export function useRealtimeCertificates(
     connectRef.current = connect;
   }, [connect]);
 
+  // Supabase Realtime subscription (scoped to a cooperative)
   useEffect(() => {
+    if (!cooperativeId) {
+      return;
+    }
+
+    const supabase = createClient();
+    const channelName = `certificates:${cooperativeId}`;
+
+    const channel = supabase
+      .channel(channelName)
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'certificates',
+          filter: `cooperative_id=eq.${cooperativeId}`,
+        },
+        (payload) => {
+          setLatestEvent(payload as CertificateChangeEvent);
+          void queryClient.invalidateQueries({ queryKey: ['certificates'] });
+        },
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'certificates',
+          filter: `cooperative_id=eq.${cooperativeId}`,
+        },
+        (payload) => {
+          setLatestEvent(payload as CertificateChangeEvent);
+          void queryClient.invalidateQueries({ queryKey: ['certificates'] });
+        },
+      )
+      .subscribe((status, err) => {
+        if (status === 'SUBSCRIBED') {
+          setIsConnected(true);
+          setError(null);
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          setIsConnected(false);
+          setError(err instanceof Error ? err : new Error(`Realtime channel ${status}`));
+        } else if (status === 'CLOSED') {
+          setIsConnected(false);
+        }
+      });
+
+    channelRef.current = channel;
+
+    return () => {
+      channelRef.current = null;
+      setIsConnected(false);
+      void supabase.removeChannel(channel);
+    };
+  }, [cooperativeId, queryClient]);
+
+  // WebSocket subscription (when no cooperative scope is given)
+  useEffect(() => {
+    if (cooperativeId) {
+      return;
+    }
+
     mountedRef.current = true;
 
     if (enabled) {
@@ -280,7 +379,7 @@ export function useRealtimeCertificates(
       }
       setIsConnected(false);
     };
-  }, [enabled, connect, clearReconnectTimer]);
+  }, [cooperativeId, enabled, connect, clearReconnectTimer]);
 
   const clearEvents = useCallback(() => {
     setEvents([]);
@@ -303,13 +402,11 @@ export function useRealtimeCertificates(
     connectRef.current();
   }, [clearReconnectTimer]);
 
-  const latestEvent = events.length > 0 ? events[events.length - 1] : null;
-
   return {
+    latestEvent,
     isConnected,
     error,
     events,
-    latestEvent,
     clearEvents,
     reconnect,
   };
