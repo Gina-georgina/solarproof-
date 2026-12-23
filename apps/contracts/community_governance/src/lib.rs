@@ -83,6 +83,12 @@ pub enum ContractError {
     /// for the given `proposal_id`.  Error code `1` is permanently reserved
     /// for this variant — never renumber it.
     AlreadyVoted = 1,
+    /// `finalize()` was called before the proposal's voting deadline passed.
+    ///
+    /// Raised when `env.ledger().timestamp() < proposal.ends_at`, preventing a
+    /// proposal from being finalized mid-vote.  Error code `2` is permanently
+    /// reserved for this variant — never renumber it.
+    VotingPeriodActive = 2,
 }
 
 // ---------------------------------------------------------------------------
@@ -127,6 +133,10 @@ pub struct Proposal {
     pub no_votes: u32,
     /// Ledger sequence at which voting closes (inclusive).
     pub end_ledger: u32,
+    /// Ledger timestamp (seconds) at which voting closes (inclusive).
+    /// `finalize()` rejects calls made before this deadline with
+    /// `ContractError::VotingPeriodActive`.
+    pub ends_at: u64,
     /// Current lifecycle status.
     pub status: ProposalStatus,
     /// Ledger sequence after which the proposal may be executed (set on Passed).
@@ -395,6 +405,9 @@ impl CommunityGovernance {
             .get(&DataKey::VotingPeriod)
             .expect("not initialized");
         let snapshot_ledger = env.ledger().sequence();
+        // Voting deadline in seconds: 10-second ledgers (matches the ledger
+        // timelock constants above).
+        let ends_at = env.ledger().timestamp() + u64::from(period) * 10;
         let proposal = Proposal {
             id: count,
             proposer,
@@ -403,6 +416,7 @@ impl CommunityGovernance {
             yes_votes: 0,
             no_votes: 0,
             end_ledger: snapshot_ledger + period,
+            ends_at,
             status: ProposalStatus::Active,
             execute_after: 0,
             snapshot_ledger,
@@ -547,6 +561,10 @@ impl CommunityGovernance {
     /// Outcome: `yes_votes * 100 / total >= quorum` → Passed, else Rejected.
     /// If no votes were cast → Expired.
     ///
+    /// # Errors
+    /// * `ContractError::VotingPeriodActive` if the ledger timestamp is still
+    ///   before `proposal.ends_at` (voting has not closed yet).
+    ///
     /// # Panics
     /// * `"proposal not found"` if `proposal_id` does not exist.
     /// * `"already finalized"` if the proposal is not in `Active` status.
@@ -554,7 +572,7 @@ impl CommunityGovernance {
     ///
     /// # Events
     /// Emits `(topic: "final", data: (proposal_id, status))`.
-    pub fn finalize(env: Env, proposal_id: u32) {
+    pub fn finalize(env: Env, proposal_id: u32) -> Result<(), ContractError> {
         let mut proposals: Map<u32, Proposal> = env
             .storage()
             .instance()
@@ -562,6 +580,11 @@ impl CommunityGovernance {
             .expect("not initialized");
         let mut p = proposals.get(proposal_id).expect("proposal not found");
         assert!(p.status == ProposalStatus::Active, "already finalized");
+        // Expiry enforcement (issue #890): a proposal cannot be finalized
+        // while its voting deadline is still in the future.
+        if env.ledger().timestamp() < p.ends_at {
+            return Err(ContractError::VotingPeriodActive);
+        }
         assert!(env.ledger().sequence() > p.end_ledger, "voting still open");
 
         let quorum_bps: u32 = env
@@ -607,6 +630,7 @@ impl CommunityGovernance {
             .set(&DataKey::Proposals, &proposals);
         env.events()
             .publish((symbol_short!("final"),), (proposal_id, p.status));
+        Ok(())
     }
 
     // ── upgrade mechanism ─────────────────────────────────────────────────────
@@ -762,11 +786,12 @@ impl CommunityGovernance {
         env.storage().instance().get(&DataKey::TokenContract)
     }
 
-    /// Set the maximum vote weight per voter (issue #61).
+    /// Set the maximum vote weight per voter (issue #61, #833).
     ///
     /// Any voter whose token balance exceeds `cap` is counted as if they hold
     /// exactly `cap` tokens.  This prevents single large holders from dominating
-    /// governance outcomes.
+    /// governance outcomes.  The cap is stored in instance storage and read by
+    /// `vote()` on every call, so it can be tuned without a contract upgrade.
     ///
     /// # Arguments
     /// * `cap` — maximum weight per voter; must be ≥ 1.
@@ -777,6 +802,9 @@ impl CommunityGovernance {
     /// # Panics
     /// * `"cap must be >= 1"` if `cap` is zero.
     /// * `"not initialized"` if the contract has not been initialised.
+    ///
+    /// # Events
+    /// Emits `(topic: "vw_cap", data: cap)`.
     pub fn set_vote_weight_cap(env: Env, admin: Address, cap: i128) {
         let stored_admin: Address = env
             .storage()
@@ -789,6 +817,7 @@ impl CommunityGovernance {
         env.storage()
             .instance()
             .set(&DataKey::VoteWeightCap, &cap);
+        env.events().publish((symbol_short!("vw_cap"),), cap);
     }
 
     /// Returns the current vote weight cap (default: `1_000_000`).
@@ -990,6 +1019,7 @@ mod tests {
         );
         client.vote(&Address::generate(&env), &pid, &true);
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&pid);
         assert_eq!(client.get_proposal(&pid).unwrap().status, ProposalStatus::Passed);
     }
@@ -1011,6 +1041,7 @@ mod tests {
         );
         // No votes cast — total=0 → Expired
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&pid);
         assert_eq!(client.get_proposal(&pid).unwrap().status, ProposalStatus::Expired);
     }
@@ -1103,6 +1134,7 @@ mod tests {
         client.vote(&Address::generate(&env), &id, &true);
         client.vote(&Address::generate(&env), &id, &true);
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(
             client.get_proposal(&id).unwrap().status,
@@ -1184,6 +1216,7 @@ mod tests {
         }
 
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(
             client.get_proposal(&id).unwrap().status,
@@ -1302,6 +1335,7 @@ mod tests {
         client.vote(&Address::generate(env), &id, &true);
         client.vote(&Address::generate(env), &id, &true);
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         id
     }
@@ -1339,6 +1373,7 @@ mod tests {
             &String::from_str(&env, "D"),
         );
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id); // Expired (no votes)
         client.execute(&id);
     }
@@ -1382,6 +1417,7 @@ mod tests {
         client.vote(&Address::generate(&env), &id, &false);
         client.vote(&Address::generate(&env), &id, &false);
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(
             client.get_proposal(&id).unwrap().status,
@@ -1403,6 +1439,7 @@ mod tests {
             &String::from_str(&env, "D"),
         );
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(
             client.get_proposal(&id).unwrap().status,
@@ -1438,7 +1475,59 @@ mod tests {
             &String::from_str(&env, "T"),
             &String::from_str(&env, "D"),
         );
+        // Advance the ledger sequence past end_ledger but leave the timestamp
+        // before ends_at so the expiry check passes and the sequence check fires.
+        env.ledger().with_mut(|l| l.sequence_number += 101);
         client.finalize(&id); // voting period not over yet
+    }
+
+    /// Premature finalization (issue #890): while the ledger timestamp is
+    /// before `proposal.ends_at`, finalize() returns VotingPeriodActive.
+    #[test]
+    fn test_finalize_before_deadline_returns_voting_period_active() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        // Advance the ledger sequence past end_ledger but keep the timestamp
+        // before ends_at — a minter must not be able to finalize mid-vote.
+        env.ledger().with_mut(|l| l.sequence_number += 101);
+        let err = client.try_finalize(&id).unwrap_err();
+        assert_eq!(
+            err.unwrap(),
+            ContractError::VotingPeriodActive,
+            "finalize before ends_at must return ContractError::VotingPeriodActive"
+        );
+        // Proposal must remain Active.
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Active
+        );
+    }
+
+    /// Once the ledger timestamp reaches ends_at, finalize() succeeds.
+    #[test]
+    fn test_finalize_at_deadline_succeeds() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        let ends_at = client.get_proposal(&id).unwrap().ends_at;
+        env.ledger().with_mut(|l| {
+            l.sequence_number += 101;
+            l.timestamp = ends_at;
+        });
+        client.finalize(&id);
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Expired
+        );
     }
 
     /// Finalising an already-finalised proposal must panic.
@@ -1453,6 +1542,7 @@ mod tests {
             &String::from_str(&env, "D"),
         );
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         client.finalize(&id); // second call must panic
     }
@@ -1538,6 +1628,7 @@ mod tests {
 
         // Finalize id2 and id4 so they are no longer Active.
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id2);
         client.finalize(&id4);
 
@@ -1592,6 +1683,7 @@ mod tests {
         client.vote(&Address::generate(&env), &id, &false);
         client.vote(&Address::generate(&env), &id, &false);
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(
             client.get_proposal(&id).unwrap().status,
@@ -1647,6 +1739,7 @@ mod tests {
         let proposer = Address::generate(&env);
         let id = client.propose(&proposer, &String::from_str(&env, "Test"), &String::from_str(&env, "Desc"));
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(client.get_proposal(&id).unwrap().status, ProposalStatus::Expired);
     }
@@ -1705,6 +1798,7 @@ mod tests {
         client.vote(&Address::generate(&env), &id, &true);
         client.vote(&Address::generate(&env), &id, &true);
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         let events = env.events().all();
         let final_event = events.iter().find(|(_, topics, _)| {
@@ -1728,6 +1822,7 @@ mod tests {
         client.vote(&Address::generate(&env), &id, &true);
         client.vote(&Address::generate(&env), &id, &true);
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         env.ledger()
             .with_mut(|l| l.sequence_number += EXECUTE_TIMELOCK_LEDGERS);
@@ -1802,6 +1897,69 @@ mod tests {
         assert_eq!(client.get_vote_weight_cap(), 500_000_i128);
     }
 
+    /// set_vote_weight_cap emits a VoteWeightCapUpdated ("vw_cap") event.
+    #[test]
+    fn test_set_vote_weight_cap_emits_event() {
+        let (env, admin, client) = setup();
+        client.set_vote_weight_cap(&admin, &250_000_i128);
+        let events = env.events().all();
+        let cap_event = events.iter().find(|(_, topics, _)| {
+            topics
+                == &soroban_sdk::vec![
+                    &env,
+                    soroban_sdk::IntoVal::<Env, soroban_sdk::Val>::into_val(
+                        &symbol_short!("vw_cap"),
+                        &env
+                    )
+                ]
+        });
+        let (_, _, data) = cap_event.expect("vw_cap event not emitted");
+        let new_cap: i128 = soroban_sdk::FromVal::from_val(&env, &data);
+        assert_eq!(new_cap, 250_000_i128);
+    }
+
+    /// Changing the cap affects subsequent votes (issue #833).
+    #[test]
+    fn test_vote_uses_updated_vote_weight_cap() {
+        use energy_token::{EnergyToken, EnergyTokenClient};
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let token_id = env.register(EnergyToken, ());
+        let token_client = EnergyTokenClient::new(&env, &token_id);
+        let token_admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+        token_client.initialize(&token_admin, &minter);
+
+        let gov_id = env.register(CommunityGovernance, ());
+        let gov_client = CommunityGovernanceClient::new(&env, &gov_id);
+        let gov_admin = Address::generate(&env);
+        gov_client.initialize(&gov_admin, &100_u32, &100_u32);
+        gov_client.set_token_contract(&gov_admin, &token_id);
+
+        let whale = Address::generate(&env);
+        token_client.mint(&whale, &2_000_000_i128);
+
+        let proposer = Address::generate(&env);
+        let id = gov_client.propose(
+            &proposer,
+            &String::from_str(&env, "Cap change"),
+            &String::from_str(&env, "Vote after cap update"),
+        );
+
+        // Lower the cap before the vote; the whale's weight must be clamped.
+        gov_client.set_vote_weight_cap(&gov_admin, &100_000_i128);
+        gov_client.vote(&whale, &id, &true);
+
+        let p = gov_client.get_proposal(&id).unwrap();
+        assert_eq!(
+            p.yes_weight, 100_000_i128,
+            "vote must use the updated cap of 100_000"
+        );
+        assert_eq!(p.yes_votes, 1);
+    }
+
     /// The default vote weight cap is DEFAULT_VOTE_WEIGHT_CAP = 1_000_000.
     #[test]
     fn test_default_vote_weight_cap() {
@@ -1869,6 +2027,7 @@ mod tests {
         client.vote(&Address::generate(&env), &id, &false);
 
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(client.get_proposal(&id).unwrap().status, ProposalStatus::Passed);
     }
@@ -1884,6 +2043,7 @@ mod tests {
             &String::from_str(&env, "Expired"),
         );
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(client.get_proposal(&id).unwrap().status, ProposalStatus::Expired);
     }

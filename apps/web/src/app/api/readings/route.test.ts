@@ -187,6 +187,50 @@ describe('POST /api/readings', () => {
     expect((await POST(makeRequest({ meter_id: METER_ID, kwh: KWH, timestamp: Math.floor(Date.now() / 1000), signature_hex: 'a'.repeat(128) }))).status).toBe(400)
   })
 
+  // ── metadata validation (#803) ─────────────────────────────────────────────
+
+  it.each([
+    ['metadata is a string', 'firmware 1.0'],
+    ['metadata is an array', []],
+    ['metadata is null', null],
+    ['firmware_version is a number', { firmware_version: 12 }],
+    ['latitude is out of range', { location_lat: 91, location_lon: 0 }],
+    ['longitude is a string', { location_lat: 0, location_lon: '10' }],
+    ['latitude is given without longitude', { location_lat: 10 }],
+    ['metadata has unknown fields', { firmware_version: '1', serial: 'x' }],
+  ])('returns 400 when %s', async (_label, metadata) => {
+    const { privKey } = await makeKeypair()
+    const res = await POST(makeRequest(await makeBody(privKey, { metadata })))
+    expect(res.status).toBe(400)
+    const body = await res.json()
+    expect(body.code).toBe('VALIDATION')
+    expect(JSON.stringify(body.details)).toContain('metadata')
+  })
+
+  it('persists valid metadata in readings.metadata', async () => {
+    const { privKey, pubKeyHex } = await makeKeypair()
+    mockDb({ id: METER_ID, pubkey_hex: pubKeyHex, cooperative_id: 'coop-1', api_key: 'mk_test_api_key' })
+    const metadata = { firmware_version: '1.4.2', hardware_model: 'SP-Meter-3', location_lat: -1.29, location_lon: 36.82 }
+
+    const res = await POST(makeRequest(await makeBody(privKey, { metadata })))
+    expect(res.status).toBe(202)
+
+    const db = vi.mocked(createServiceClient).mock.results[0].value as { from: (t: string) => { insert: ReturnType<typeof vi.fn> } }
+    const insert = db.from('readings').insert
+    expect(insert).toHaveBeenCalledWith(expect.objectContaining({ metadata }))
+  })
+
+  it('stores null metadata when none is supplied', async () => {
+    const { privKey, pubKeyHex } = await makeKeypair()
+    mockDb({ id: METER_ID, pubkey_hex: pubKeyHex, cooperative_id: 'coop-1', api_key: 'mk_test_api_key' })
+
+    const res = await POST(makeRequest(await makeBody(privKey)))
+    expect(res.status).toBe(202)
+
+    const db = vi.mocked(createServiceClient).mock.results[0].value as { from: (t: string) => { insert: ReturnType<typeof vi.fn> } }
+    expect(db.from('readings').insert).toHaveBeenCalledWith(expect.objectContaining({ metadata: null }))
+  })
+
   // ── 404 for unknown meter ──────────────────────────────────────────────────
 
   it('returns 404 when meter is not found', async () => {

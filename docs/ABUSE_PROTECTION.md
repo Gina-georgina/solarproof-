@@ -84,6 +84,16 @@ Trusted internal services may bypass the challenge by sending an admin token in 
 
 ---
 
+## Revoked-token blocklist (JTI)
+
+Refresh-token revocation is tracked in Redis under `revoked_tokens:*` keys. Every `revokeToken()` call writes the key with a TTL equal to the token's remaining lifetime (the token's `exp` minus the current time), so entries expire automatically and never need a manual sweep.
+
+**Expected key count ceiling:** the number of live keys is bounded by the peak token issuance rate multiplied by the maximum token lifetime — i.e. at most `refresh tokens issued per second × max refresh token TTL (seconds)`. Because each key expires at the same instant its token would have expired, the blocklist cannot grow without bound as long as tokens have a finite TTL.
+
+**Soak-test expectation:** a 7-day soak test must show the key count plateauing at or below that ceiling rather than growing monotonically. Any `revokeToken()` path that writes a key without a TTL is a bug and will be caught by the unit tests asserting the TTL equals the token expiry.
+
+---
+
 ## Legitimate clients
 
 Legitimate meter devices operate well within the rate limits (typically one reading every few minutes per device).  

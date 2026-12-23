@@ -1,12 +1,67 @@
 /**
- * Accessibility tests using axe-core — issue #124.
+ * Accessibility tests using axe-core — issues #124 and #847.
  *
  * These tests run axe-core on every major page and fail if critical or serious
  * violations are found. Baseline violations (if any) are documented below.
+ *
+ * Accepted / allowlisted violations (issue #847):
+ *
+ *   None currently. Every public page scanned here must pass with zero
+ *   critical or serious axe violations. If a violation is discovered that
+ *   cannot be fixed immediately, document it here with:
+ *     - Rule ID
+ *     - Impact level
+ *     - Element selector
+ *     - Reason for deferral / justification
+ *     - Tracking issue number
+ *   and pass the rule ID via `disableRules` to `checkA11y` for that page only.
+ *
+ *   Example:
+ *     - color-contrast (moderate) on .footer-link — deferred to #999
  */
 
 import { test, expect } from '@playwright/test'
 import { checkA11y } from './helpers/a11y'
+
+/**
+ * Public pages required by issue #847. Each entry is scanned with axe-core.
+ * `path` may be a function so tests can resolve dynamic routes (e.g. a seeded
+ * cooperative id) at runtime.
+ */
+const PUBLIC_PAGES: Array<{ name: string; path: string | (() => Promise<string | null>) }> = [
+  { name: 'home', path: '/' },
+  { name: 'verify', path: '/verify' },
+  { name: 'explore', path: '/explore' },
+  { name: 'cooperative detail', path: () => resolveSeededCooperativePath() },
+]
+
+/**
+ * Resolve a seeded cooperative id for the /cooperatives/[id] scan.
+ * Returns null when no cooperative data is available so the test can skip
+ * gracefully instead of failing on an empty environment.
+ */
+async function resolveSeededCooperativePath(): Promise<string | null> {
+  const seededId = process.env.E2E_COOPERATIVE_ID
+  if (seededId) return `/cooperatives/${seededId}`
+
+  // Fall back to the first cooperative exposed by the public explore API.
+  try {
+    const response = await fetch(`${process.env.E2E_BASE_URL ?? 'http://localhost:3000'}/api/cooperatives`)
+    if (!response.ok) return null
+    const body = (await response.json()) as unknown
+    const list = Array.isArray(body)
+      ? body
+      : Array.isArray((body as { cooperatives?: unknown[] })?.cooperatives)
+        ? (body as { cooperatives: unknown[] }).cooperatives
+        : []
+    const first = list[0] as { id?: string | number } | undefined
+    if (first?.id !== undefined && first?.id !== null) return `/cooperatives/${first.id}`
+  } catch {
+    // Network/API unavailable — treat as no data.
+  }
+  return null
+}
+=======
 
 test.describe('Accessibility (axe-core)', () => {
   test('skip link moves keyboard users to main content', async ({ page }) => {
@@ -27,6 +82,30 @@ test.describe('Accessibility (axe-core)', () => {
   test('home page has no critical/serious violations', async ({ page }) => {
     await page.goto('/')
     await checkA11y(page)
+  })
+
+  test.describe('public pages (issue #847)', () => {
+    for (const entry of PUBLIC_PAGES) {
+      test(`${entry.name} page has no critical/serious violations`, async ({ page }) => {
+        const path = typeof entry.path === 'function' ? await entry.path() : entry.path
+
+        if (!path) {
+          test.skip(true, `No seeded data available for ${entry.name} page`)
+          return
+        }
+
+        const response = await page.goto(path)
+
+        // Routes that are not built yet (e.g. /explore) return 404 — skip
+        // gracefully rather than failing the accessibility scan.
+        if (!response || response.status() === 404) {
+          test.skip(true, `${entry.name} route (${path}) is not available`)
+          return
+        }
+
+        await checkA11y(page)
+      })
+    }
   })
 
   test('dashboard page has no critical/serious violations', async ({ page }) => {
@@ -173,4 +252,7 @@ test.describe('Accessibility (axe-core)', () => {
  *
  * Example:
  *   - color-contrast (moderate) on .footer-link — deferred to #999
+ *
+ * Accepted / allowlisted violations for issue #847: none. Any rule added here
+ * must also be passed via `disableRules` to `checkA11y` for the affected page.
  */

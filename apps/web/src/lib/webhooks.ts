@@ -4,6 +4,127 @@ import { isIP } from 'net'
 import { createServiceClient } from '@/lib/supabase'
 import type { Json } from '@/lib/database.types'
 
+/**
+ * Supabase Vault (pgsodium) helpers for webhook secrets.
+ *
+ * Secrets are never stored in plaintext. The database columns hold a Vault
+ * secret reference (the UUID returned by `vault.create_secret`), and the API
+ * layer resolves it to plaintext only when it is actually needed (e.g. to
+ * compute an HMAC signature) or when an authenticated route explicitly
+ * returns it. See docs/SECRETS.md for the key management procedure.
+ */
+
+export interface EncryptedSecret {
+  /** Vault secret UUID stored in the `secret` / `webhook_secret` column. */
+  secret_id: string
+}
+
+/**
+ * Encrypt a plaintext secret by creating a Vault secret and returning its
+ * reference. The plaintext is never persisted in application tables.
+ */
+export async function encryptWebhookSecret(
+  plaintext: string,
+  name: string
+): Promise<EncryptedSecret> {
+  if (!plaintext) throw new Error('Webhook secret must not be empty')
+  const db = createServiceClient()
+  const { data, error } = await db.rpc('vault_create_secret', {
+    secret: plaintext,
+    name,
+  })
+  if (error || !data) {
+    throw new Error(`Failed to encrypt webhook secret: ${error?.message ?? 'unknown error'}`)
+  }
+  return { secret_id: data as string }
+}
+
+/**
+ * Decrypt a Vault secret reference back to plaintext.
+ * Only call this from server-side code paths that need the raw value.
+ */
+export async function decryptWebhookSecret(secretId: string): Promise<string> {
+  if (!secretId) throw new Error('Missing webhook secret reference')
+  const db = createServiceClient()
+  const { data, error } = await db.rpc('vault_decrypt_secret', {
+    secret_id: secretId,
+  })
+  if (error || data == null) {
+    throw new Error(`Failed to decrypt webhook secret: ${error?.message ?? 'unknown error'}`)
+  }
+  return data as string
+}
+
+/**
+ * Resolve a stored secret reference to plaintext for signing.
+ * Supports legacy plaintext values (no Vault reference) during migration.
+ */
+async function resolveSecret(stored: string): Promise<string> {
+  // Vault secret IDs are UUIDs; anything else is treated as a legacy plaintext
+  // value that has not yet been migrated.
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(stored)
+  if (!isUuid) return stored
+  return decryptWebhookSecret(stored)
+}
+
+/**
+ * Create a webhook endpoint, encrypting the provided secret via Vault.
+ * Returns the endpoint record without any plaintext secret.
+ */
+export async function createWebhookEndpoint(input: {
+  cooperative_id: string
+  url: string
+  secret: string
+  events: WebhookEvent[]
+}): Promise<{ id: string; url: string; events: WebhookEvent[]; secret_id: string }> {
+  await validateWebhookUrl(input.url)
+  const { secret_id } = await encryptWebhookSecret(
+    input.secret,
+    `webhook_endpoint:${input.cooperative_id}:${input.url}`
+  )
+  const db = createServiceClient()
+  const { data, error } = await db
+    .from('webhook_endpoints')
+    .insert({
+      cooperative_id: input.cooperative_id,
+      url: input.url,
+      secret: secret_id,
+      events: input.events,
+      active: true,
+    })
+    .select('id, url, events')
+    .single()
+  if (error || !data) {
+    throw new Error(`Failed to create webhook endpoint: ${error?.message ?? 'unknown error'}`)
+  }
+  return { ...(data as { id: string; url: string; events: WebhookEvent[] }), secret_id }
+}
+
+/**
+ * Update a webhook endpoint's secret, encrypting the new value via Vault.
+ * The plaintext secret is never returned.
+ */
+export async function updateWebhookEndpointSecret(
+  endpointId: string,
+  cooperativeId: string,
+  plaintext: string
+): Promise<{ secret_id: string }> {
+  const { secret_id } = await encryptWebhookSecret(
+    plaintext,
+    `webhook_endpoint:${cooperativeId}:${endpointId}`
+  )
+  const db = createServiceClient()
+  const { error } = await db
+    .from('webhook_endpoints')
+    .update({ secret: secret_id })
+    .eq('id', endpointId)
+    .eq('cooperative_id', cooperativeId)
+  if (error) {
+    throw new Error(`Failed to update webhook secret: ${error.message}`)
+  }
+  return { secret_id }
+}
+
 export type WebhookEvent =
   | 'anchor'
   | 'mint'
@@ -183,7 +304,8 @@ export async function fireWebhook(
       let responseStatus: number | null = null
       let attempts = 0
       try {
-        const result = await deliver(ep.url, ep.secret, payload)
+        const secret = await resolveSecret(ep.secret)
+        const result = await deliver(ep.url, secret, payload)
         responseStatus = result.status
         attempts = result.attempts
         status = responseStatus >= 200 && responseStatus < 300 ? 'delivered' : 'failed'

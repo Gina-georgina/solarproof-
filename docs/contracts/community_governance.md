@@ -107,6 +107,39 @@ Emits event: `("vote", (proposal_id, voter, approve))`
 
 ---
 
+### `set_vote_weight_cap(env, cap)`
+
+Updates the maximum vote weight applied to a single vote. Requires `admin` auth.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `cap` | `i128` | New maximum vote weight (must be `>= 1`) |
+
+The new cap is persisted in instance storage and replaces the compile-time `VoteWeightCap` constant for all subsequent `vote` calls. Panics with `"cap must be >= 1"` if `cap < 1`.
+
+Emits event: `("vw_cap", cap)`
+
+**Example:**
+```bash
+stellar contract invoke --id <CONTRACT_ID> -- set_vote_weight_cap \
+  --cap 5000
+```
+
+---
+
+### `get_vote_weight_cap(env) → i128`
+
+Returns the currently configured vote weight cap from instance storage.
+
+- **Read-only:** no state is mutated.
+
+**Example:**
+```bash
+stellar contract invoke --id <CONTRACT_ID> -- get_vote_weight_cap
+```
+
+---
+
 ### `finalize(env, proposal_id)`
 
 Resolves a proposal after its voting period ends. Anyone can call this.
@@ -161,6 +194,7 @@ stellar contract invoke --id <CONTRACT_ID> -- active_proposals
 | `"voting period ended"` | `vote` called after `end_ledger` |
 | `"already finalized"` | `finalize` called on a non-`Active` proposal |
 | `"voting still open"` | `finalize` called before `end_ledger` has passed |
+| `"cap must be >= 1"` | `set_vote_weight_cap` called with a cap below `1` |
 
 ---
 
@@ -174,3 +208,4 @@ Governance events are emitted into the Soroban ledger and can be consumed by off
 | `"upg_prop"` | `(new_wasm_hash: BytesN<32>, unlock_ledger: u32)` | `propose_upgrade` |
 | `"upg_cncl"` | `()` | `cancel_upgrade` |
 | `"upg_exec"` | `new_wasm_hash: BytesN<32>` | `execute_upgrade` |
+| `"vw_cap"` | `cap: i128` | `set_vote_weight_cap` |

@@ -21,6 +21,7 @@ import { TransferHistoryTimeline } from '@/components/transfer-history-timeline'
 import { TransferHistoryTimelineSkeleton } from '@/components/skeleton'
 import { CertificateQRCode } from '@/components/certificate-qr-code'
 import { PrintButton } from '@/components/print-button'
+import { SplitCertificateButton } from '@/components/split-certificate-button'
 
 // ---------------------------------------------------------------------------
 // Data fetching (server-side, no auth required)
@@ -77,6 +78,8 @@ export default async function CertificatePage({
 
   const expiresAt: string | null = cert.expires_at ?? null
   const isExpired = expiresAt ? new Date(expiresAt).getTime() < Date.now() : false
+  const isSplit = Boolean(cert.split_at ?? cert.split_into ?? cert.parent_certificate_id)
+  const canSplit = !cert.retired && !isSplit && !isExpired
 
   const steps: ChainStep[] = [
     {
@@ -158,6 +161,11 @@ export default async function CertificatePage({
             <span className="inline-flex items-center gap-1.5 rounded-full bg-gray-100 px-3 py-1 text-xs font-medium text-gray-600 dark:bg-gray-800 dark:text-gray-400">
               <FlameKindling className="h-3.5 w-3.5" aria-hidden="true" />
               Retired
+            </span>
+          ) : isSplit ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-100 px-3 py-1 text-xs font-medium text-blue-700 dark:bg-blue-900/30 dark:text-blue-400">
+              <Award className="h-3.5 w-3.5" aria-hidden="true" />
+              Split · {Number(cert.kwh).toFixed(3)} kWh
             </span>
           ) : isExpired ? (
             <span className="inline-flex items-center gap-1.5 rounded-full bg-red-100 px-3 py-1 text-xs font-medium text-red-700 dark:bg-red-900/30 dark:text-red-400">
@@ -254,6 +262,20 @@ export default async function CertificatePage({
         >
           Dashboard
         </Link>
+        <SplitCertificateButton
+          certificateId={id}
+          kwh={Number(cert.kwh)}
+          disabled={!canSplit}
+          disabledReason={
+            cert.retired
+              ? 'Retired certificates cannot be split'
+              : isSplit
+                ? 'This certificate has already been split'
+                : isExpired
+                  ? 'Expired certificates cannot be split'
+                  : undefined
+          }
+        />
         <PrintButton />
       </div>
     </div>

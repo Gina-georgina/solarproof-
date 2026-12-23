@@ -235,6 +235,43 @@ Each deployment creates a Sentry release and sends a deployment event, so errors
 
 ---
 
+## 4c. Turborepo remote cache hit-rate metrics
+
+CI publishes Turborepo remote cache statistics to the GitHub Actions **step summary** after every `turbo build` and `turbo test` step, for both the `web` and `contracts` pipelines. This makes it easy to see whether remote caching is actually saving work or whether a misconfiguration is forcing full rebuilds.
+
+### Where to find the metrics
+
+1. Open **GitHub → Actions → <workflow run>**.
+2. Scroll to the **Summary** tab of the run.
+3. Look for the **Turborepo cache** section — it lists, per pipeline (`web`, `contracts`), the number of cache **hits**, **misses**, and the resulting **hit rate**.
+
+The same numbers are also printed in the log of the `turbo build` / `turbo test` step.
+
+### How the hit rate is calculated
+
+```
+hit rate = hits / (hits + misses) × 100
+```
+
+A task counts as a **hit** when Turborepo restores its output from the remote cache, and as a **miss** when it has to execute locally (or upload a new cache entry). Tasks that are skipped or have no cacheable output are excluded from the calculation.
+
+### Warning threshold
+
+If the hit rate for either pipeline drops **below 50%** on a run that is **not the first run** for that branch, the workflow emits a warning annotation on the pull request (visible in the **Checks** tab and as an inline PR comment). The first run on a new branch is expected to miss the cache, so it never triggers the warning.
+
+### Troubleshooting low hit rates
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| Hit rate is 0% on every run | `TURBO_TOKEN` or `TURBO_TEAM` missing/incorrect in the workflow | Verify both are set as repository or environment secrets and passed to the `turbo` step via `env:` |
+| Hit rate is high locally but 0% in CI | Local and CI use different cache scopes or `turbo.json` inputs changed | Confirm the same `TURBO_TEAM` is used and that `turbo.json` `inputs`/`outputs` are stable |
+| Hit rate suddenly drops after a dependency bump | Lockfile change invalidates every task hash | Expected — the rate recovers on the next run once the new cache entries are uploaded |
+| Only one pipeline reports metrics | The step summary script was not wired into that pipeline's job | Ensure both the `web` and `contracts` jobs run the cache-metrics step after `turbo build` / `turbo test` |
+
+To confirm the credentials are reaching Turborepo, check the step log for authentication errors such as `401 Unauthorized` or `team not found` — these indicate a bad `TURBO_TOKEN` or `TURBO_TEAM` rather than a genuine cache miss.
+
+---
+
 ## 5. Verify deployed bytecode on Stellar Expert
 
 After deployment, confirm the on-chain WASM matches your local build:
