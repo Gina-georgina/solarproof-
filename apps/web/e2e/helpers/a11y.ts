@@ -4,6 +4,13 @@
  * Usage in any Playwright test:
  *   import { checkA11y } from '../e2e/helpers/a11y'
  *   await checkA11y(page)
+ *
+ * Offline banner note (issue #870):
+ *   Playwright runs with the browser mocked as online, so the network-status
+ *   banner (role="alert", aria-live="assertive") must NOT be rendered and must
+ *   not be flagged by axe. Tests should not force `navigator.onLine = false`
+ *   unless they are explicitly exercising the offline state; use
+ *   `assertOfflineBannerAbsent(page)` below to verify the default state.
  */
 
 import { Page } from '@playwright/test'
@@ -72,4 +79,23 @@ export async function checkA11y(
   throw new Error(
     `${blocking.length} accessibility violation(s) found:\n\n${report}`
   )
+}
+
+/**
+ * Assert that the offline network-status banner is not rendered.
+ *
+ * Playwright tests run with the browser mocked as online, so the banner
+ * (issue #870) should be absent. Only call this in tests that are not
+ * explicitly simulating an offline state.
+ *
+ * @param page - Playwright Page object.
+ */
+export async function assertOfflineBannerAbsent(page: Page): Promise<void> {
+  const banner = page.locator('[data-testid="network-status-banner"]')
+  const count = await banner.count()
+  if (count > 0) {
+    throw new Error(
+      'Offline network-status banner should not be rendered while the browser is online'
+    )
+  }
 }
