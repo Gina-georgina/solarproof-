@@ -27,7 +27,7 @@ jobs:
       - name: Install Playwright browsers
         run: pnpm --filter web exec playwright install --with-deps chromium
 
-      - name: Run Playwright tests
+      - name: Run Playwright tests (E2E + axe-core accessibility)
         run: pnpm --filter web exec playwright test
         env:
           CI: true
@@ -39,11 +39,15 @@ jobs:
           NEXT_PUBLIC_STELLAR_MOCK: 'true'
           E2E_SEED_COOPERATIVE: 'true'
           E2E_SEED_METER: 'true'
+          # Accessibility suite (e2e/a11y.spec.ts) fails on critical/serious axe violations
+          A11Y_FAIL_ON: 'critical,serious'
 
-      - name: Upload screenshots on failure
+      - name: Upload Playwright report and test results on failure
         if: failure()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         with:
-          name: playwright-screenshots
-          path: apps/web/test-results/
+          name: playwright-report
+          path: |
+            apps/web/playwright-report/
+            apps/web/test-results/
           retention-days: 7
