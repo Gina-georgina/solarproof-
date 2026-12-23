@@ -77,6 +77,26 @@ time (`env.ledger().sequence() + VotingPeriod`). Once the current ledger passes
 - Any member may call `close_expired_proposal(proposal_id)` to move the status
   to `Expired`, freeing storage and making the state explicit.
 
+### Finalization Expiry Enforcement (issue #890)
+
+`finalize()` now explicitly enforces the voting deadline. Each proposal records
+an `ends_at: u64` ledger timestamp derived from the voting period at creation
+time. When `finalize()` is called:
+
+- If `env.ledger().timestamp() < proposal.ends_at`, the call is rejected with
+  `ContractError::VotingPeriodActive`. A proposal can no longer be finalized
+  mid-vote, even by the minter.
+- Once the ledger timestamp reaches or passes `proposal.ends_at`, `finalize()`
+  proceeds as before (status check, quorum and threshold evaluation).
+
+This closes the gap where a minter could finalize a proposal before all votes
+were cast. It also means the voting period is a hard lower bound on how quickly
+a proposal can be decided: choose `VotingPeriod` long enough that the community
+has time to participate, because finalization is impossible until `ends_at` is
+reached. Conversely, a proposal that has already expired can still be
+finalized (or closed via `close_expired_proposal`) — expiry does not block
+finalization, it only blocks new votes.
+
 ### Choosing a Voting Period (TTL)
 
 The `VotingPeriod` parameter directly controls `expires_at`. Use the table

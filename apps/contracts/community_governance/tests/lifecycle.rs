@@ -6,7 +6,9 @@
 //!   3. quorum not met → execution blocked
 //!   4. expired proposal (no votes) → cannot execute
 
-use community_governance::{CommunityGovernance, CommunityGovernanceClient, ProposalStatus};
+use community_governance::{
+    CommunityGovernance, CommunityGovernanceClient, ContractError, ProposalStatus,
+};
 use soroban_sdk::{
     testutils::{Address as _, Ledger},
     Env, String,
@@ -150,6 +152,42 @@ fn lifecycle_expired_proposal_cannot_execute() {
 
     // Must panic — expired proposals cannot be executed
     client.execute(&id);
+}
+
+/// Premature finalization: finalize() before the voting deadline must fail
+/// with ContractError::VotingPeriodActive.
+#[test]
+fn lifecycle_finalize_before_deadline_fails() {
+    let (env, client) = setup();
+    let proposer = soroban_sdk::Address::generate(&env);
+
+    let id = client.propose(
+        &proposer,
+        &title(&env, "Too early"),
+        &title(&env, "Finalize mid-vote"),
+    );
+
+    // Cast a vote so the proposal would otherwise pass.
+    client.vote(&soroban_sdk::Address::generate(&env), &id, &true);
+
+    // Still within the voting period: finalize must be rejected.
+    let result = client.try_finalize(&id);
+    assert_eq!(result, Err(Ok(ContractError::VotingPeriodActive)));
+
+    // The proposal remains Active and unfinalized.
+    assert_eq!(
+        client.get_proposal(&id).unwrap().status,
+        ProposalStatus::Active
+    );
+
+    // Once the deadline passes, finalization succeeds.
+    env.ledger()
+        .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    client.finalize(&id);
+    assert_eq!(
+        client.get_proposal(&id).unwrap().status,
+        ProposalStatus::Passed
+    );
 }
 
 /// active_proposals(): returns an empty vector when no proposals exist.
