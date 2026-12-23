@@ -43,6 +43,147 @@ Acceptance Criteria
   3. Update consumers incrementally to use new signing keys (dual-signing where possible).
   4. Revoke old seed access.
 
+5.1 Stellar Minter Key (`STELLAR_SECRET_KEY` / `MINTER_SECRET_KEY`) — 90-day rotation
+
+The Stellar minter keypair signs contract transactions. It is rotated every **90 days** (or immediately on suspected compromise, see §7). The rotation is a hard cutover: the contract's `set_minter()` is updated to the new public key and the old key is removed from every secret store in the same change window. Because the old key is retired immediately, a canary alert (§5.1.6) watches for any transaction signed by it after rotation.
+
+**Prerequisites:**
+
+- `stellar` CLI installed and configured (`stellar keys ls` shows the operator key used to invoke `set_minter()`).
+- `aws` CLI authenticated with permission to read/write the minter secret in AWS Secrets Manager.
+- `gh` CLI authenticated with `repo` scope for the repository.
+- `vercel` CLI authenticated for the project (if the key is also stored in Vercel).
+- The contract ID and network passphrase for the target network (`testnet` or `mainnet`).
+
+Set the working variables for the rotation:
+
+```bash
+export NETWORK=testnet                 # or mainnet
+export CONTRACT_ID=<minter-contract-id>
+export SECRET_NAME=stellar/minter/secret-key
+export OLD_PUBLIC_KEY=$(stellar keys address minter)   # current minter public key
+```
+
+**5.1.1 Rehearse on testnet first (required before every mainnet rotation)**
+
+Every mainnet rotation must be preceded by a full end-to-end rehearsal on testnet using the exact commands below. Do not proceed to mainnet until the rehearsal passes:
+
+1. Run steps 5.1.2–5.1.6 against `NETWORK=testnet`.
+2. Confirm `set_minter()` on the testnet contract returns the new public key (`stellar contract invoke ... -- get_minter`).
+3. Confirm a test transaction signed with the new key succeeds.
+4. Confirm the old testnet key is rejected by the contract and that the canary alert fires when a transaction is signed with the retired key.
+5. Record the rehearsal date and result in the rotation ticket.
+
+**5.1.2 Generate the new keypair**
+
+```bash
+# Generate a new keypair locally (never commit the secret)
+stellar keys generate minter-v2 --network "$NETWORK"
+export NEW_PUBLIC_KEY=$(stellar keys address minter-v2)
+export NEW_SECRET_KEY=$(stellar keys show minter-v2)
+```
+
+Alternatively, generate the keypair with a Node script using `@stellar/stellar-sdk`:
+
+```bash
+node -e '
+  const { Keypair } = require("@stellar/stellar-sdk");
+  const kp = Keypair.random();
+  console.log("PUBLIC=" + kp.publicKey());
+  console.log("SECRET=" + kp.secret());
+'
+```
+
+**5.1.3 Store the new key in the secret stores**
+
+```bash
+# AWS Secrets Manager (source of truth)
+aws secretsmanager put-secret-value \
+  --secret-id "$SECRET_NAME" \
+  --secret-string "{\"public_key\":\"$NEW_PUBLIC_KEY\",\"secret_key\":\"$NEW_SECRET_KEY\"}"
+
+# GitHub repository/environment secret
+gh secret set STELLAR_SECRET_KEY --body "$NEW_SECRET_KEY"
+gh secret set STELLAR_MINTER_PUBLIC_KEY --body "$NEW_PUBLIC_KEY"
+
+# Vercel (production + preview)
+vercel env rm STELLAR_SECRET_KEY production --yes || true
+printf '%s' "$NEW_SECRET_KEY" | vercel env add STELLAR_SECRET_KEY production
+```
+
+**5.1.4 Point the contract at the new minter**
+
+Invoke `set_minter()` with the new public key using the operator key:
+
+```bash
+stellar contract invoke \
+  --id "$CONTRACT_ID" \
+  --network "$NETWORK" \
+  --source <operator-key-name> \
+  -- set_minter \
+  --new_minter "$NEW_PUBLIC_KEY"
+
+# Verify the contract now reports the new minter
+stellar contract invoke \
+  --id "$CONTRACT_ID" \
+  --network "$NETWORK" \
+  --source <operator-key-name> \
+  -- get_minter
+```
+
+**5.1.5 Immediately remove the old key from all secret stores**
+
+Once `set_minter()` succeeds, delete the old key everywhere in the same change window — do not leave it in any store:
+
+```bash
+# AWS Secrets Manager: delete the previous version / secret
+aws secretsmanager delete-secret \
+  --secret-id "$SECRET_NAME" \
+  --force-delete-without-recovery
+
+# GitHub secret store: remove the old value (re-set only the new one)
+gh secret delete STELLAR_SECRET_KEY || true
+gh secret set STELLAR_SECRET_KEY --body "$NEW_SECRET_KEY"
+
+# Vercel: remove the old env var value
+vercel env rm STELLAR_SECRET_KEY production --yes || true
+printf '%s' "$NEW_SECRET_KEY" | vercel env add STELLAR_SECRET_KEY production
+```
+
+Also remove the old key from any local keystore or CI runner cache (`stellar keys rm minter`), and confirm no workflow or service still references the old public key.
+
+**5.1.6 Canary alert for retired-key usage**
+
+A canary watches for any transaction signed by the retired minter key after rotation. If the old key signs anything, a Slack alert fires immediately.
+
+- The canary is configured with the retired public key (`$OLD_PUBLIC_KEY`) and the rotation timestamp.
+- It monitors the contract's transaction stream / Horizon events for signatures from the retired key.
+- On match, it posts to the `#security-alerts` Slack channel via the incoming webhook (`SLACK_SECURITY_WEBHOOK_URL`) with the transaction hash, ledger, and timestamp.
+
+Example canary check (run as a scheduled job / workflow step):
+
+```bash
+# Watch for transactions signed by the retired key after rotation
+stellar events \
+  --id "$CONTRACT_ID" \
+  --network "$NETWORK" \
+  --start-ledger "$ROTATION_LEDGER" \
+  | grep -F "$OLD_PUBLIC_KEY" \
+  && curl -X POST "$SLACK_SECURITY_WEBHOOK_URL" \
+       -H 'Content-Type: application/json' \
+       -d "{\"text\":\"ALERT: retired Stellar minter key $OLD_PUBLIC_KEY signed a transaction after rotation\"}"
+```
+
+- Keep the canary active for at least one full rotation cycle (90 days) after the old key is retired.
+- Any canary hit is treated as a compromise (§7): investigate immediately and rotate again if needed.
+
+**5.1.7 Record the rotation**
+
+- Update `.github/secrets-rotation-log.yml` with the new `last_rotated` date and `rotated_by` (§9.2).
+- Record the old and new public keys (never the secret values) in the audit log.
+- Close the rotation ticket and note the testnet rehearsal result.
+=======
+
 6. Service Role Credentials
 
 - Where supported, use short-lived credentials (STS) and rotating tokens via a secrets manager.
@@ -94,9 +235,9 @@ The `SUPABASE_SERVICE_ROLE_KEY` is a long-lived credential that bypasses Row Lev
 | Secret | Max Age | Owner | Procedure |
 |--------|---------|-------|-----------|
 | `SUPABASE_SERVICE_ROLE_KEY` | 90 days | backend-team | §6.1 Service Role Credentials |
-| `MINTER_SECRET_KEY` | 180 days | contracts-team | §5 Stellar Keys |
+| `MINTER_SECRET_KEY` | 90 days | contracts-team | §5.1 Stellar Minter Key |
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | 365 days | backend-team | §4 GitHub Secrets |
-| `STELLAR_TESTNET_SECRET_KEY` | 180 days | contracts-team | §5 Stellar Keys |
+| `STELLAR_TESTNET_SECRET_KEY` | 90 days | contracts-team | §5.1 Stellar Minter Key |
 | `VERCEL_TOKEN` | 90 days | devops-team | §6 Service Role Credentials |
 | `TURBO_TOKEN` | 90 days | devops-team | §6 Service Role Credentials |
 | `INTERNAL_BRIDGE_SECRET` | 90 days | backend-team | §8a Internal Bridge Secret |
@@ -120,7 +261,7 @@ The bridge microservice requires an `X-Internal-Secret` header on all internal A
 
 9. Automation — Rotation Reminder & Audit CI Job
 
-The workflow `.github/workflows/secrets-rotation-reminder.yml` runs automatically on the 1st of every month at 09:00 UTC and can also be triggered manually via `workflow_dispatch`.
+The workflow `.github/workflows/secrets-rotation-reminder.yml` runs automatically on the 1st of every month at 09:00 UTC and can also be triggered manually via `workflow_dispatch`. It reminds owners when a secret is within **90 days** of its rotation deadline (and fails the job once a secret is overdue).
 
 **What it does:**
 - Reads the rotation manifest and rotation log (see below) to determine each secret's last rotation date.
@@ -193,4 +334,4 @@ The `secret-scanning.yml` workflow runs Gitleaks on every push and pull request 
 - Automation workflow: `.github/workflows/secrets-rotation-reminder.yml`
 - Secret scanning workflow: `.github/workflows/secret-scanning.yml`
 
-Link to issue: #527 | #72
+Link to issue: #527 | #72 | #906

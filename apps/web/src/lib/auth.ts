@@ -455,3 +455,85 @@ export async function revokeSessionFamily(familyId: string): Promise<void> {
     .eq('family_id', familyId)
     .is('revoked_at', null)
 }
+
+// ---------------------------------------------------------------------------
+// MFA / Authenticator Assurance Level helpers (issue #905)
+//
+// Supabase tracks the assurance level of an access token in its `aal` claim
+// (`aal1` = single factor, `aal2` = MFA satisfied). The claim is only trusted
+// after Supabase has verified the token via getUser().
+// ---------------------------------------------------------------------------
+
+export type SessionAal = 'aal1' | 'aal2'
+
+/**
+ * Read the `aal` claim from a JWT without verifying the signature.
+ * Returns `null` when the claim is missing or malformed.
+ */
+function extractAalClaim(token: string): SessionAal | null {
+  try {
+    const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString())
+    if (payload.aal === 'aal1' || payload.aal === 'aal2') return payload.aal
+    return null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Resolve the session assurance level for an access token.
+ *
+ * Verifies the token with Supabase first (so a forged `aal2` claim is never
+ * trusted), then reads the `aal` claim. Defaults to `aal1` when the claim is
+ * absent, which fails closed for MFA-protected operations.
+ */
+export async function getSessionAal(accessToken: string): Promise<SessionAal> {
+  const client = createUserClient(accessToken)
+  const { data, error } = await client.auth.getUser()
+  if (error || !data.user) return 'aal1'
+  return extractAalClaim(accessToken) ?? 'aal1'
+}
+
+/**
+ * Whether the user has at least one verified TOTP factor enrolled.
+ * Uses the service-role client so it works regardless of the caller's AAL.
+ */
+export async function hasVerifiedTotpFactor(userId: string): Promise<boolean> {
+  const db = createServiceClient()
+  const { data, error } = await db.auth.admin.mfa.listFactors({ userId })
+  if (error || !data) return false
+  const factors = (data as { factors?: Array<{ factor_type?: string; status?: string }> }).factors ?? []
+  return factors.some(
+    (factor) => factor.factor_type === 'totp' && factor.status === 'verified'
+  )
+}
+
+/**
+ * Guard for routes that require an MFA-elevated session (AAL2).
+ *
+ * Returns the authenticated context when the caller's session is at AAL2,
+ * otherwise a 403 `NextResponse` (with `mfa_required` when the user has a
+ * verified TOTP factor but has not completed the challenge yet).
+ */
+export async function requireAal2(
+  req: NextRequest
+): Promise<AuthContext | NextResponse> {
+  const auth = await requireAuth(req)
+  if (isAuthError(auth)) return auth
+
+  const aal = await getSessionAal(auth.accessToken)
+  if (aal === 'aal2') return auth
+
+  const mfaEnabled = await hasVerifiedTotpFactor(auth.user.id)
+  if (mfaEnabled) {
+    return NextResponse.json(
+      { error: 'MFA verification required', code: 'mfa_required' },
+      { status: 403 }
+    )
+  }
+
+  return NextResponse.json(
+    { error: 'This action requires two-factor authentication to be enabled', code: 'aal2_required' },
+    { status: 403 }
+  )
+}

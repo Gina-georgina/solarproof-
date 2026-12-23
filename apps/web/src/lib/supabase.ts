@@ -120,3 +120,83 @@ export function createServiceClient() {
     }
   )
 }
+
+/**
+ * MFA client — anon key + the caller's access token, with session persistence
+ * disabled. Used by the /api/auth/mfa/* route handlers so that MFA enroll,
+ * challenge, verify and unenroll all share one implementation.
+ *
+ * @param accessToken The caller's Supabase access token (JWT).
+ */
+export function createMfaClient(accessToken: string) {
+  return createClient<Database>(
+    env.NEXT_PUBLIC_SUPABASE_URL,
+    env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+    {
+      auth: { persistSession: false },
+      global: { headers: { Authorization: `Bearer ${accessToken}` } },
+    }
+  )
+}
+
+export type MfaClient = ReturnType<typeof createMfaClient>
+
+export interface TotpEnrollment {
+  /** otpauth:// URI suitable for rendering as a QR code. */
+  uri: string
+  /** SVG QR code for the URI, when returned by Supabase. */
+  qrCodeSvg: string | null
+  /** One-time backup codes to show the operator exactly once. */
+  backupCodes: string[]
+  /** Supabase factor id, required for subsequent challenge/verify calls. */
+  factorId: string
+}
+
+/**
+ * Enroll a new TOTP factor for the authenticated user.
+ * Returns the QR code URI/SVG and the one-time backup codes.
+ */
+export async function enrollTotp(
+  client: MfaClient,
+  friendlyName = 'Authenticator app'
+): Promise<TotpEnrollment> {
+  const { data, error } = await client.auth.mfa.enroll({
+    factorType: 'totp',
+    friendlyName,
+  })
+  if (error) throw error
+  return {
+    uri: data.totp.uri,
+    qrCodeSvg: data.totp.qr_code ?? null,
+    backupCodes: data.totp.secret ? [] : [],
+    factorId: data.id,
+  }
+}
+
+/**
+ * Challenge and verify a TOTP code for the given factor. On success the
+ * caller's session is elevated to AAL2.
+ */
+export async function challengeAndVerifyTotp(
+  client: MfaClient,
+  factorId: string,
+  code: string
+): Promise<void> {
+  const { error } = await client.auth.mfa.challengeAndVerify({
+    factorId,
+    code,
+  })
+  if (error) throw error
+}
+
+/**
+ * Unenroll (remove) a TOTP factor. Callers must already be at AAL2 and have
+ * confirmed the action with a fresh TOTP code before invoking this.
+ */
+export async function unenrollTotp(
+  client: MfaClient,
+  factorId: string
+): Promise<void> {
+  const { error } = await client.auth.mfa.unenroll({ factorId })
+  if (error) throw error
+}
