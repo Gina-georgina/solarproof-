@@ -169,3 +169,74 @@ Legend: ✅ allowed · ❌ denied · `own` = rows belonging to the caller's coop
 | `20260601000009_multi_meter_support.sql` | Multi-meter per cooperative support |
 | `20260601000009_operator_suspended.sql` | Operator suspension flag |
 | `20260601000009_revoked_tokens.sql` | Revoked token tracking |
+| `20260601000010_pg_stat_statements.sql` | Enables `pg_stat_statements` for query performance monitoring |
+
+---
+
+## Query Performance Monitoring
+
+Slow queries are invisible without `pg_stat_statements`. This section documents how the extension is enabled, how the slow query panel is configured, and how alerts and reviews are handled.
+
+### 1. Enable `pg_stat_statements`
+
+The extension is enabled by migration `20260601000010_pg_stat_statements.sql`:
+
+```sql
+create extension if not exists pg_stat_statements;
+```
+
+In the Supabase Dashboard, confirm it is active under **Database → Extensions → `pg_stat_statements`** (or **Project Settings → Database → Extensions**). The extension must also be listed in `shared_preload_libraries`; on Supabase hosted projects this is configured automatically when the extension is enabled from the Dashboard. If the setting is missing, add it under **Project Settings → Database → Connection pooling / Postgres config** and restart the database.
+
+Verify with:
+
+```sql
+select extname, extversion from pg_extension where extname = 'pg_stat_statements';
+```
+
+### 2. Supabase Dashboard slow query panel
+
+Configure the panel under **Reports → Query Performance** (also reachable via **Database → Query Performance**):
+
+- **Time range:** last 24 hours by default; use 7 days for weekly reviews.
+- **Sort by:** `mean_exec_time` (descending) to surface the slowest queries.
+- **Filter:** exclude internal `pg_catalog` / `information_schema` queries.
+- **Threshold:** highlight queries with `mean_exec_time > 100 ms`.
+
+The same data is available directly via SQL:
+
+```sql
+select
+  queryid,
+  calls,
+  round(mean_exec_time::numeric, 2) as mean_ms,
+  round(percentile_cont(0.95) within group (order by total_exec_time / calls)::numeric, 2) as p95_ms,
+  round(total_exec_time::numeric, 2) as total_ms,
+  left(query, 120) as query_snippet
+from pg_stat_statements
+where query not ilike '%pg_stat_statements%'
+order by mean_exec_time desc
+limit 20;
+```
+
+### 3. Alerting: p95 > 100 ms
+
+An alert fires a **Sentry** event and a **Slack** notification whenever any query's p95 execution time exceeds **100 ms**.
+
+- **Source:** scheduled check (every 5 minutes) querying `pg_stat_statements` for queries with `p95_ms > 100` and `calls >= 10` (to ignore one-off statements).
+- **Sentry:** reported as a warning-level event tagged `component:database`, `check:slow_query_p95`, with the query fingerprint and p95 value in the extra payload.
+- **Slack:** posted to the `#alerts-db` channel with the query snippet, p95, call count, and a link to the Sentry event.
+- **Deduplication:** alerts are keyed by `queryid` and suppressed for 1 hour after firing to avoid noise.
+
+The alert rule is defined alongside the other monitoring configuration and must not be disabled without sign-off from the on-call lead.
+
+### 4. Weekly review of the top-5 slowest queries
+
+After the first week of monitoring (and weekly thereafter):
+
+1. Export the top-5 queries by `mean_exec_time` from the Dashboard panel (or the SQL above).
+2. For each query, run `explain (analyze, buffers)` against representative data.
+3. Identify missing or unused indexes; add indexes via a new migration (never ad-hoc in production).
+4. Re-check the query after the migration and record the before/after p95 in the PR description.
+5. Update this document and the Migration Reference table if a new index migration is added.
+
+Any query that remains above 100 ms p95 after indexing should be reviewed for query rewriting, pagination, or caching.
