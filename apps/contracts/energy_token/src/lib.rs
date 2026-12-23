@@ -74,11 +74,15 @@ impl EnergyToken {
     /// * `minter` — the only address authorised to call [`mint`].
     ///
     /// # Panics
-    /// Panics with `"already initialized"` if called more than once.
+    /// * `"already initialized"` if called more than once.
+    /// * `"admin cannot be zero address"` if `admin` is `Address::zero()`.
+    /// * `"minter cannot be zero address"` if `minter` is `Address::zero()`.
     pub fn initialize(env: Env, admin: Address, minter: Address) {
         if env.storage().instance().has(&DataKey::Admin) {
             panic!("already initialized");
         }
+        assert!(admin != Address::zero(), "admin cannot be zero address");
+        assert!(minter != Address::zero(), "minter cannot be zero address");
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Minter, &minter);
         env.storage().instance().set(&DataKey::TotalMinted, &0_i128);
@@ -918,6 +922,44 @@ mod tests {
         let (env, client) = setup();
         let a = Address::generate(&env);
         client.initialize(&a, &a);
+    }
+
+    #[test]
+    #[should_panic(expected = "admin cannot be zero address")]
+    fn test_initialize_zero_admin_panics() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(EnergyToken, ());
+        let client = EnergyTokenClient::new(&env, &id);
+        let minter = Address::generate(&env);
+        client.initialize(&Address::zero(), &minter);
+    }
+
+    #[test]
+    #[should_panic(expected = "minter cannot be zero address")]
+    fn test_initialize_zero_minter_panics() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(EnergyToken, ());
+        let client = EnergyTokenClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin, &Address::zero());
+    }
+
+    #[test]
+    fn test_initialize_valid_addresses_stores_roles() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(EnergyToken, ());
+        let client = EnergyTokenClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+        client.initialize(&admin, &minter);
+        assert_eq!(client.admin(), admin);
+        // Valid minter can mint, confirming the role was stored correctly.
+        let user = Address::generate(&env);
+        client.mint(&user, &100_i128);
+        assert_eq!(client.balance(&user), 100_i128);
     }
 
     // balance
