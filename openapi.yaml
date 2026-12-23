@@ -60,7 +60,6 @@ info:
     - `Retry-After` — Seconds to wait before retrying (present on `429` responses).
 
     When a limit is exceeded, the response body is `{ "error": "Too Many Requests" }`.
-=======
   license:
     name: Apache 2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -398,6 +397,12 @@ paths:
               timestamp: 1745366400
               signature_hex: "4b3e9f0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f09a"
               nonce: "unique-nonce-abc123"
+              metadata:
+                firmware_version: "1.4.2"
+                hardware_model: "SP-Meter-3"
+                manufacturer: "Acme Energy"
+                location_lat: -1.2921
+                location_lon: 36.8219
       x-rate-limit-limit: 10
       x-rate-limit-window-seconds: 60
       x-rate-limit-scope: ip
@@ -791,6 +796,207 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '500':
           $ref: '#/components/responses/InternalError'
+
+  /api/cooperative/invite:
+    post:
+      operationId: inviteCooperativeMember
+      tags: [cooperative]
+      summary: Invite an operator to the cooperative
+      description: |
+        Admin only. Creates a single-use invitation token that **expires after
+        48 hours** (only its SHA-256 hash is stored) and emails the invitee.
+        The response also contains the invite URL so the admin can share it
+        manually. The role is `admin` (full access) or `viewer` (read-only:
+        cannot register meters or retire certificates).
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+                role:
+                  type: string
+                  enum: [admin, viewer]
+                  default: viewer
+      responses:
+        '201':
+          description: Invitation created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, email, role, expires_at, invite_url]
+                properties:
+                  id:
+                    type: string
+                    format: uuid
+                  email:
+                    type: string
+                    format: email
+                  role:
+                    type: string
+                    enum: [admin, viewer]
+                  expires_at:
+                    type: string
+                    format: date-time
+                  invite_url:
+                    type: string
+                    format: uri
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not an admin of the cooperative
+        '409':
+          description: A pending invitation already exists for this email
+
+  /api/cooperative/invite/accept:
+    post:
+      operationId: acceptCooperativeInvitation
+      tags: [cooperative]
+      summary: Accept a cooperative invitation
+      description: |
+        Public: the invitation token is the credential. Without a session this
+        registers a new account (a `password` is required) whose email is the
+        invited address. With a session the signed-in account is linked instead
+        and must use the invited email. Tokens are single use.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                password:
+                  type: string
+                  minLength: 8
+                  maxLength: 128
+      responses:
+        '200':
+          description: Invitation accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  cooperative_id:
+                    type: string
+                    format: uuid
+                  email:
+                    type: string
+                    format: email
+                  role:
+                    type: string
+                    enum: [admin, viewer]
+                  created_account:
+                    type: boolean
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The signed-in account email differs from the invited email
+        '404':
+          description: Unknown invitation token
+        '409':
+          description: Invitation already used, or the email already has an account
+        '410':
+          description: Invitation revoked or expired (older than 48 hours)
+
+  /api/cooperative/invitations:
+    get:
+      operationId: listCooperativeInvitations
+      tags: [cooperative]
+      summary: List cooperative invitations
+      description: |
+        Admin only. Returns the cooperative's invitations, newest first, with a
+        derived `status` of `pending`, `accepted`, `revoked` or `expired`.
+        Token hashes are never returned.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Invitations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invitations:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                        email:
+                          type: string
+                          format: email
+                        role:
+                          type: string
+                          enum: [admin, viewer]
+                        status:
+                          type: string
+                          enum: [pending, accepted, revoked, expired]
+                        expires_at:
+                          type: string
+                          format: date-time
+                        accepted_at:
+                          type: string
+                          format: date-time
+                          nullable: true
+                        revoked_at:
+                          type: string
+                          format: date-time
+                          nullable: true
+                        created_at:
+                          type: string
+                          format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not an admin of the cooperative
+
+  /api/cooperative/invitations/{id}:
+    delete:
+      operationId: revokeCooperativeInvitation
+      tags: [cooperative]
+      summary: Revoke a pending invitation
+      description: Admin only. Idempotent for already revoked invitations.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Invitation revoked
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not an admin of the cooperative
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Invitation was already accepted
 
   /api/cooperative/retirement-report:
     get:
@@ -1712,6 +1918,45 @@ components:
           maxLength: 128
           description: Unique per-request nonce for replay protection (recommended)
           example: "unique-nonce-abc123"
+        metadata:
+          $ref: '#/components/schemas/ReadingMetadata'
+
+    ReadingMetadata:
+      type: object
+      description: |
+        Optional device metadata stored with the reading (`readings.metadata`).
+        Informational only: it is not part of the signed reading hash.
+        Unknown properties are rejected, and `location_lat` / `location_lon`
+        must be provided together.
+      additionalProperties: false
+      properties:
+        firmware_version:
+          type: string
+          minLength: 1
+          maxLength: 64
+          example: "1.4.2"
+        hardware_model:
+          type: string
+          minLength: 1
+          maxLength: 128
+          example: "SP-Meter-3"
+        manufacturer:
+          type: string
+          minLength: 1
+          maxLength: 128
+          example: "Acme Energy"
+        location_lat:
+          type: number
+          minimum: -90
+          maximum: 90
+          description: Latitude in decimal degrees (requires `location_lon`)
+          example: -1.2921
+        location_lon:
+          type: number
+          minimum: -180
+          maximum: 180
+          description: Longitude in decimal degrees (requires `location_lat`)
+          example: 36.8219
 
     ReadingResponse:
       type: object

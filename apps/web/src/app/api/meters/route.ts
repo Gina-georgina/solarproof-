@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { randomBytes } from 'crypto'
 import { createServiceClient } from '@/lib/supabase'
 import { requireAuth, isAuthError } from '@/lib/auth'
+import { requireRole } from '@/lib/cooperative-rbac'
 
 const RegisterSchema = z.object({
   name: z.string().trim().min(1).max(128),
@@ -33,10 +34,14 @@ export async function GET(req: NextRequest) {
   return NextResponse.json(data)
 }
 
-/** POST /api/meters — register a new meter (requires operator JWT) */
+/** POST /api/meters — register a new meter (requires operator JWT with the admin role) */
 export async function POST(req: NextRequest) {
   const auth = await requireAuth(req)
   if (isAuthError(auth)) return auth
+
+  // Viewers are read-only and may not register meters (#801).
+  const forbidden = await requireRole(auth, ['admin'])
+  if (forbidden) return forbidden
 
   const body = await req.json().catch(() => null)
   const parsed = RegisterSchema.safeParse(body)

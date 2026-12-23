@@ -9,6 +9,25 @@ export interface Database {
         Update: Partial<{ name: string; admin_address: string; suspended: boolean; account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean }>
         Relationships: []
       }
+      cooperative_members: {
+        Row: { cooperative_id: string; user_id: string; role: 'admin' | 'viewer'; invited_by: string | null; created_at: string }
+        Insert: { cooperative_id: string; user_id: string; role: 'admin' | 'viewer'; invited_by?: string | null }
+        Update: Partial<{ role: 'admin' | 'viewer' }>
+        Relationships: []
+      }
+      cooperative_invitations: {
+        Row: {
+          id: string; cooperative_id: string; email: string; role: 'admin' | 'viewer'; token_hash: string
+          invited_by: string; expires_at: string; accepted_at: string | null; accepted_by: string | null
+          revoked_at: string | null; created_at: string
+        }
+        Insert: {
+          cooperative_id: string; email: string; role: 'admin' | 'viewer'; token_hash: string
+          invited_by: string; expires_at: string
+        }
+        Update: Partial<{ accepted_at: string | null; accepted_by: string | null; revoked_at: string | null }>
+        Relationships: []
+      }
       proposals: {
         Row: {
           id: string; cooperative_id: string; title: string; description: string
@@ -55,6 +74,7 @@ export interface Database {
           anchor_tx_hash: string | null; mint_tx_hash: string | null
           anchored: boolean; minted: boolean
           mint_diagnosis: Json | null
+          metadata: Json | null
         }
         Insert: {
           meter_id: string; kwh: number; timestamp: string
@@ -62,6 +82,7 @@ export interface Database {
           anchor_tx_hash?: string | null; mint_tx_hash?: string | null
           anchored: boolean; minted: boolean
           mint_diagnosis?: Json | null
+          metadata?: Json | null
         }
         Update: Partial<{
           meter_id: string; kwh: number; timestamp: string
@@ -90,6 +111,8 @@ export interface Database {
           erc1888_issuance_status: 'pending' | 'issued' | 'failed' | null
           erc1888_tx_hash: string | null
           erc1888_issued_at: string | null
+          erc1888_last_error: string | null
+          erc1888_attempts: number
           evm_token_id: string | null
           evm_tx_hash: string | null
           evm_issuance_status: 'pending' | 'issued' | 'failed' | null
@@ -105,6 +128,8 @@ export interface Database {
           erc1888_issuance_status?: 'pending' | 'issued' | 'failed' | null
           erc1888_tx_hash?: string | null
           erc1888_issued_at?: string | null
+          erc1888_last_error?: string | null
+          erc1888_attempts?: number
           evm_token_id?: string | null
           evm_tx_hash?: string | null
           evm_issuance_status?: 'pending' | 'issued' | 'failed' | null
@@ -121,6 +146,8 @@ export interface Database {
           erc1888_issuance_status: 'pending' | 'issued' | 'failed' | null
           erc1888_tx_hash: string | null
           erc1888_issued_at: string | null
+          erc1888_last_error: string | null
+          erc1888_attempts: number
           evm_token_id: string | null
           evm_tx_hash: string | null
           evm_issuance_status: 'pending' | 'issued' | 'failed' | null
