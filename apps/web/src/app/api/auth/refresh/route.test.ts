@@ -22,11 +22,13 @@ vi.mock('@/lib/auth/audit', () => ({
 import { createClient } from '@supabase/supabase-js'
 import { notifySessionRevoked } from '@/lib/auth/notify'
 import { logAuthEvent } from '@/lib/auth/audit'
+import { resetRateLimitStore } from '@/lib/rate-limit'
 import { POST } from '@/app/api/auth/refresh/route'
 
-function makeRequest(body: unknown) {
+function makeRequest(body: unknown, ip = '203.0.113.10') {
   return {
     json: () => Promise.resolve(body),
+    headers: new Headers({ 'x-forwarded-for': ip }),
   } as unknown as Parameters<typeof POST>[0]
 }
 
@@ -99,7 +101,10 @@ function mockServiceClient(rows: TokenRow[]) {
 }
 
 describe('POST /api/auth/refresh', () => {
-  beforeEach(() => vi.clearAllMocks())
+  beforeEach(() => {
+    vi.clearAllMocks()
+    resetRateLimitStore()
+  })
 
   it('returns 400 when body is missing', async () => {
     const req = { json: () => Promise.resolve(null) } as unknown as Parameters<typeof POST>[0]
@@ -278,6 +283,76 @@ describe('POST /api/auth/refresh', () => {
       const res = await POST(makeRequest({ refresh_token: 'tok-1' }))
       expect(res.status).toBe(401)
       expect(table.find((r) => r.id === 'new-refresh-012')).toBeUndefined()
+    })
+  })
+
+  describe('rate limiting', () => {
+    it('returns 429 with Retry-After on the 11th request from the same IP within 15 minutes', async () => {
+      mockSupabase(null, { message: 'Invalid refresh token' })
+
+      for (let i = 0; i < 10; i++) {
+        const res = await POST(
+          makeRequest({ refresh_token: `ip-limit-token-${i}` }, '198.51.100.7'),
+        )
+        expect(res.status).toBe(401)
+      }
+
+      const blocked = await POST(
+        makeRequest({ refresh_token: 'ip-limit-token-final' }, '198.51.100.7'),
+      )
+      expect(blocked.status).toBe(429)
+
+      const retryAfter = blocked.headers.get('retry-after')
+      expect(retryAfter).toBeTruthy()
+      expect(Number(retryAfter)).toBeGreaterThan(0)
+
+      expect(blocked.headers.get('x-ratelimit-limit')).toBe('10')
+      expect(blocked.headers.get('x-ratelimit-remaining')).toBe('0')
+      expect(blocked.headers.get('x-ratelimit-reset')).toBeTruthy()
+
+      const body = await blocked.json()
+      expect(body.error).toMatch(/too many/i)
+    })
+
+    it('returns 429 with Retry-After on the 21st request for the same refresh token within an hour', async () => {
+      mockSupabase(null, { message: 'Invalid refresh token' })
+
+      for (let i = 0; i < 20; i++) {
+        const res = await POST(
+          makeRequest({ refresh_token: 'hot-token' }, `192.0.2.${i + 1}`),
+        )
+        expect(res.status).toBe(401)
+      }
+
+      const blocked = await POST(
+        makeRequest({ refresh_token: 'hot-token' }, '192.0.2.250'),
+      )
+      expect(blocked.status).toBe(429)
+
+      const retryAfter = blocked.headers.get('retry-after')
+      expect(retryAfter).toBeTruthy()
+      expect(Number(retryAfter)).toBeGreaterThan(0)
+
+      expect(blocked.headers.get('x-ratelimit-limit')).toBe('20')
+      expect(blocked.headers.get('x-ratelimit-remaining')).toBe('0')
+      expect(blocked.headers.get('x-ratelimit-reset')).toBeTruthy()
+    })
+
+    it('allows requests that are under both limits', async () => {
+      mockSupabase({
+        access_token: 'new-access-789',
+        refresh_token: 'new-refresh-012',
+        expires_in: 3600,
+      })
+
+      const res = await POST(
+        makeRequest({ refresh_token: 'under-limit-token' }, '203.0.113.55'),
+      )
+      expect(res.status).toBe(200)
+
+      const body = await res.json()
+      expect(body.access_token).toBe('new-access-789')
+      expect(body.refresh_token).toBe('new-refresh-012')
     })
   })
 })

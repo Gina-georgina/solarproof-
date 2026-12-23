@@ -546,6 +546,38 @@ Clients should **back off until `Retry-After` seconds have elapsed** before retr
 
 ---
 
+## Status page, changelog, and deprecation policy
+
+Integrators can track API changes and service health without watching the GitHub releases page.
+
+### Status page
+
+| Resource | URL |
+|---|---|
+| Status page | [`https://status.solarproof.app`](https://status.solarproof.app) |
+| Uptime & incident history | [`https://status.solarproof.app/history`](https://status.solarproof.app/history) |
+
+The status page shows current uptime for the API and the bridge service, plus the full incident history (outages, degraded performance, and post-incident notes). Subscribe to it for notifications when an incident is opened or resolved.
+
+### Changelog
+
+| Resource | URL |
+|---|---|
+| Changelog | [`https://docs.solarproof.app`](https://docs.solarproof.app) |
+| RSS feed | [`https://docs.solarproof.app/changelog.xml`](https://docs.solarproof.app/changelog.xml) |
+
+The changelog is **auto-generated from [`CHANGELOG.md`](../CHANGELOG.md)** on every release, so the published page and the RSS feed always match the repository. Add an RSS reader pointed at the feed URL above to receive changelog updates.
+
+### API deprecation notices
+
+API deprecations are announced **at least 90 days in advance**:
+
+- Every deprecation is posted to the changelog (and therefore the RSS feed) with the affected endpoint, the replacement, and the planned removal date.
+- Deprecated endpoints return a `Deprecation` header (RFC 8594) with the announcement date and a `Sunset` header (RFC 8594) with the planned removal date, plus a `Link` header pointing at the changelog entry.
+- Deprecated endpoints continue to behave as documented until the sunset date; breaking changes are never introduced without a 90-day notice.
+
+---
+
 ## Error format
 
 All error responses follow this shape:

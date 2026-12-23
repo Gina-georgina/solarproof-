@@ -367,6 +367,45 @@ impl EnergyToken {
         Ok(())
     }
 
+    /// Mint `amount` tokens to each of `recipients` in a single call.
+    ///
+    /// Used for certificate fractionalisation (#859): a certificate of `total`
+    /// stroops can be split into `N` equal parts by minting `total / N` to each
+    /// of `N` recipients. Each individual mint is validated exactly like
+    /// [`mint`], so arbitrary stroop amounts (including fractional kWh values)
+    /// are supported.
+    ///
+    /// # Arguments
+    /// * `recipients` — addresses to receive the fractional amounts.
+    /// * `amount`     — number of tokens to mint to each recipient (must be positive).
+    ///
+    /// # Authorization
+    /// Requires `minter` authorisation.
+    ///
+    /// # Panics
+    /// * `"not initialized"` if the contract has not been initialised.
+    /// * `"amount must be positive"` if `amount <= 0`.
+    /// * `"contract is paused"` if the contract is paused.
+    /// * `"overflow: balance"` if minting would overflow a recipient's balance.
+    /// * `"overflow: total_minted"` if minting would overflow the total supply counter.
+    ///
+    /// # Events
+    /// Emits one `(topic: "mint", data: (to, amount))` event per recipient.
+    pub fn mint_batch(env: Env, recipients: soroban_sdk::Vec<Address>, amount: i128) {
+        let minter: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Minter)
+            .expect("not initialized");
+        minter.require_auth();
+        assert!(amount > 0, "amount must be positive");
+        Self::require_not_paused(&env);
+
+        for to in recipients.iter() {
+            Self::mint_internal(&env, &to, amount);
+        }
+    }
+
     /// Returns the current circulating supply: `total_minted - total_burned`.
     ///
     /// # Example
@@ -528,6 +567,30 @@ impl EnergyToken {
     }
 
     // ── Private helpers ──────────────────────────────────────────────────────
+
+    fn mint_internal(env: &Env, to: &Address, amount: i128) {
+        let key = (symbol_short!("balance"), to.clone());
+        let bal: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        let new_bal = bal
+            .checked_add(amount)
+            .unwrap_or_else(|| panic!("overflow: balance"));
+        env.storage().persistent().set(&key, &new_bal);
+
+        let total: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TotalMinted)
+            .unwrap_or(0);
+        let new_total = total
+            .checked_add(amount)
+            .unwrap_or_else(|| panic!("overflow: total_minted"));
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalMinted, &new_total);
+
+        env.events()
+            .publish((symbol_short!("mint"),), (to.clone(), amount));
+    }
 
     fn require_not_paused(env: &Env) {
         let paused: bool = env
@@ -1692,6 +1755,95 @@ mod tests {
             final_supply >= 0,
             "total_supply must never be negative"
         );
+    }
+
+    // ── fractional minting tests (#859) ──────────────────────────────────────
+
+    /// Minting N fractional amounts that sum to the original total preserves
+    /// the total supply and credits each recipient with its fractional share.
+    #[test]
+    fn test_fractional_mint_sums_to_original_total() {
+        let (env, client) = setup();
+        let total: i128 = 1_000 * 10_000_000; // 1000 kWh in stroops
+        let parts: i128 = 4;
+        let part = total / parts;
+
+        let mut recipients = soroban_sdk::Vec::new(&env);
+        for _ in 0..parts {
+            let r = Address::generate(&env);
+            client.mint(&r, &part);
+            recipients.push_back(r);
+        }
+
+        let mut sum: i128 = 0;
+        for r in recipients.iter() {
+            assert_eq!(client.balance(&r), part);
+            sum += client.balance(&r);
+        }
+        assert_eq!(sum, total);
+        assert_eq!(client.total_supply(), total);
+    }
+
+    /// `mint_batch` mints the same fractional amount to N recipients in one call.
+    #[test]
+    fn test_mint_batch_fractional_split() {
+        let (env, client) = setup();
+        let total: i128 = 1_000 * 10_000_000; // 1000 kWh
+        let parts: u32 = 10;
+        let part = total / i128::from(parts);
+
+        let mut recipients = soroban_sdk::Vec::new(&env);
+        for _ in 0..parts {
+            recipients.push_back(Address::generate(&env));
+        }
+
+        client.mint_batch(&recipients, &part);
+
+        let mut sum: i128 = 0;
+        for r in recipients.iter() {
+            assert_eq!(client.balance(&r), part);
+            sum += client.balance(&r);
+        }
+        assert_eq!(sum, total);
+        assert_eq!(client.total_supply(), total);
+    }
+
+    /// Fractional stroop amounts (sub-kWh) are accepted by `mint`.
+    #[test]
+    fn test_mint_accepts_fractional_stroop_amounts() {
+        let (env, client) = setup();
+        let user = Address::generate(&env);
+        // 0.5 kWh = 5_000_000 stroops
+        client.mint(&user, &5_000_000_i128);
+        // 0.0000001 kWh = 1 stroop
+        client.mint(&user, &1_i128);
+        assert_eq!(client.balance(&user), 5_000_001_i128);
+        assert_eq!(client.total_supply(), 5_000_001_i128);
+    }
+
+    #[test]
+    #[should_panic(expected = "amount must be positive")]
+    fn test_mint_batch_zero_amount_panics() {
+        let (env, client) = setup();
+        let mut recipients = soroban_sdk::Vec::new(&env);
+        recipients.push_back(Address::generate(&env));
+        client.mint_batch(&recipients, &0_i128);
+    }
+
+    #[test]
+    #[should_panic(expected = "contract is paused")]
+    fn test_mint_batch_blocked_when_paused() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(EnergyToken, ());
+        let client = EnergyTokenClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+        client.initialize(&admin, &minter);
+        client.pause();
+        let mut recipients = soroban_sdk::Vec::new(&env);
+        recipients.push_back(Address::generate(&env));
+        client.mint_batch(&recipients, &10_i128);
     }
 
     /// Verifies that a SEP-41 client can detect and handle the retire flow:

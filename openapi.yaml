@@ -48,6 +48,23 @@ info:
     Migrate to the `/api/v1/` URL advertised in the `Link` header before the
     `Sunset` date.
 
+    ### Deprecation policy
+
+    Deprecations are announced at least **90 days** before the affected
+    endpoint is removed. Every deprecation notice is published in the
+    changelog and in the RSS feed, and the `Sunset` header on affected
+    responses always advertises a date no earlier than 90 days after the
+    announcement.
+
+    ## Status, changelog and RSS
+
+    - **Status page:** <https://status.solarproof.app> — current uptime and
+      incident history.
+    - **Changelog:** <https://docs.solarproof.app/changelog> — auto-generated
+      from `CHANGELOG.md`.
+    - **RSS feed:** <https://docs.solarproof.app/changelog.xml> — subscribe to
+      receive API changes and deprecation notices.
+
     ## Rate Limiting
 
     Rate limits are enforced per client. Exceeded requests receive `429 Too Many Requests`
@@ -1476,6 +1493,66 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /api/certificates/{id}/split:
+    post:
+      operationId: splitCertificate
+      tags: [certificates]
+      summary: Fractionalise a certificate into N equal parts
+      description: |
+        Splits a certificate into `parts` new child certificates, each with a
+        `kwh` value of `original.kwh / parts`. The original certificate is
+        marked as split (it is **not** retired) and the split is recorded in
+        `transfer_history`.
+
+        On-chain, one mint call is issued per fractional amount. A certificate
+        that is already retired or already split cannot be split again.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Certificate UUID to split
+          schema:
+            type: string
+            format: uuid
+          example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SplitCertificateRequest'
+            example:
+              parts: 4
+      responses:
+        '201':
+          description: Certificate split into fractional child certificates
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SplitCertificateResponse'
+        '400':
+          description: Invalid `parts` value (must be an integer between 2 and 100)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Certificate is already retired or already split
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Certificate already split
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /api/certificates/{id}/retire:
     post:
       operationId: retireCertificate
@@ -2464,6 +2541,39 @@ components:
           type: integer
         certificates_retired:
           type: integer
+
+    SplitCertificateRequest:
+      type: object
+      required: [parts]
+      properties:
+        parts:
+          type: integer
+          minimum: 2
+          maximum: 100
+          description: Number of equal fractional certificates to create
+          example: 4
+
+    SplitCertificateResponse:
+      type: object
+      required: [original_certificate_id, parts, kwh_per_part, split_at, certificates]
+      properties:
+        original_certificate_id:
+          type: string
+          format: uuid
+        parts:
+          type: integer
+          description: Number of child certificates created
+        kwh_per_part:
+          type: number
+          description: kWh value of each child certificate (`original.kwh / parts`)
+        split_at:
+          type: string
+          format: date-time
+        certificates:
+          type: array
+          description: The N newly created fractional certificates
+          items:
+            $ref: '#/components/schemas/CertificateSummary'
 
     RetireRequest:
       type: object
