@@ -43,3 +43,31 @@ create table certificates (
   retired_at timestamptz,
   retired_by text
 );
+
+-- Realtime: broadcast certificate INSERT/UPDATE events to cooperative-scoped channels.
+-- Clients subscribe with a filter such as:
+--   supabase.channel(`certificates:${cooperativeId}`)
+--     .on('postgres_changes', {
+--       event: '*',
+--       schema: 'public',
+--       table: 'certificates',
+--       filter: `cooperative_id=eq.${cooperativeId}`,
+--     }, handler)
+--     .subscribe();
+-- RLS below ensures only rows for the authenticated user's cooperative are visible,
+-- so broadcasts are scoped to the matching cooperative_id channel.
+alter publication supabase_realtime add table certificates;
+
+alter table certificates enable row level security;
+
+create policy "certificates_select_own_cooperative"
+  on certificates
+  for select
+  to authenticated
+  using (
+    cooperative_id = (
+      select cooperative_id
+      from cooperative_members
+      where user_id = auth.uid()
+    )
+  );

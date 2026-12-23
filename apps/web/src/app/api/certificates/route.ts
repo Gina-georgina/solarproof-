@@ -232,9 +232,13 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    // The certificates table is part of the Supabase Realtime publication, so
+    // this UPDATE is broadcast to the `cooperative:<cooperative_id>` channel.
+    // cooperative_id is included in the payload so the channel filter matches.
     const { error: updateError } = await db
       .from('certificates')
       .update({
+        cooperative_id: cooperativeId,
         evm_token_id: evmTokenId,
         evm_tx_hash: evmTxHash,
         evm_issuance_status: evmStatus,
@@ -255,5 +259,7 @@ export async function POST(req: NextRequest) {
     })
   }
 
+  // Issuance INSERTs into `certificates` are published via Supabase Realtime
+  // and broadcast to the matching `cooperative:<cooperative_id>` channel.
   return NextResponse.json({ data: results }, { status: 201 })
 }

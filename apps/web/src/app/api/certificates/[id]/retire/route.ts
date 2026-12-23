@@ -80,7 +80,10 @@ export async function POST(
 
   const retiredAt = new Date().toISOString()
 
-  // Update certificate with retirement details and tx hash
+  // Update certificate with retirement details and tx hash.
+  // This UPDATE is broadcast via Supabase Realtime (certificates publication)
+  // to the matching cooperative_id channel; cooperative_id is included in the
+  // returned row so subscribers can route the event.
   const { data: updated, error: updateErr } = await db
     .from('certificates')
     .update({
@@ -90,7 +93,7 @@ export async function POST(
       retire_tx_hash: retireTxHash,
     })
     .eq('id', id)
-    .select()
+    .select('id, cooperative_id, retired, retired_at, retired_by, retire_tx_hash')
     .single()
 
   if (updateErr || !updated) {
