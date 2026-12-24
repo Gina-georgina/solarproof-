@@ -50,7 +50,7 @@ construction** at the ledger level.
 | `DataKey::Paused` | instance | `bool` | Global pause flag |
 | `DataKey::Allowance(Address, Address)` | persistent | `i128` | Spender allowances |
 | `DataKey::Retired(Address)` | persistent | `bool` | Retired address flag |
-| `(symbol_short!("balance"), Address)` | persistent | `i128` | Per-address token balance |
+| `(symbol_short!("balance"), Address)` | permanent | `i128` | Per-address token balance (issue #832 — never expires) |
 
 #### `community_governance`
 
