@@ -44,6 +44,22 @@ function mockDbSelect(data: unknown[], error: unknown = null) {
   return query
 }
 
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/
+
+function normalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalize)
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([key, val]) => {
+        if (key === 'id' && typeof val === 'string') return [key, '<id>']
+        if (typeof val === 'string' && ISO_TIMESTAMP.test(val)) return [key, '<timestamp>']
+        return [key, normalize(val)]
+      }),
+    )
+  }
+  return value
+}
+
 function mockDbInsert(data: unknown, error: unknown = null) {
   vi.mocked(createServiceClient).mockReturnValue({
     from: vi.fn().mockReturnValue({
@@ -63,6 +79,7 @@ describe('GET /api/governance', () => {
     mockAuthError()
     const res = await GET(makeRequest())
     expect(res.status).toBe(401)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 200 with empty proposals array', async () => {
@@ -73,6 +90,7 @@ describe('GET /api/governance', () => {
     const body = await res.json()
     expect(Array.isArray(body)).toBe(true)
     expect(body).toHaveLength(0)
+    expect(body).toMatchInlineSnapshot()
   })
 
   it('returns proposals with vote tallies', async () => {
@@ -97,6 +115,7 @@ describe('GET /api/governance', () => {
     expect(body[0].tally.for).toBe(2)
     expect(body[0].tally.against).toBe(1)
     expect(body[0].tally.abstain).toBe(0)
+    expect(normalize(body)).toMatchInlineSnapshot()
   })
 
   it('returns 500 when database errors', async () => {
@@ -104,6 +123,7 @@ describe('GET /api/governance', () => {
     mockDbSelect([], { message: 'db error' })
     const res = await GET(makeRequest())
     expect(res.status).toBe(500)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 })
 
@@ -114,30 +134,35 @@ describe('POST /api/governance', () => {
     mockAuthError()
     const res = await POST(makeRequest({ title: 'Test', description: 'A proposal', days: 7 }))
     expect(res.status).toBe(401)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 400 when title is missing', async () => {
     mockAuth()
     const res = await POST(makeRequest({ description: 'A proposal' }))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 400 when description is missing', async () => {
     mockAuth()
     const res = await POST(makeRequest({ title: 'Test proposal' }))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 400 when title exceeds 120 chars', async () => {
     mockAuth()
     const res = await POST(makeRequest({ title: 'a'.repeat(121), description: 'desc' }))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 400 when days is out of range', async () => {
     mockAuth()
     const res = await POST(makeRequest({ title: 'Test', description: 'desc', days: 31 }))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 400 when body is not JSON', async () => {
@@ -145,6 +170,7 @@ describe('POST /api/governance', () => {
     const req = { json: () => Promise.reject(new Error('bad json')) } as unknown as Parameters<typeof POST>[0]
     const res = await POST(req)
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 201 with created proposal on success', async () => {
@@ -155,6 +181,7 @@ describe('POST /api/governance', () => {
     expect(res.status).toBe(201)
     const body = await res.json()
     expect(body.id).toBe('prop-new')
+    expect(normalize(body)).toMatchInlineSnapshot()
   })
 
   it('returns 500 when database insert fails', async () => {
@@ -162,5 +189,6 @@ describe('POST /api/governance', () => {
     mockDbInsert(null, { message: 'insert failed' })
     const res = await POST(makeRequest({ title: 'Test', description: 'desc' }))
     expect(res.status).toBe(500)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 })

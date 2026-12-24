@@ -139,6 +139,7 @@ describe('POST /api/certificates/[id]/retire', () => {
     expect(res.status).toBe(409)
     const body = await res.json()
     expect(body.error).toBe('Certificate already retired')
+    expect(body).toMatchInlineSnapshot()
   })
 
   it('returns 500 when retireCertificate throws', async () => {
@@ -148,6 +149,7 @@ describe('POST /api/certificates/[id]/retire', () => {
     expect(res.status).toBe(500)
     const body = await res.json()
     expect(body.error).toBe('stellar network error')
+    expect(body).toMatchInlineSnapshot()
   })
 
   it('returns 200 with retirement details on success', async () => {
@@ -159,6 +161,7 @@ describe('POST /api/certificates/[id]/retire', () => {
     expect(body.id).toBe(CERT_ID)
     expect(body.retired).toBe(true)
     expect(body.retire_tx_hash).toBeDefined()
+    expect(normalizeRetireBody(body)).toMatchInlineSnapshot()
   })
 
   it('returns 500 when database update fails', async () => {
@@ -168,5 +171,6 @@ describe('POST /api/certificates/[id]/retire', () => {
     expect(res.status).toBe(500)
     const body = await res.json()
     expect(body.error).toBe('Failed to update certificate status')
+    expect(body).toMatchInlineSnapshot()
   })
 })

@@ -4,9 +4,33 @@ export interface Database {
   public: {
     Tables: {
       cooperatives: {
-        Row: { id: string; name: string; admin_address: string; created_at: string; suspended: boolean; account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean }
-        Insert: { name: string; admin_address: string; suspended?: boolean; account_type?: 'individual' | 'cooperative'; evm_nft_enabled?: boolean }
-        Update: Partial<{ name: string; admin_address: string; suspended: boolean; account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean }>
+        Row: {
+          id: string; name: string; admin_address: string; created_at: string; suspended: boolean
+          account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean
+          plan: 'free' | 'paid'
+          stripe_customer_id: string | null
+          stripe_subscription_id: string | null
+          stripe_subscription_status: string | null
+          current_period_end: string | null
+        }
+        Insert: {
+          name: string; admin_address: string; suspended?: boolean
+          account_type?: 'individual' | 'cooperative'; evm_nft_enabled?: boolean
+          plan?: 'free' | 'paid'
+          stripe_customer_id?: string | null
+          stripe_subscription_id?: string | null
+          stripe_subscription_status?: string | null
+          current_period_end?: string | null
+        }
+        Update: Partial<{
+          name: string; admin_address: string; suspended: boolean
+          account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean
+          plan: 'free' | 'paid'
+          stripe_customer_id: string | null
+          stripe_subscription_id: string | null
+          stripe_subscription_status: string | null
+          current_period_end: string | null
+        }>
         Relationships: []
       }
       cooperative_members: {

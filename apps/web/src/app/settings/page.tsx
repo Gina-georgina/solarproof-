@@ -2,7 +2,8 @@
 
 import { useTheme } from 'next-themes'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Moon, Sun, Building2, User, Bell } from 'lucide-react'
+import { Moon, Sun, Building2, User, Bell, CreditCard, Palette, ChevronRight } from 'lucide-react'
+import Link from 'next/link'
 import { useEffect, useState } from 'react'
 import { TeamAccess } from '@/components/team-access'
 

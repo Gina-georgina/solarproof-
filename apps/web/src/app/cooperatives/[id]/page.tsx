@@ -13,6 +13,33 @@ interface CooperativePublicProfile {
   total_kwh_produced: number;
   active_meters: number;
   certificates_issued: number;
+  logo_url?: string | null;
+  primary_color?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Branding helpers
+// ---------------------------------------------------------------------------
+
+const DEFAULT_LOGO_PATH = '/solarproof-logo.svg';
+const DEFAULT_PRIMARY_COLOR = '#2563eb';
+
+// Only allow hex colours from the database so the value can be safely used in
+// inline styles without any risk of CSS injection.
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+
+function resolvePrimaryColor(value: string | null | undefined): string {
+  if (typeof value === 'string' && HEX_COLOR_RE.test(value.trim())) {
+    return value.trim();
+  }
+  return DEFAULT_PRIMARY_COLOR;
+}
+
+function resolveLogoUrl(value: string | null | undefined): string {
+  if (typeof value === 'string' && value.trim().length > 0) {
+    return value.trim();
+  }
+  return DEFAULT_LOGO_PATH;
 }
 
 // ---------------------------------------------------------------------------
@@ -37,7 +64,7 @@ async function fetchCooperativeProfile(
   url.searchParams.set('id', `eq.${id}`);
   url.searchParams.set(
     'select',
-    'id,name,location,total_kwh_produced,active_meters,certificates_issued',
+    'id,name,location,total_kwh_produced,active_meters,certificates_issued,logo_url,primary_color',
   );
   url.searchParams.set('limit', '1');
 
@@ -155,6 +182,11 @@ export default async function CooperativeProfilePage({
     },
   ];
 
+  const logoUrl = resolveLogoUrl(profile.logo_url);
+  const primaryColor = resolvePrimaryColor(profile.primary_color);
+  const hasCustomLogo =
+    typeof profile.logo_url === 'string' && profile.logo_url.trim().length > 0;
+
   return (
     <main className="mx-auto max-w-3xl px-4 py-12">
       <nav className="mb-6 text-sm text-gray-500">
@@ -165,13 +197,32 @@ export default async function CooperativeProfilePage({
         <span className="text-gray-700">Cooperatives</span>
       </nav>
 
-      <header className="mb-10">
-        <h1 className="text-3xl font-bold tracking-tight text-gray-900">
-          {profile.name}
-        </h1>
-        {profile.location && (
-          <p className="mt-2 text-lg text-gray-600">{profile.location}</p>
-        )}
+      <header
+        className="mb-10 border-l-4 pl-4"
+        style={{ borderColor: primaryColor }}
+      >
+        <div className="flex items-center gap-4">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={logoUrl}
+            alt={
+              hasCustomLogo
+                ? `${profile.name} logo`
+                : 'SolarProof default logo'
+            }
+            width={64}
+            height={64}
+            className="h-16 w-16 flex-shrink-0 rounded-md object-contain"
+          />
+          <div>
+            <h1 className="text-3xl font-bold tracking-tight text-gray-900">
+              {profile.name}
+            </h1>
+            {profile.location && (
+              <p className="mt-2 text-lg text-gray-600">{profile.location}</p>
+            )}
+          </div>
+        </div>
       </header>
 
       <section aria-labelledby="stats-heading">
@@ -186,9 +237,13 @@ export default async function CooperativeProfilePage({
             <div
               key={stat.label}
               className="rounded-lg border border-gray-200 bg-white p-5 shadow-sm"
+              style={{ borderTopColor: primaryColor, borderTopWidth: 3 }}
             >
               <dt className="text-sm text-gray-500">{stat.label}</dt>
-              <dd className="mt-1 text-2xl font-semibold text-gray-900">
+              <dd
+                className="mt-1 text-2xl font-semibold"
+                style={{ color: primaryColor }}
+              >
                 {stat.value}
               </dd>
             </div>
@@ -202,7 +257,11 @@ export default async function CooperativeProfilePage({
           or operator contact information is displayed.
         </p>
         <p className="mt-2">
-          <Link href="/verify" className="text-blue-600 hover:underline">
+          <Link
+            href="/verify"
+            className="hover:underline"
+            style={{ color: primaryColor }}
+          >
             Verify a certificate
           </Link>
         </p>

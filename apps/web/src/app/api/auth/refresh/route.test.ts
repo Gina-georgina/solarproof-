@@ -110,22 +110,26 @@ describe('POST /api/auth/refresh', () => {
     const req = { json: () => Promise.resolve(null) } as unknown as Parameters<typeof POST>[0]
     const res = await POST(req)
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 400 when refresh_token is missing', async () => {
     const res = await POST(makeRequest({}))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 400 when refresh_token is empty string', async () => {
     const res = await POST(makeRequest({ refresh_token: '' }))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 400 when body is not JSON', async () => {
     const req = { json: () => Promise.reject(new Error('bad json')) } as unknown as Parameters<typeof POST>[0]
     const res = await POST(req)
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 401 when refresh token is invalid', async () => {
@@ -134,12 +138,14 @@ describe('POST /api/auth/refresh', () => {
     expect(res.status).toBe(401)
     const body = await res.json()
     expect(body.error).toBe('Invalid or expired refresh token')
+    expect(body).toMatchInlineSnapshot()
   })
 
   it('returns 401 when session is null without error', async () => {
     mockSupabase(null, null)
     const res = await POST(makeRequest({ refresh_token: 'stale-token' }))
     expect(res.status).toBe(401)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 200 with new token pair on success', async () => {
@@ -154,6 +160,12 @@ describe('POST /api/auth/refresh', () => {
     expect(body.access_token).toBe('new-access-789')
     expect(body.refresh_token).toBe('new-refresh-012')
     expect(body.token_type).toBe('Bearer')
+    expect({
+      ...body,
+      access_token: '<access_token>',
+      refresh_token: '<refresh_token>',
+      expires_at: '<expires_at>',
+    }).toMatchInlineSnapshot()
   })
 
   describe('token rotation', () => {
@@ -233,6 +245,7 @@ describe('POST /api/auth/refresh', () => {
 
       const body = await res.json()
       expect(body.error).toBe('Invalid or expired refresh token')
+      expect(body).toMatchInlineSnapshot()
 
       // Every token in the reused family is revoked.
       const family = table.filter((r) => r.family_id === 'fam-1')
@@ -282,6 +295,7 @@ describe('POST /api/auth/refresh', () => {
 
       const res = await POST(makeRequest({ refresh_token: 'tok-1' }))
       expect(res.status).toBe(401)
+      expect(await res.json()).toMatchInlineSnapshot()
       expect(table.find((r) => r.id === 'new-refresh-012')).toBeUndefined()
     })
   })

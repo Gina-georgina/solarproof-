@@ -46,6 +46,29 @@ function makeRequest(
   return new NextRequest(url, { headers })
 }
 
+// Normalize volatile values (IDs, tx hashes, timestamps) so inline snapshots
+// stay stable across runs while still catching field additions/removals.
+function normalizeVerifyBody(body: unknown): unknown {
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  const HEX_RE = /^[0-9a-f]{32,}$/i
+  const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/
+  const walk = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(walk)
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, walk(v)])
+      )
+    }
+    if (typeof value === 'string') {
+      if (UUID_RE.test(value)) return '<uuid>'
+      if (HEX_RE.test(value)) return '<hex>'
+      if (ISO_RE.test(value)) return '<timestamp>'
+    }
+    return value
+  }
+  return walk(body)
+}
+
 function makeDb(cert: unknown, reading: unknown) {
   const single = vi.fn()
   const maybeSingle = vi.fn()
@@ -69,17 +92,20 @@ describe('GET /api/verify', () => {
   it('returns 400 when id is missing', async () => {
     const res = await GET(makeRequest(null, { botToken: BOT_TOKEN }))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 400 when id is invalid format', async () => {
     const res = await GET(makeRequest('not-valid', { botToken: BOT_TOKEN }))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 403 when bot token is missing for unverified caller', async () => {
     const res = await GET(makeRequest(VALID_UUID))
     expect(res.status).toBe(403)
     expect(verifyBotToken).not.toHaveBeenCalled()
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 403 when bot token validation fails', async () => {
@@ -87,6 +113,7 @@ describe('GET /api/verify', () => {
     const res = await GET(makeRequest(VALID_UUID, { botToken: 'bad-token' }))
     expect(res.status).toBe(403)
     expect(verifyBotToken).toHaveBeenCalledWith('bad-token', expect.any(String))
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 429 when unverified caller exceeds 5 req/min', async () => {
@@ -97,6 +124,7 @@ describe('GET /api/verify', () => {
       expect.stringContaining('verify'),
       expect.objectContaining({ limit: 5, windowMs: 60_000 })
     )
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('bypasses bot check and rate limit for valid admin token', async () => {
@@ -124,12 +152,14 @@ describe('GET /api/verify', () => {
     expect(res.status).toBe(200)
     expect(verifyBotToken).not.toHaveBeenCalled()
     expect(checkRateLimit).not.toHaveBeenCalled()
+    expect(normalizeVerifyBody(await res.json())).toMatchInlineSnapshot()
   })
 
   it('rejects an invalid admin token and falls back to bot check', async () => {
     const res = await GET(makeRequest(VALID_UUID, { adminToken: 'wrong-token' }))
     expect(res.status).toBe(403)
     expect(verifyBotToken).not.toHaveBeenCalled()
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 404 when certificate not found', async () => {
@@ -137,6 +167,7 @@ describe('GET /api/verify', () => {
     vi.mocked(createAnonClient).mockReturnValue({ from } as never)
     const res = await GET(makeRequest(VALID_UUID, { botToken: BOT_TOKEN }))
     expect(res.status).toBe(404)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 200 with chain of custody for a valid UUID', async () => {
@@ -165,6 +196,7 @@ describe('GET /api/verify', () => {
     const body = await res.json()
     expect(body.certificate.id).toBe(VALID_UUID)
     expect(body.meter_proof.verified).toBe(true)
+    expect(normalizeVerifyBody(body)).toMatchInlineSnapshot()
   })
 
   it('returns cached result on cache hit', async () => {
@@ -175,6 +207,7 @@ describe('GET /api/verify', () => {
     const body = await res.json()
     expect(body.certificate.id).toBe(VALID_UUID)
     expect(res.headers.get('X-Cache')).toBe('HIT')
+    expect(normalizeVerifyBody(body)).toMatchInlineSnapshot()
   })
 
   it('accepts a 64-char hex hash as id', async () => {
@@ -182,6 +215,7 @@ describe('GET /api/verify', () => {
     vi.mocked(createAnonClient).mockReturnValue({ from } as never)
     const res = await GET(makeRequest(VALID_HASH, { botToken: BOT_TOKEN }))
     expect(res.status).toBe(404)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   describe('correlation ID propagation', () => {

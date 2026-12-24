@@ -51,6 +51,13 @@ const DEFAULT_POOL_SIZE = 10
 const OAUTH_CALLBACK_PATH = '/api/auth/callback'
 
 /**
+ * Supabase Storage bucket that holds cooperative branding assets
+ * (logos uploaded from /settings/branding). Shared by the upload API route
+ * and the public profile page that resolves the logo URL.
+ */
+export const COOPERATIVE_BRANDING_BUCKET = 'cooperative-branding'
+
+/**
  * Resolve the connection URL for server-side clients. Prefers the PgBouncer
  * pooled connection string when configured, falling back to the direct
  * Supabase URL for local/dev environments.

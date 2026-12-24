@@ -74,27 +74,32 @@ describe('POST /api/auth/login', () => {
   it('returns 400 for missing email', async () => {
     const res = await POST(makeRequest({ password: 'password123' }))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 400 for invalid email format', async () => {
     const res = await POST(makeRequest({ email: 'not-an-email', password: 'password123' }))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 400 for missing password', async () => {
     const res = await POST(makeRequest({ email: 'user@example.com' }))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 400 for password shorter than 8 chars', async () => {
     const res = await POST(makeRequest({ email: 'user@example.com', password: 'short' }))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 400 when body is not JSON', async () => {
     const req = { json: () => Promise.reject(new Error('bad json')) } as unknown as Parameters<typeof POST>[0]
     const res = await POST(req)
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 401 when credentials are invalid', async () => {
@@ -123,6 +128,7 @@ describe('POST /api/auth/login', () => {
     expect(body.ok).toBe(true)
     expect(body.expires_in).toBe(3600)
     expect(body.token_type).toBe('Bearer')
+    expect(body).toMatchInlineSnapshot()
   })
 
   it('does NOT return raw tokens in the response body', async () => {
