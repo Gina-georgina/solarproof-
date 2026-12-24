@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { createServiceClient } from '@/lib/supabase'
 import { validateWebhookUrl } from '@/lib/webhooks'
+import { encryptSecret, decryptSecret } from '@/lib/vault'
 import { env } from '@/env'
 
 const VALID_EVENTS = [
@@ -102,9 +103,21 @@ export async function POST(req: NextRequest) {
   // Service role required: webhook registration writes without a user JWT
   // (called from device/server contexts). See docs/adr/007-supabase-service-role-usage.md
   const db = createServiceClient()
+
+  // Encrypt the webhook secret via Supabase Vault (pgsodium) and store only
+  // the vault secret reference. Plaintext never touches the database.
+  // See docs/SECRETS.md for key management.
+  const { secret, ...webhookFields } = parsed.data
+  let secretRef: string
+  try {
+    secretRef = await encryptSecret(db, secret, `webhook_endpoint:${webhookFields.cooperative_id}`)
+  } catch {
+    return NextResponse.json({ error: 'Failed to store webhook secret' }, { status: 500 })
+  }
+
   const { data, error } = await db
     .from('webhook_endpoints')
-    .insert(parsed.data)
+    .insert({ ...webhookFields, webhook_secret_ref: secretRef })
     .select('id, cooperative_id, url, events, active, created_at')
     .single()
 
@@ -133,6 +146,9 @@ export async function GET(req: NextRequest) {
   // Service role required: webhook listing may be called without a user JWT.
   // See docs/adr/007-supabase-service-role-usage.md
   const db = createServiceClient()
+  // Never select the secret reference or plaintext here: callers only receive
+  // metadata. Decryption is performed server-side only where a secret is
+  // actually needed (e.g. signing outbound deliveries).
   const { data, error } = await db
     .from('webhook_endpoints')
     .select('id, cooperative_id, url, events, active, created_at')
@@ -142,4 +158,15 @@ export async function GET(req: NextRequest) {
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
 
   return NextResponse.json({ data: data ?? [] })
+}
+
+/**
+ * Resolve the plaintext secret for a webhook endpoint.
+ *
+ * Server-side only. Must only be called from authenticated server contexts
+ * (e.g. outbound delivery signing) and never returned to API clients.
+ */
+export async function getWebhookSecret(secretRef: string): Promise<string> {
+  const db = createServiceClient()
+  return decryptSecret(db, secretRef)
 }

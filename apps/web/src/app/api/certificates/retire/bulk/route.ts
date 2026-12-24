@@ -3,6 +3,8 @@ import { z } from 'zod'
 import { createServiceClient } from '@/lib/supabase'
 import { retireCertificate } from '@/lib/stellar'
 import { fireWebhook } from '@/lib/webhooks'
+import { requireAuth, isAuthError } from '@/lib/auth'
+import { requireRole } from '@/lib/cooperative-rbac'
 
 const MAX_BULK = 100
 
@@ -18,9 +20,18 @@ const BulkRetireSchema = z.object({
  * Returns per-certificate success/failure status.
  * Partial failures are reported — the operation is best-effort, not atomic.
  *
+ * Requires the `admin` role (viewers get 403, #801). Certificates that belong
+ * to another cooperative are reported as "not found".
+ *
  * Body: { certificate_ids: string[], wallet_address: string }
  */
 export async function POST(req: NextRequest) {
+  const auth = await requireAuth(req)
+  if (isAuthError(auth)) return auth
+
+  const forbidden = await requireRole(auth, ['admin'])
+  if (forbidden) return forbidden
+
   const body = await req.json().catch(() => null)
   const parsed = BulkRetireSchema.safeParse(body)
   if (!parsed.success) {
@@ -44,7 +55,7 @@ export async function POST(req: NextRequest) {
   const results = await Promise.all(
     certificate_ids.map(async (id) => {
       const cert = certMap.get(id)
-      if (!cert) return { id, success: false, error: 'Certificate not found' }
+      if (!cert || cert.cooperative_id !== auth.cooperativeId) return { id, success: false, error: 'Certificate not found' }
       if (cert.retired) return { id, success: false, error: 'Already retired' }
 
       try {

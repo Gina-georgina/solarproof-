@@ -6,9 +6,13 @@ vi.mock('@/lib/auth', () => ({
   isAuthError: vi.fn().mockReturnValue(false),
 }))
 
+vi.mock('@/lib/cooperative-rbac', () => ({ requireRole: vi.fn().mockResolvedValue(null) }))
+
 import { createServiceClient } from '@/lib/supabase'
 import { GET, POST } from '@/app/api/meters/route'
 import { requireAuth } from '@/lib/auth'
+import { requireRole } from '@/lib/cooperative-rbac'
+import { NextResponse } from 'next/server'
 
 function makeGetRequest() {
   return {
@@ -75,6 +79,17 @@ beforeEach(() => {
 })
 
 describe('POST /api/meters', () => {
+  it('returns 403 and registers nothing when the caller is a viewer (#801)', async () => {
+    mockDb()
+    vi.mocked(requireRole).mockResolvedValueOnce(
+      NextResponse.json({ error: 'Insufficient permissions', code: 'FORBIDDEN' }, { status: 403 })
+    )
+    const res = await POST(makeRequest(VALID_BODY))
+    expect(res.status).toBe(403)
+    expect(createServiceClient).not.toHaveBeenCalled()
+    expect(requireRole).toHaveBeenCalledWith(expect.objectContaining({ cooperativeId: 'coop-1' }), ['admin'])
+  })
+
   it('returns 400 when name is missing', async () => {
     mockDb()
     const { name: _, ...body } = VALID_BODY

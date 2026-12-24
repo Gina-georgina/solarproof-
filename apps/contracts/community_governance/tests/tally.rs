@@ -6,15 +6,19 @@
 //!   AC3: quorum not met → proposal cannot execute
 //!   AC4: quorum met, majority for → proposal executes
 
-use community_governance::{CommunityGovernance, CommunityGovernanceClient, ProposalStatus};
+use community_governance::{
+    CommunityGovernance, CommunityGovernanceClient, ProposalStatus, VoteWeightCapUpdated,
+};
 use proptest::prelude::*;
 use soroban_sdk::{
-    testutils::{Address as _, Ledger},
+    testutils::{Address as _, Events, Ledger},
     Env, String,
 };
 
 const VOTING_PERIOD: u32 = 100;
-const EXECUTE_TIMELOCK: u32 = 8_640;
+/// Voting period in seconds (10 s per ledger) — satisfies the ledger-timestamp
+/// deadline enforced by finalize().
+const VOTING_PERIOD_SECONDS: u64 = 1_010;
 
 /// Shared test setup: deploys the contract with a low quorum (1 bps = 0.01%) so
 /// tests that want quorum met can meet it easily, and tests that test quorum
@@ -26,7 +30,7 @@ fn setup() -> (Env, soroban_sdk::Address, CommunityGovernanceClient<'static>) {
     let client = CommunityGovernanceClient::new(&env, &id);
     let admin = soroban_sdk::Address::generate(&env);
     // quorum_bps=1 (0.01%) — easily met; threshold=51% (default)
-    client.initialize(&admin, &1_u32, &VOTING_PERIOD);
+    client.initialize(&admin, &1_u32, &VOTING_PERIOD, &0_u64);
     (env, admin, client)
 }
 
@@ -55,6 +59,8 @@ fn tally_three_for_one_against() {
     // Advance past voting period and finalize
     env.ledger()
         .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    env.ledger()
+        .with_mut(|l| l.timestamp += VOTING_PERIOD_SECONDS);
     client.finalize(&pid);
 
     let proposal = client.get_proposal(&pid).unwrap();
@@ -87,6 +93,8 @@ fn tally_tie_results_in_rejection() {
 
     env.ledger()
         .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    env.ledger()
+        .with_mut(|l| l.timestamp += VOTING_PERIOD_SECONDS);
     client.finalize(&pid);
 
     let proposal = client.get_proposal(&pid).unwrap();
@@ -114,6 +122,8 @@ fn tally_tie_cannot_execute() {
 
     env.ledger()
         .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    env.ledger()
+        .with_mut(|l| l.timestamp += VOTING_PERIOD_SECONDS);
     client.finalize(&pid);
 
     // Must panic — tied/rejected proposal cannot execute
@@ -138,7 +148,7 @@ fn tally_quorum_not_met_rejects_proposal() {
     // quorum_bps=10000 means total*10000 >= 10000, i.e. total >= 1, which IS
     // always met when there's at least one vote.  Instead we test the threshold
     // path: cast exactly half the votes so yes_votes/total < threshold → Rejected.
-    client.initialize(&admin, &5_000_u32, &VOTING_PERIOD);
+    client.initialize(&admin, &5_000_u32, &VOTING_PERIOD, &0_u64);
 
     let proposer = soroban_sdk::Address::generate(&env);
     let pid = client.propose(&proposer, &s(&env, "Quorum test"), &s(&env, "Desc"));
@@ -149,6 +159,8 @@ fn tally_quorum_not_met_rejects_proposal() {
 
     env.ledger()
         .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    env.ledger()
+        .with_mut(|l| l.timestamp += VOTING_PERIOD_SECONDS);
     client.finalize(&pid);
 
     let proposal = client.get_proposal(&pid).unwrap();
@@ -168,7 +180,7 @@ fn tally_quorum_not_met_blocks_execution() {
     let id = env.register(CommunityGovernance, ());
     let client = CommunityGovernanceClient::new(&env, &id);
     let admin = soroban_sdk::Address::generate(&env);
-    client.initialize(&admin, &5_000_u32, &VOTING_PERIOD);
+    client.initialize(&admin, &5_000_u32, &VOTING_PERIOD, &0_u64);
 
     let proposer = soroban_sdk::Address::generate(&env);
     let pid = client.propose(&proposer, &s(&env, "Quorum test"), &s(&env, "Desc"));
@@ -178,6 +190,8 @@ fn tally_quorum_not_met_blocks_execution() {
 
     env.ledger()
         .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    env.ledger()
+        .with_mut(|l| l.timestamp += VOTING_PERIOD_SECONDS);
     client.finalize(&pid);
 
     // Must panic — quorum/threshold not met means no execution
@@ -203,6 +217,8 @@ fn tally_quorum_met_majority_for_executes() {
 
     env.ledger()
         .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    env.ledger()
+        .with_mut(|l| l.timestamp += VOTING_PERIOD_SECONDS);
     client.finalize(&pid);
 
     assert_eq!(
@@ -210,9 +226,9 @@ fn tally_quorum_met_majority_for_executes() {
         ProposalStatus::Passed
     );
 
-    // Advance past execution timelock
+    // Advance past execution timelock (ledger timestamp; delay is 0 s here)
     env.ledger()
-        .with_mut(|l| l.sequence_number += EXECUTE_TIMELOCK);
+        .with_mut(|l| l.timestamp += 1_u64);
     client.execute(&pid);
 
     assert_eq!(
@@ -239,16 +255,62 @@ fn tally_vote_counts_preserved_after_execution() {
 
     env.ledger()
         .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    env.ledger()
+        .with_mut(|l| l.timestamp += VOTING_PERIOD_SECONDS);
     client.finalize(&pid);
 
     env.ledger()
-        .with_mut(|l| l.sequence_number += EXECUTE_TIMELOCK);
+        .with_mut(|l| l.timestamp += 1_u64);
     client.execute(&pid);
 
     let proposal = client.get_proposal(&pid).unwrap();
     assert_eq!(proposal.yes_votes, 5);
     assert_eq!(proposal.no_votes, 2);
     assert_eq!(proposal.status, ProposalStatus::Executed);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #833: admin-adjustable vote weight cap
+// ---------------------------------------------------------------------------
+
+/// Admin can lower the vote weight cap; the new cap is persisted, the
+/// `VoteWeightCapUpdated` event is emitted, and subsequent votes are clamped
+/// to the new cap instead of the compile-time constant.
+#[test]
+fn set_vote_weight_cap_clamps_subsequent_votes() {
+    let (env, admin, client) = setup();
+    let proposer = soroban_sdk::Address::generate(&env);
+
+    // Default cap is the compile-time constant; lower it to 5.
+    let new_cap: i128 = 5;
+    client.set_vote_weight_cap(&new_cap);
+
+    assert_eq!(
+        client.get_vote_weight_cap(),
+        new_cap,
+        "stored cap should reflect the admin update"
+    );
+
+    // The update event must be emitted with the new cap.
+    let events = env.events().all();
+    let found = events.iter().any(|(_, topics, data)| {
+        topics
+            .iter()
+            .any(|t| VoteWeightCapUpdated::try_from_val(&env, &t).is_ok())
+            && i128::try_from_val(&env, &data).map(|v| v == new_cap).unwrap_or(false)
+    });
+    assert!(found, "VoteWeightCapUpdated event with new cap was not emitted");
+
+    // Cast a vote whose weight would exceed the new cap; it must be clamped.
+    let pid = client.propose(&proposer, &s(&env, "Cap test"), &s(&env, "Desc"));
+    let voter = soroban_sdk::Address::generate(&env);
+    client.vote(&voter, &pid, &true);
+
+    let proposal = client.get_proposal(&pid).unwrap();
+    assert_eq!(
+        proposal.yes_votes, new_cap,
+        "vote weight should be clamped to the updated cap"
+    );
 }
 
 // ---------------------------------------------------------------------------

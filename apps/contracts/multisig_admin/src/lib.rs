@@ -268,6 +268,107 @@ impl MultisigAdmin {
         op_id
     }
 
+    /// Propose a threshold change. The new threshold must be in `1..=3`.
+    ///
+    /// The change only takes effect once the operation has been approved by
+    /// the *current* threshold of signers and `execute_threshold_change` is
+    /// called. This prevents a single signer from lowering the threshold and
+    /// acting unilaterally.
+    ///
+    /// # Returns
+    /// The new operation's ID.
+    ///
+    /// # Panics
+    /// * `"not a signer"` if `proposer` is not one of the three signers.
+    /// * `"threshold must be 1-3"` if `new_threshold` is 0 or greater than 3.
+    pub fn propose_threshold_change(env: Env, proposer: Address, new_threshold: u32) -> u32 {
+        proposer.require_auth();
+        let idx = Self::signer_index(&env, &proposer);
+        assert!(
+            (1..=3).contains(&new_threshold),
+            "threshold must be 1-3"
+        );
+
+        // Inline op creation (cannot call propose() — would double require_auth).
+        let op_id: u32 = env.storage().instance().get(&DataKey::OpCount).unwrap_or(0);
+        let mut data = Bytes::new(&env);
+        data.push_back(0x02_u8); // threshold-change tag
+        let op = Op {
+            call_data: data,
+            executed: false,
+        };
+        env.storage().instance().set(&DataKey::Op(op_id), &op);
+
+        let bitmap: u32 = 1 << idx;
+        env.storage()
+            .instance()
+            .set(&DataKey::Approvals(op_id), &bitmap);
+        env.storage()
+            .instance()
+            .set(&DataKey::OpCount, &(op_id + 1));
+
+        // Store the requested threshold alongside the op.
+        env.storage()
+            .instance()
+            .set(&(symbol_short!("thr_chg"), op_id), &new_threshold);
+
+        env.events().publish((symbol_short!("proposed"),), op_id);
+
+        op_id
+    }
+
+    /// Apply a previously approved threshold change.
+    ///
+    /// # Panics
+    /// * `"op not found"` if `op_id` does not exist.
+    /// * `"not a threshold change op"` if the op was not created by
+    ///   `propose_threshold_change`.
+    /// * `"already executed"` if the op has already been applied.
+    /// * `"threshold not met"` if the op has not been approved by the current
+    ///   threshold of signers.
+    /// * `"threshold must be 1-3"` if the stored new threshold is out of range.
+    pub fn execute_threshold_change(env: Env, op_id: u32) {
+        let mut op: Op = env
+            .storage()
+            .instance()
+            .get(&DataKey::Op(op_id))
+            .expect("op not found");
+        assert!(
+            op.call_data.get(0) == Some(0x02_u8),
+            "not a threshold change op"
+        );
+        assert!(!op.executed, "already executed");
+
+        let bitmap: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Approvals(op_id))
+            .unwrap_or(0);
+        assert!(
+            Self::approval_count(bitmap) >= Self::threshold(&env),
+            "threshold not met"
+        );
+
+        let new_threshold: u32 = env
+            .storage()
+            .instance()
+            .get(&(symbol_short!("thr_chg"), op_id))
+            .expect("op not found");
+        assert!(
+            (1..=3).contains(&new_threshold),
+            "threshold must be 1-3"
+        );
+
+        env.storage()
+            .instance()
+            .set(&DataKey::Threshold, &new_threshold);
+        op.executed = true;
+        env.storage().instance().set(&DataKey::Op(op_id), &op);
+
+        env.events()
+            .publish((symbol_short!("thr_set"),), new_threshold);
+    }
+
     /// Apply a previously approved rotation operation.
     ///
     /// # Panics
@@ -979,5 +1080,52 @@ mod tests {
         // 48 h delay
         client.initialize(&s0, &s1, &s2, &2_u32, &172_800_u64);
         assert_eq!(client.timelock_delay(), 172_800_u64);
+    }
+
+    // ── threshold change attack (#849) ────────────────────────────────────────
+
+    #[test]
+    #[should_panic(expected = "threshold not met")]
+    fn test_single_signer_cannot_lower_threshold() {
+        let (_env, s0, _s1, _s2, client) = setup();
+        // Attacker (s0) proposes lowering the threshold to 1.
+        let op_id = client.propose_threshold_change(&s0, &1_u32);
+        // Only one signer has approved; threshold is 2, so this must revert.
+        client.execute_threshold_change(&op_id);
+    }
+
+    #[test]
+    fn test_threshold_change_requires_current_quorum() {
+        let (_env, s0, s1, _s2, client) = setup();
+        let op_id = client.propose_threshold_change(&s0, &1_u32);
+        // Still only 1 approval — threshold unchanged.
+        assert_eq!(client.get_threshold(), 2);
+        // Second signer approves, meeting the current quorum of 2.
+        client.approve(&s1, &op_id);
+        client.execute_threshold_change(&op_id);
+        assert_eq!(client.get_threshold(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "threshold must be 1-3")]
+    fn test_propose_threshold_zero_panics() {
+        let (_env, s0, _s1, _s2, client) = setup();
+        client.propose_threshold_change(&s0, &0_u32);
+    }
+
+    #[test]
+    #[should_panic(expected = "threshold must be 1-3")]
+    fn test_propose_threshold_above_signer_count_panics() {
+        let (_env, s0, _s1, _s2, client) = setup();
+        client.propose_threshold_change(&s0, &4_u32);
+    }
+
+    #[test]
+    #[should_panic(expected = "not a threshold change op")]
+    fn test_execute_threshold_change_on_regular_op_panics() {
+        let (env, s0, s1, _s2, client) = setup();
+        let op_id = client.propose(&s0, &call_data(&env));
+        client.approve(&s1, &op_id);
+        client.execute_threshold_change(&op_id);
     }
 }
