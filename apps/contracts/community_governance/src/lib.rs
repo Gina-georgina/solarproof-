@@ -697,7 +697,33 @@ impl CommunityGovernance {
     ///
     /// The cap prevents a single large token holder from unilaterally deciding
     /// the outcome of any proposal.
+    ///
+    /// # Delegation (issue #888)
+    /// The effective weight is the voter's own weight plus the own weight of
+    /// every delegator currently pointing at them.  Delegators' own weights are
+    /// computed with the same base-weight rules (token balance capped, or 1).
     fn compute_vote_weight(env: &Env, voter: &Address) -> i128 {
+        let mut total = Self::base_vote_weight(env, voter);
+
+        let delegators: soroban_sdk::Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Delegators(voter.clone()))
+            .unwrap_or_else(|| soroban_sdk::Vec::new(env));
+
+        for i in 0..delegators.len() {
+            if let Some(delegator) = delegators.get(i) {
+                total += Self::base_vote_weight(env, &delegator);
+            }
+        }
+        total
+    }
+
+    /// Base (non-delegated) vote weight for a single address.
+    ///
+    /// Returns `min(token_balance, cap)` when a `TokenContract` is configured,
+    /// or `1` when no token contract has been set (backwards-compatible mode).
+    fn base_vote_weight(env: &Env, voter: &Address) -> i128 {
         let cap: i128 = env
             .storage()
             .instance()
@@ -718,6 +744,138 @@ impl CommunityGovernance {
                 // Clamp to [0, cap] — negative balances treated as 0.
                 balance.max(0).min(cap)
             }
+        }
+    }
+
+    // ── vote delegation (issue #888) ──────────────────────────────────────────
+
+    /// Delegate the caller's voting weight to `delegatee`.
+    ///
+    /// After a successful call, `delegatee`'s effective vote weight includes
+    /// the delegator's base weight.  Delegation may be changed at any time by
+    /// calling `delegate` again, and revoked with `revoke_delegation`.
+    ///
+    /// # Arguments
+    /// * `delegator` — address delegating its weight (must authorise).
+    /// * `delegatee` — address receiving the delegated weight.
+    ///
+    /// # Authorization
+    /// Requires `delegator` authorisation.
+    ///
+    /// # Panics
+    /// * `"cannot delegate to self"` if `delegator == delegatee`.
+    /// * `"delegation cycle"` if following the delegation chain from
+    ///   `delegatee` reaches `delegator`.
+    ///
+    /// # Events
+    /// Emits `(topic: "delegate", data: (delegator, delegatee))`.
+    pub fn delegate(env: Env, delegator: Address, delegatee: Address) {
+        delegator.require_auth();
+        assert!(delegator != delegatee, "cannot delegate to self");
+
+        // Walk the chain starting at `delegatee`; if we reach `delegator` a
+        // cycle would be created.  The chain is finite because each address
+        // has at most one outgoing delegation.
+        let mut cursor = delegatee.clone();
+        loop {
+            if cursor == delegator {
+                panic!("delegation cycle");
+            }
+            match env
+                .storage()
+                .instance()
+                .get::<_, Address>(&DataKey::Delegate(cursor.clone()))
+            {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+
+        // Remove any previous delegation from this delegator.
+        if let Some(old_delegatee) = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::Delegate(delegator.clone()))
+        {
+            Self::remove_delegator(&env, &old_delegatee, &delegator);
+        }
+
+        // Record the new delegation.
+        env.storage()
+            .instance()
+            .set(&DataKey::Delegate(delegator.clone()), &delegatee);
+        let mut list: soroban_sdk::Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Delegators(delegatee.clone()))
+            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+        list.push_back(delegator.clone());
+        env.storage()
+            .instance()
+            .set(&DataKey::Delegators(delegatee.clone()), &list);
+
+        env.events()
+            .publish((symbol_short!("delegate"),), (delegator, delegatee));
+    }
+
+    /// Revoke the caller's current delegation, if any.
+    ///
+    /// After revocation the delegator's weight is no longer counted towards
+    /// any delegatee.  Calling this when no delegation exists is a no-op.
+    ///
+    /// # Authorization
+    /// Requires `delegator` authorisation.
+    ///
+    /// # Events
+    /// Emits `(topic: "revoke", data: delegator)` when a delegation existed.
+    pub fn revoke_delegation(env: Env, delegator: Address) {
+        delegator.require_auth();
+        if let Some(old_delegatee) = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::Delegate(delegator.clone()))
+        {
+            Self::remove_delegator(&env, &old_delegatee, &delegator);
+            env.storage()
+                .instance()
+                .remove(&DataKey::Delegate(delegator.clone()));
+            env.events()
+                .publish((symbol_short!("revoke"),), delegator);
+        }
+    }
+
+    /// Returns the address `delegator` currently delegates to, if any.
+    pub fn get_delegate(env: Env, delegator: Address) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Delegate(delegator))
+    }
+
+    /// Returns the list of addresses currently delegating to `delegatee`.
+    pub fn get_delegators(env: Env, delegatee: Address) -> soroban_sdk::Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Delegators(delegatee))
+            .unwrap_or_else(|| soroban_sdk::Vec::new(&env))
+    }
+
+    /// Remove `delegator` from `delegatee`'s delegator list, if present.
+    fn remove_delegator(env: &Env, delegatee: &Address, delegator: &Address) {
+        let key = DataKey::Delegators(delegatee.clone());
+        if let Some(list) = env
+            .storage()
+            .instance()
+            .get::<_, soroban_sdk::Vec<Address>>(&key)
+        {
+            let mut filtered: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(env);
+            for i in 0..list.len() {
+                if let Some(addr) = list.get(i) {
+                    if &addr != delegator {
+                        filtered.push_back(addr);
+                    }
+                }
+            }
+            env.storage().instance().set(&key, &filtered);
         }
     }
 

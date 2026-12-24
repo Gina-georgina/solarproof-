@@ -71,6 +71,10 @@ pub enum DataKey {
     AllowanceExpiry(Address, Address),
     /// Retired: address -> bool
     Retired(Address),
+    /// Pending upgrade: wasm hash proposed by the admin.
+    PendingUpgradeHash,
+    /// Ledger timestamp at which the pending upgrade was proposed.
+    PendingUpgradeAt,
 }
 
 #[contract]
@@ -540,6 +544,145 @@ impl EnergyToken {
             .instance()
             .get(&DataKey::Paused)
             .unwrap_or(false)
+    }
+
+    // ── Upgrade path (admin-gated, timelocked) ───────────────────────────────
+
+    /// Propose a contract upgrade to `new_wasm_hash`. Admin-only.
+    ///
+    /// The proposal becomes executable once [`UPGRADE_TIMELOCK_SECS`] (24 h)
+    /// have elapsed since the proposal timestamp. Proposing again replaces any
+    /// previously pending proposal and restarts the timelock.
+    ///
+    /// # Arguments
+    /// * `new_wasm_hash` — hash of the new contract WASM already uploaded to the ledger.
+    ///
+    /// # Authorization
+    /// Requires `admin` authorisation.
+    ///
+    /// # Panics
+    /// * `"not initialized"` if the contract has not been initialised.
+    ///
+    /// # Events
+    /// Emits `(topic: "upg_prop", data: (new_wasm_hash, executable_at))`.
+    pub fn propose_upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        admin.require_auth();
+
+        let now = env.ledger().timestamp();
+        let executable_at = now.saturating_add(UPGRADE_TIMELOCK_SECS);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingUpgradeHash, &new_wasm_hash);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingUpgradeAt, &now);
+        env.events().publish(
+            (symbol_short!("upg_prop"),),
+            (new_wasm_hash, executable_at),
+        );
+    }
+
+    /// Cancel a pending upgrade proposal. Admin-only.
+    ///
+    /// # Authorization
+    /// Requires `admin` authorisation.
+    ///
+    /// # Panics
+    /// * `"not initialized"` if the contract has not been initialised.
+    /// * `"no pending upgrade"` if there is no pending proposal.
+    ///
+    /// # Events
+    /// Emits `(topic: "upg_cncl", data: admin)`.
+    pub fn cancel_upgrade(env: Env) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        admin.require_auth();
+        assert!(
+            env.storage().instance().has(&DataKey::PendingUpgradeHash),
+            "no pending upgrade"
+        );
+        env.storage().instance().remove(&DataKey::PendingUpgradeHash);
+        env.storage().instance().remove(&DataKey::PendingUpgradeAt);
+        env.events().publish((symbol_short!("upg_cncl"),), admin);
+    }
+
+    /// Execute a previously proposed contract upgrade. Admin-only.
+    ///
+    /// The `new_wasm_hash` must match the pending proposal and at least
+    /// [`UPGRADE_TIMELOCK_SECS`] (24 h) must have elapsed since it was proposed.
+    ///
+    /// # Arguments
+    /// * `new_wasm_hash` — hash of the new contract WASM; must equal the pending proposal.
+    ///
+    /// # Authorization
+    /// Requires `admin` authorisation.
+    ///
+    /// # Panics
+    /// * `"not initialized"` if the contract has not been initialised.
+    /// * `"no pending upgrade"` if no upgrade has been proposed.
+    /// * `"upgrade hash mismatch"` if `new_wasm_hash` differs from the pending proposal.
+    /// * `"upgrade timelock not elapsed"` if fewer than 24 h have passed since the proposal.
+    ///
+    /// # Events
+    /// Emits `(topic: "upgraded", data: new_wasm_hash)`.
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        admin.require_auth();
+
+        let pending_hash: BytesN<32> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgradeHash)
+            .expect("no pending upgrade");
+        assert!(pending_hash == new_wasm_hash, "upgrade hash mismatch");
+
+        let proposed_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgradeAt)
+            .expect("no pending upgrade");
+        let now = env.ledger().timestamp();
+        assert!(
+            now >= proposed_at.saturating_add(UPGRADE_TIMELOCK_SECS),
+            "upgrade timelock not elapsed"
+        );
+
+        env.storage().instance().remove(&DataKey::PendingUpgradeHash);
+        env.storage().instance().remove(&DataKey::PendingUpgradeAt);
+
+        env.events()
+            .publish((symbol_short!("upgraded"),), new_wasm_hash.clone());
+        env.deployer().update_current_contract_wasm(new_wasm_hash);
+    }
+
+    /// Returns the pending upgrade hash and the timestamp at which it was
+    /// proposed, or `None` if no upgrade is pending.
+    #[must_use]
+    pub fn pending_upgrade(env: Env) -> Option<(BytesN<32>, u64)> {
+        let hash: Option<BytesN<32>> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgradeHash);
+        let proposed_at: Option<u64> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgradeAt);
+        match (hash, proposed_at) {
+            (Some(h), Some(t)) => Some((h, t)),
+            _ => None,
+        }
     }
 
     /// Returns the admin address.
