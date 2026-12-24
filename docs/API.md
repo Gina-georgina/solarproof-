@@ -1961,6 +1961,58 @@ Liveness check. Identical to `GET /api/health`.
 
 ---
 
+## Admin endpoints
+
+### GET /api/admin/operators
+
+List platform operators with cursor-based pagination (issue #882). Results are ordered by `created_at` descending and backed by a database index on `cooperatives.created_at`.
+
+**Auth:** Admin session required.
+
+**Query parameters**
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `limit` | `integer` | `20` | Page size (max 100) |
+| `cursor` | `string` | — | Opaque cursor from the previous page's `next_cursor` |
+
+**Example request**
+
+```http
+GET /api/admin/operators?limit=20
+```
+
+**200 response body**
+
+```json
+{
+  "data": [
+    {
+      "id": "coop-uuid",
+      "name": "Sunshine Coop",
+      "account_type": "cooperative",
+      "suspended": false,
+      "created_at": "2026-04-23T10:00:00.000Z"
+    }
+  ],
+  "next_cursor": "2026-04-22T08:00:00.000Z",
+  "total": 142
+}
+```
+
+`next_cursor` is `null` when there are no further pages. Pass it back as the `cursor` query parameter to fetch the next page. `total` is the total number of operators matching the query, independent of pagination.
+
+**Responses**
+
+| Status | Meaning |
+|---|---|
+| `200 OK` | Operator page |
+| `400 Bad Request` | Invalid query params (`{ "error": string }`) |
+| `401 Unauthorized` | Missing or invalid admin session |
+| `500 Internal Server Error` | Database error |
+
+---
+
 ## Postman / Insomnia collection
 
 A collection is available at [`docs/solarproof-api-v1.postman_collection.json`](./solarproof-api-v1.postman_collection.json) and can be imported directly into Postman or Insomnia. Set the `baseUrl` collection variable to your target environment (`https://solarproof.vercel.app` for production, `http://localhost:3000` for local).

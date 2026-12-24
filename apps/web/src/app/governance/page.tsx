@@ -480,6 +480,7 @@ function Field({
 
 export default function GovernancePage() {
   const { connected } = useWallet()
+  const t = useTranslations('emptyStates.governance')
   const qc = useQueryClient()
   const router = useRouter()
   const pathname = usePathname()
@@ -687,8 +688,11 @@ export default function GovernancePage() {
         </section>
       )}
 
-      {!isLoading && !error && active.length === 0 && closed.length === 0 && (
+      {!isLoading && !error && total === 0 && active.length === 0 && closed.length === 0 && (
         <GovernanceEmptyState
+          heading={t('heading')}
+          description={t('description')}
+          ctaLabel={t('cta')}
           onCreateProposal={() => {
             setShowForm(true)
             if (typeof document !== 'undefined') {

@@ -2211,6 +2211,51 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /api/admin/operators:
+    get:
+      operationId: listAdminOperators
+      tags: [admin]
+      summary: List operators (cursor-based pagination)
+      description: |
+        Returns operators ordered by `created_at` (descending), paginated with
+        an opaque cursor. Requires an admin JWT.
+
+        Pass `cursor` (the `next_cursor` from the previous response) to fetch
+        the next page. `next_cursor` is `null` when there are no more pages.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - name: cursor
+          in: query
+          description: |
+            Opaque cursor from `next_cursor` in a previous response.
+            Encodes the `created_at` timestamp of the last-seen row.
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Paginated list of operators
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminOperatorListResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not an admin
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Forbidden
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /api/health:
     get:
       operationId: healthCheck

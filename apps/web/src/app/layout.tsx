@@ -77,6 +77,14 @@ export const metadata: Metadata = {
   },
 }
 
+// #880 Pre-paint theme bootstrap. Runs synchronously in <head> before the
+// first paint so the correct theme class is applied without a flash of the
+// wrong theme. Reads the persisted preference from localStorage under
+// `solarproof:theme` (values: 'light' | 'dark' | 'system'). Inline and
+// nonce-protected, so no third-party asset or SRI hash is involved.
+const THEME_STORAGE_KEY = 'solarproof:theme'
+const themeBootstrapScript = `(function(){try{var k=${JSON.stringify(THEME_STORAGE_KEY)};var s=localStorage.getItem(k);var t=(s==='light'||s==='dark'||s==='system')?s:'system';var d=t==='dark'||(t==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);var r=document.documentElement;r.classList.toggle('dark',d);r.style.colorScheme=d?'dark':'light';}catch(e){}})();`
+
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
   const locale = await getLocale()
   const messages = await getMessages()
@@ -92,6 +100,8 @@ export default async function RootLayout({ children }: { children: React.ReactNo
             __html: `window.__solarproof_nonce__ = ${JSON.stringify(nonce ?? '')};`,
           }}
         />
+        {/* Theme bootstrap — must stay blocking and before any styled content. */}
+        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: themeBootstrapScript }} />
       </head>
       <body className={inter.className}>
         <a

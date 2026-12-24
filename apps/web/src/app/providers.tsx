@@ -16,7 +16,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
         defaultTheme="system"
         enableSystem
         disableTransitionOnChange
-        storageKey="solarproof-theme"
+        storageKey="solarproof:theme"
       >
         <NetworkStatusProvider>
           <ToastProvider>

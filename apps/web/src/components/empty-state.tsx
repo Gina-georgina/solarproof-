@@ -12,9 +12,9 @@ export interface EmptyStateCta {
 export interface EmptyStateProps {
   /** Illustration node. Decorative SVGs should be marked aria-hidden. */
   illustration: ReactNode;
-  /** Short, human-readable title. */
+  /** Short, human-readable title (already localized). */
   title: string;
-  /** One-sentence explanation of why the view is empty. */
+  /** One-sentence explanation of why the view is empty (already localized). */
   description: string;
   /** Primary call-to-action. */
   cta: EmptyStateCta;
@@ -23,6 +23,22 @@ export interface EmptyStateProps {
   /** Optional additional class names. */
   className?: string;
 }
+
+/**
+ * Localized copy for an empty state. Callers resolve translation keys (e.g. via
+ * `useTranslations`) and pass the resulting strings in, so the component itself
+ * stays locale-agnostic.
+ */
+export interface EmptyStateCopy {
+  title: string;
+  description: string;
+  ctaLabel: string;
+}
+
+export type EmptyStateWrapperProps = Partial<Omit<EmptyStateProps, 'illustration'>> & {
+  /** Optional localized copy overriding the built-in defaults. */
+  copy?: Partial<EmptyStateCopy>;
+};
 
 const baseButtonClasses =
   'inline-flex items-center justify-center rounded-md bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2';
@@ -198,37 +214,51 @@ export function DashboardEmptyState({ onGetStarted, ...props }: DashboardEmptySt
   );
 }
 
-export function CertificatesEmptyState(props?: Partial<Omit<EmptyStateProps, 'illustration'>>) {
+export function CertificatesEmptyState({ copy, cta, ...props }: EmptyStateWrapperProps = {}) {
   return (
     <EmptyState
       illustration={<CertificatesIllustration />}
-      title="No certificates yet"
-      description="Energy certificates you issue or receive will be listed here once they are created."
-      cta={{ label: 'Issue your first certificate', href: '/certificates/new' }}
+      title={copy?.title ?? 'No certificates yet'}
+      description={
+        copy?.description ??
+        'Energy certificates you issue or receive will be listed here once they are created.'
+      }
+      cta={cta ?? { label: copy?.ctaLabel ?? 'Register a meter', href: '/meters/register' }}
       {...props}
     />
   );
 }
 
-export function MetersEmptyState(props?: Partial<Omit<EmptyStateProps, 'illustration'>>) {
+export function MetersEmptyState({ copy, cta, ...props }: EmptyStateWrapperProps = {}) {
   return (
     <EmptyState
       illustration={<MetersIllustration />}
-      title="No meters registered"
-      description="Register a meter to begin collecting readings and tracking your energy production."
-      cta={{ label: 'Register your first meter', href: '/meters/register' }}
+      title={copy?.title ?? 'No meters registered'}
+      description={
+        copy?.description ??
+        'Register a meter to begin collecting readings and tracking your energy production.'
+      }
+      cta={
+        cta ?? {
+          label: copy?.ctaLabel ?? 'Read the hardware integration guide',
+          href: HARDWARE_INTEGRATION_GUIDE_HREF,
+        }
+      }
       {...props}
     />
   );
 }
 
-export function GovernanceEmptyState(props?: Partial<Omit<EmptyStateProps, 'illustration'>>) {
+export function GovernanceEmptyState({ copy, cta, ...props }: EmptyStateWrapperProps = {}) {
   return (
     <EmptyState
       illustration={<GovernanceIllustration />}
-      title="No proposals yet"
-      description="Governance proposals from your community will appear here once they are created."
-      cta={{ label: 'Create your first proposal', href: '/governance/new' }}
+      title={copy?.title ?? 'No proposals yet'}
+      description={
+        copy?.description ??
+        'Governance proposals from your community will appear here once they are created.'
+      }
+      cta={cta ?? { label: copy?.ctaLabel ?? 'Create proposal', href: '/governance/new' }}
       {...props}
     />
   );
