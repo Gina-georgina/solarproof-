@@ -105,6 +105,24 @@ function mockLookupTo(address: string) {
   mockDnsLookup.mockResolvedValue({ address, family: address.includes(':') ? 6 : 4 })
 }
 
+// Normalize volatile fields (ids, secrets, timestamps) so response-shape
+// snapshots stay stable across runs.
+function normalizeResponseBody(body: unknown): unknown {
+  if (Array.isArray(body)) return body.map(normalizeResponseBody)
+  if (body && typeof body === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
+      if (/(^id$|_id$|secret|token|created_at|updated_at|timestamp)/i.test(key)) {
+        out[key] = typeof value === 'string' ? '<normalized>' : value
+      } else {
+        out[key] = normalizeResponseBody(value)
+      }
+    }
+    return out
+  }
+  return body
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 describe('POST /api/webhooks — signature verification (issue #29)', () => {
@@ -129,6 +147,8 @@ describe('POST /api/webhooks — signature verification (issue #29)', () => {
     const req = buildRequest(body, sig)
     const res = await POST(req)
     expect(res.status).toBe(201)
+    const json = await res.json()
+    expect(normalizeResponseBody(json)).toMatchInlineSnapshot()
   })
 
   it('returns 401 when the signature header is missing', async () => {
@@ -138,6 +158,7 @@ describe('POST /api/webhooks — signature verification (issue #29)', () => {
     expect(res.status).toBe(401)
     const json = await res.json()
     expect(json.error).toMatch(/signature/i)
+    expect(normalizeResponseBody(json)).toMatchInlineSnapshot()
   })
 
   it('returns 401 when the signature is wrong', async () => {
@@ -147,6 +168,7 @@ describe('POST /api/webhooks — signature verification (issue #29)', () => {
     expect(res.status).toBe(401)
     const json = await res.json()
     expect(json.error).toMatch(/signature/i)
+    expect(normalizeResponseBody(json)).toMatchInlineSnapshot()
   })
 
   it('skips verification when WEBHOOK_SECRET is not set', async () => {
@@ -154,6 +176,8 @@ describe('POST /api/webhooks — signature verification (issue #29)', () => {
     const req = buildRequest(makeBody()) // no sig header — should be fine
     const res = await POST(req)
     expect(res.status).toBe(201)
+    const json = await res.json()
+    expect(normalizeResponseBody(json)).toMatchInlineSnapshot()
   })
 })
 
@@ -229,6 +253,7 @@ describe('POST /api/webhooks — SSRF protection (issue #767)', () => {
     expect(res.status).toBe(400)
     const json = await res.json()
     expect(json.error).toMatch(/url|blocked|private|not allowed/i)
+    expect(normalizeResponseBody(json)).toMatchInlineSnapshot()
   })
 })
 

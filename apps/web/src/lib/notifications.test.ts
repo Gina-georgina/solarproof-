@@ -9,6 +9,12 @@ import {
   type NotificationChannel,
   type NotificationRecord,
 } from './notifications';
+import {
+  renderEmailTemplate,
+  SUPPORTED_LOCALES,
+  type EmailTemplateName,
+  type EmailLocale,
+} from './email-templates';
 
 const makeEvent = (overrides: Partial<NotificationEvent> = {}): NotificationEvent => ({
   id: 'evt-1',
@@ -296,5 +302,120 @@ describe('NotificationService', () => {
       service.clearHistory();
       expect(service.getHistory()).toEqual([]);
     });
+  });
+});
+
+describe('Email templates (multi-language)', () => {
+  const baseContext = {
+    certificateName: 'example.com',
+    operatorName: 'Acme Coop',
+    unsubscribeUrl: 'https://app.example.com/unsubscribe?token=abc',
+  };
+
+  const templates: Array<{
+    name: EmailTemplateName;
+    marketing: boolean;
+    subject: Record<EmailLocale, string>;
+    body: Record<EmailLocale, string>;
+  }> = [
+    {
+      name: 'lockout',
+      marketing: false,
+      subject: {
+        en: 'Account locked',
+        fr: 'Compte verrouillé',
+      },
+      body: {
+        en: 'Your account has been locked',
+        fr: 'Votre compte a été verrouillé',
+      },
+    },
+    {
+      name: 'certificate-issued',
+      marketing: false,
+      subject: {
+        en: 'Certificate issued',
+        fr: 'Certificat émis',
+      },
+      body: {
+        en: 'has been issued',
+        fr: 'a été émis',
+      },
+    },
+    {
+      name: 'certificate-retirement',
+      marketing: true,
+      subject: {
+        en: 'Certificate retirement',
+        fr: 'Retrait de certificat',
+      },
+      body: {
+        en: 'is scheduled for retirement',
+        fr: 'est programmé pour retrait',
+      },
+    },
+  ];
+
+  it('supports at least English and French locales', () => {
+    expect(SUPPORTED_LOCALES).toEqual(expect.arrayContaining(['en', 'fr']));
+  });
+
+  describe.each(templates)('$name template', ({ name, marketing, subject, body }) => {
+    it.each(['en', 'fr'] as EmailLocale[])(
+      'renders in %s locale with localized subject and body',
+      (locale) => {
+        const rendered = renderEmailTemplate(name, locale, baseContext);
+
+        expect(rendered.locale).toBe(locale);
+        expect(rendered.subject).toContain(subject[locale]);
+        expect(rendered.html).toContain(body[locale]);
+        expect(rendered.text).toContain(body[locale]);
+        expect(rendered.html).toContain(baseContext.certificateName);
+      },
+    );
+
+    it('produces different content per locale', () => {
+      const en = renderEmailTemplate(name, 'en', baseContext);
+      const fr = renderEmailTemplate(name, 'fr', baseContext);
+
+      expect(en.subject).not.toBe(fr.subject);
+      expect(en.html).not.toBe(fr.html);
+    });
+
+    it('falls back to English for unsupported locales', () => {
+      const fallback = renderEmailTemplate(name, 'de' as EmailLocale, baseContext);
+      const en = renderEmailTemplate(name, 'en', baseContext);
+
+      expect(fallback.locale).toBe('en');
+      expect(fallback.subject).toBe(en.subject);
+    });
+
+    if (marketing) {
+      it.each(['en', 'fr'] as EmailLocale[])(
+        'includes an unsubscribe link in %s marketing emails',
+        (locale) => {
+          const rendered = renderEmailTemplate(name, locale, baseContext);
+
+          expect(rendered.html).toContain(baseContext.unsubscribeUrl);
+          expect(rendered.text).toContain(baseContext.unsubscribeUrl);
+        },
+      );
+    } else {
+      it('does not include an unsubscribe link in transactional emails', () => {
+        const rendered = renderEmailTemplate(name, 'en', baseContext);
+
+        expect(rendered.html).not.toContain(baseContext.unsubscribeUrl);
+      });
+    }
+  });
+
+  it('resolves the locale from cooperative.preferred_locale', () => {
+    const rendered = renderEmailTemplate('certificate-issued', 'fr', {
+      ...baseContext,
+      preferredLocale: 'fr',
+    });
+
+    expect(rendered.locale).toBe('fr');
+    expect(rendered.subject).toContain('Certificat émis');
   });
 });

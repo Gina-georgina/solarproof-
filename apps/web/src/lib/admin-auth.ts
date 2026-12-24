@@ -135,25 +135,42 @@ export function isIpAllowed(ip: string | null, allowlist: string[]): boolean {
   return allowlist.some((cidr) => ipMatchesCidr(ip, cidr))
 }
 
-/** Validate the admin bearer token and IP allowlist. Returns error response on failure. */
-export function requireAdmin(req: NextRequest): NextResponse | null {
+export type AdminAuthResult =
+  | { ok: true; error: null }
+  | { ok: false; error: NextResponse }
+
+/**
+ * Validate the admin bearer token and IP allowlist.
+ * Returns a typed result so route handlers can either early-return the error
+ * response or proceed when `ok` is true.
+ */
+export function checkAdmin(req: NextRequest): AdminAuthResult {
   const secret = env.ADMIN_SECRET
   if (!secret) {
-    return NextResponse.json({ error: 'Admin interface not configured' }, { status: 503 })
+    return {
+      ok: false,
+      error: NextResponse.json({ error: 'Admin interface not configured' }, { status: 503 }),
+    }
   }
 
   const allowlist = parseAllowlist(env.ADMIN_IP_ALLOWLIST)
   if (allowlist.length > 0) {
     const ip = getClientIp(req)
     if (!isIpAllowed(ip, allowlist)) {
-      return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+      return { ok: false, error: NextResponse.json({ error: 'Forbidden' }, { status: 403 }) }
     }
   }
 
   const auth = req.headers.get('authorization') ?? ''
   const token = auth.startsWith('Bearer ') ? auth.slice(7) : null
   if (!token || token !== secret) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+    return { ok: false, error: NextResponse.json({ error: 'Unauthorized' }, { status: 401 }) }
   }
-  return null
+  return { ok: true, error: null }
+}
+
+/** Validate the admin bearer token and IP allowlist. Returns error response on failure. */
+export function requireAdmin(req: NextRequest): NextResponse | null {
+  const result = checkAdmin(req)
+  return result.ok ? null : result.error
 }

@@ -1,4 +1,4 @@
-# Contract Account Rotation — Minter & Admin
+# Contract Account Rotation — Minter, Admin & API Signer
 
 This document describes how to safely rotate the `admin` and `minter` accounts for SolarProof's Soroban smart contracts.
 
@@ -64,6 +64,18 @@ Same pattern as above — both contracts store admin in instance storage with no
 
 ---
 
+## Rotate the `api_signer` (`audit_registry`)
+
+`audit_registry` authorizes anchors via a dedicated `api_signer` address that is separate from `admin`. Unlike the admin key, the `api_signer` **can** be rotated in-contract with `set_api_signer(new_signer: Address)`, which is gated by `admin.require_auth()`.
+
+After rotation, any anchor signed by the previous key is rejected with `ContractError::UnauthorisedSigner`, so an attacker who replays a leaked old key cannot write audit records.
+
+For the full step-by-step procedure (pre-rotation checklist, invoking `set_api_signer`, verifying old-key rejection, replay-attack protections, post-rotation checklist, and emergency revocation), see the runbook:
+
+- [`docs/runbooks/account-key-rotation.md`](runbooks/account-key-rotation.md)
+
+---
+
 ## Multi-sig / hardware wallet recommendation
 
 For mainnet deployments, manage admin keys using Stellar multi-sig:
@@ -105,3 +117,4 @@ curl "https://horizon-testnet.stellar.org/accounts/$MINTER_ADDRESS/transactions?
 - [ ] Old key revoked / securely deleted
 - [ ] Rotation event logged in your team's incident tracker
 - [ ] New key stored in a secrets manager (e.g., AWS Secrets Manager, Vault)
+- [ ] For `audit_registry`: `api_signer` rotated via `set_api_signer` and old-key anchors confirmed rejected with `UnauthorisedSigner` (see [`docs/runbooks/account-key-rotation.md`](runbooks/account-key-rotation.md))

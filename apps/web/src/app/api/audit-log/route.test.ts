@@ -6,6 +6,7 @@ vi.mock('@/lib/supabase', () => ({
 
 import { createServiceClient } from '@/lib/supabase'
 import { GET } from '@/app/api/audit-log/route'
+import { normalizeForSnapshot } from '@/test-utils/snapshot'
 
 function makeRequest(params: Record<string, string> = {}) {
   const searchParams = new URLSearchParams(params)
@@ -42,6 +43,7 @@ describe('GET /api/audit-log', () => {
     const text = await res.text()
     expect(text).toContain('id,operator_id,action,resource_id,ip_address,metadata,created_at')
     expect(res.headers.get('Content-Type')).toContain('text/csv')
+    expect(normalizeForSnapshot(text)).toMatchInlineSnapshot()
   })
 
   it('includes Content-Disposition header with filename', async () => {
@@ -68,6 +70,7 @@ describe('GET /api/audit-log', () => {
     expect(text).toContain('log-1')
     expect(text).toContain('mint')
     expect(text).toContain('cert-abc')
+    expect(normalizeForSnapshot(text)).toMatchInlineSnapshot()
   })
 
   it('applies operator_id filter when provided', async () => {
@@ -91,5 +94,6 @@ describe('GET /api/audit-log', () => {
     expect(res.status).toBe(500)
     const body = await res.json()
     expect(body.error).toBe('connection error')
+    expect(normalizeForSnapshot(body)).toMatchInlineSnapshot()
   })
 })

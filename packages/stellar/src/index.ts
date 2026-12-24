@@ -165,3 +165,20 @@ export function stellarExplorerUrl(
   const path = type === 'tx' ? 'tx' : 'contract'
   return `https://stellar.expert/explorer/${net}/${path}/${id}`
 }
+
+// Generated ABI types (produced by scripts/gen-types.mjs from the contract
+// ABI JSON files committed under packages/stellar/src/abis/).
+export * from './abis/generated'
+
+/**
+ * ABI versions keyed by contract name, mirroring the `version` field of each
+ * contract's Cargo.toml. Consumers can compare these against the ABI JSON
+ * files to detect stale generated types.
+ */
+export const ABI_VERSIONS = {
+  energy_token: '0.1.0',
+  audit_registry: '0.1.0',
+  community_governance: '0.1.0',
+} as const
+
+export type ContractName = keyof typeof ABI_VERSIONS

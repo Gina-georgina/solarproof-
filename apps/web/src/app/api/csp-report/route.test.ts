@@ -22,6 +22,11 @@ describe('POST /api/csp-report', () => {
     } as unknown as Parameters<typeof POST>[0]
     const res = await POST(req)
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot(`
+      {
+        "error": "Invalid CSP report payload",
+      }
+    `)
   })
 
   it('returns 204 for a valid csp-report payload and forwards to Sentry', async () => {

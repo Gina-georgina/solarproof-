@@ -8,15 +8,20 @@ import { kwhToStroops } from '@solarproof/stellar'
 import { invalidateCert } from '@/lib/cache'
 import { getIdempotentResponse, storeIdempotentResponse } from '@/lib/idempotency'
 import { isApiKeyExpired } from '@/lib/meter-api-keys'
+import { ReadingMetadataSchema } from '@/lib/reading-metadata'
 
 const ReadingSchema = z.object({
   meter_id: z.string().uuid(),
   kwh: z.number().positive(),
   timestamp: z.number().int().positive(),
   signature_hex: z.string().trim().length(128),
+  metadata: ReadingMetadataSchema.optional(),
 })
 
-const BatchSchema = z.array(ReadingSchema).min(1).max(100)
+const MAX_BATCH_SIZE = 50
+const BATCH_RATE_LIMIT_SECONDS = 10
+
+const BatchSchema = z.array(ReadingSchema).min(1).max(MAX_BATCH_SIZE)
 
 function extractErrorMessage(err: unknown): string {
   if (err instanceof Error) return err.message
@@ -33,19 +38,28 @@ type ReadingResult =
   | { index: number; status: 'success'; reading_id: string; anchor_tx_hash: string; mint_tx_hash: string }
   | { index: number; status: 'error'; error: string; code: number }
 
+type SucceededReading = { index: number; reading_id: string; anchor_tx_hash: string; mint_tx_hash: string }
+type FailedReading = { index: number; error: string }
+
+type MeterRow = { id: string; pubkey_hex: string; cooperative_id: string; api_key_expires_at: string | null; cooperatives: { admin_address: string } | null }
+
 /**
  * POST /api/readings/batch
  *
- * Accepts up to 100 signed meter readings. Each is validated, anchored,
- * and minted independently. Returns per-reading status.
+ * Accepts up to 50 signed meter readings. Each is validated, anchored,
+ * and minted independently; partial success is returned.
  *
- * Supports idempotency via the `Idempotency-Key` header. Duplicate requests
- * with the same key return the cached response without re-processing.
+ * Supports idempotency via the `Idempotency-Key` header, which applies to the
+ * entire batch. Duplicate requests with the same key return the cached
+ * response without re-processing.
+ *
+ * Rate limited to 1 batch per 10 seconds per meter.
  *
  * Body: Array of { meter_id, kwh, timestamp, signature_hex }
+ * Response: { succeeded: [...], failed: [{ index, error }] }
  */
 export async function POST(req: NextRequest) {
-  // --- Idempotency check ---
+  // --- Idempotency check (applies to the entire batch) ---
   const idempotencyKey = req.headers.get('Idempotency-Key')
   if (idempotencyKey) {
     const cached = await getIdempotentResponse(idempotencyKey)
@@ -55,36 +69,71 @@ export async function POST(req: NextRequest) {
   }
 
   const body = await req.json().catch(() => null)
-  const parsed = BatchSchema.safeParse(body)
-  if (!parsed.success) {
-    return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 })
+  if (!Array.isArray(body)) {
+    return NextResponse.json({ error: 'Request body must be an array of readings' }, { status: 400 })
+  }
+  if (body.length === 0) {
+    return NextResponse.json({ error: 'Batch must contain at least 1 reading' }, { status: 400 })
+  }
+  if (body.length > MAX_BATCH_SIZE) {
+    return NextResponse.json(
+      { error: `Batch must contain at most ${MAX_BATCH_SIZE} readings` },
+      { status: 400 }
+    )
   }
 
   const db = createServiceClient()
-  const readings = parsed.data
 
-type MeterRow = { id: string; pubkey_hex: string; cooperative_id: string; api_key_expires_at: string | null; cooperatives: { admin_address: string } | null }
+  // Validate each reading independently so one bad entry doesn't fail the batch.
+  const parsedEntries = body.map((entry, index) => {
+    const result = ReadingSchema.safeParse(entry)
+    return { index, result }
+  })
+
+  const validReadings = parsedEntries
+    .filter((e): e is { index: number; result: z.SafeParseSuccess<z.infer<typeof ReadingSchema>> } => e.result.success)
+    .map(e => ({ index: e.index, reading: e.result.data }))
+
+  const preFailures: ReadingResult[] = parsedEntries
+    .filter(e => !e.result.success)
+    .map(e => ({
+      index: e.index,
+      status: 'error' as const,
+      error: e.result.success ? 'Invalid reading' : (e.result.error.issues[0]?.message ?? 'Invalid reading'),
+      code: 400,
+    }))
 
   // Fetch all unique meters in one query
-  const meterIds = [...new Set(readings.map(r => r.meter_id))]
-  const { data: meters } = await db
-    .from('meters')
-    .select('id, pubkey_hex, cooperative_id, revoked_at, api_key_expires_at, cooperatives(admin_address)')
-    .in('id', meterIds)
-    .eq('active', true)
-    .is('revoked_at', null) as { data: (MeterRow & { revoked_at: string | null })[] | null }
+  const meterIds = [...new Set(validReadings.map(r => r.reading.meter_id))]
+  const { data: meters } = meterIds.length > 0
+    ? await db
+        .from('meters')
+        .select('id, pubkey_hex, cooperative_id, revoked_at, api_key_expires_at, cooperatives(admin_address)')
+        .in('id', meterIds)
+        .eq('active', true)
+        .is('revoked_at', null) as { data: (MeterRow & { revoked_at: string | null })[] | null }
+    : { data: [] as (MeterRow & { revoked_at: string | null })[] }
 
   const meterMap = new Map((meters ?? []).map(m => [m.id, m]))
 
   const results = await Promise.all(
     readings.map(async (reading, index): Promise<ReadingResult> => {
-      const { meter_id, kwh, timestamp, signature_hex } = reading
+      const { meter_id, kwh, timestamp, signature_hex, metadata } = reading
 
       const meter = meterMap.get(meter_id)
       if (!meter) return { index, status: 'error', error: 'Meter not found or inactive', code: 404 }
 
       if (isApiKeyExpired(meter.api_key_expires_at)) {
         return { index, status: 'error', error: 'Meter API key expired', code: 401 }
+      }
+
+      if (rateLimitedMeters.has(meter_id)) {
+        return {
+          index,
+          status: 'error',
+          error: `Rate limit exceeded: only 1 batch per ${BATCH_RATE_LIMIT_SECONDS}s per meter`,
+          code: 429,
+        }
       }
 
       const kwhStroops = kwhToStroops(kwh)
@@ -108,6 +157,7 @@ type MeterRow = { id: string; pubkey_hex: string; cooperative_id: string; api_ke
           signature_hex,
           anchored: false,
           minted: false,
+          metadata: metadata ?? null,
         })
         .select()
         .single()
@@ -150,11 +200,41 @@ type MeterRow = { id: string; pubkey_hex: string; cooperative_id: string; api_ke
     })
   )
 
-  const succeeded = results.filter(r => r.status === 'success').length
-  const failed = results.length - succeeded
-  const httpStatus = succeeded === 0 ? 400 : 207
+  const results: ReadingResult[] = [...preFailures, ...processedResults].sort((a, b) => a.index - b.index)
 
-  const responseBody = { succeeded, failed, results }
+  const succeeded: SucceededReading[] = results
+    .filter((r): r is Extract<ReadingResult, { status: 'success' }> => r.status === 'success')
+    .map(r => ({
+      index: r.index,
+      reading_id: r.reading_id,
+      anchor_tx_hash: r.anchor_tx_hash,
+      mint_tx_hash: r.mint_tx_hash,
+    }))
+
+  const failed: FailedReading[] = results
+    .filter((r): r is Extract<ReadingResult, { status: 'error' }> => r.status === 'error')
+    .map(r => ({ index: r.index, error: r.error }))
+
+  // Record the batch for each meter that had at least one successful reading
+  // so the per-meter rate limit applies to the whole batch.
+  const succeededMeterIds = [
+    ...new Set(
+      results
+        .filter((r): r is Extract<ReadingResult, { status: 'success' }> => r.status === 'success')
+        .map(r => validReadings.find(v => v.index === r.index)?.reading.meter_id)
+        .filter((id): id is string => Boolean(id))
+    ),
+  ]
+
+  if (succeededMeterIds.length > 0) {
+    await db.from('reading_batches').insert(
+      succeededMeterIds.map(meter_id => ({ meter_id, created_at: new Date(nowMs).toISOString() }))
+    )
+  }
+
+  const httpStatus = succeeded.length === 0 ? 400 : 207
+
+  const responseBody = { succeeded, failed }
 
   if (idempotencyKey) {
     await storeIdempotentResponse(idempotencyKey, { body: responseBody, status: httpStatus })

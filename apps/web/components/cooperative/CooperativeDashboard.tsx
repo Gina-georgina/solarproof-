@@ -29,6 +29,204 @@ interface CooperativeDashboardProps {
   role?: string;
 }
 
+interface OnboardingStep {
+  id: string;
+  title: string;
+  description: string;
+  href: string;
+  actionLabel: string;
+}
+
+interface OnboardingState {
+  completedSteps: string[];
+}
+
+const ONBOARDING_STEPS: OnboardingStep[] = [
+  {
+    id: 'register_meter',
+    title: 'Register a meter',
+    description: 'Add the first meter for your cooperative.',
+    href: '/meters/new',
+    actionLabel: 'Register meter',
+  },
+  {
+    id: 'submit_reading',
+    title: 'Submit a reading',
+    description: 'Record a meter reading to start tracking generation.',
+    href: '/readings/new',
+    actionLabel: 'Submit reading',
+  },
+  {
+    id: 'issue_certificate',
+    title: 'Issue a certificate',
+    description: 'Issue your first energy certificate.',
+    href: '/certificates/new',
+    actionLabel: 'Issue certificate',
+  },
+  {
+    id: 'invite_member',
+    title: 'Invite a member',
+    description: 'Invite cooperative members to join.',
+    href: '/members/invite',
+    actionLabel: 'Invite member',
+  },
+  {
+    id: 'retire_certificate',
+    title: 'Retire a certificate',
+    description: 'Retire a certificate to claim its environmental benefit.',
+    href: '/certificates',
+    actionLabel: 'Retire certificate',
+  },
+];
+
+function OnboardingChecklist({
+  cooperativeId,
+  completedSteps,
+  onStepComplete,
+}: {
+  cooperativeId: string;
+  completedSteps: string[];
+  onStepComplete: (stepId: string) => void;
+}) {
+  const [pendingStepId, setPendingStepId] = useState<string | null>(null);
+  const [markError, setMarkError] = useState<string | null>(null);
+
+  const completedSet = useMemo(
+    () => new Set(completedSteps),
+    [completedSteps],
+  );
+
+  const completedCount = ONBOARDING_STEPS.filter((step) =>
+    completedSet.has(step.id),
+  ).length;
+
+  if (completedCount === ONBOARDING_STEPS.length) {
+    return null;
+  }
+
+  async function markComplete(stepId: string) {
+    setPendingStepId(stepId);
+    setMarkError(null);
+    try {
+      const res = await fetch(
+        `/api/cooperatives/${cooperativeId}/onboarding`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ stepId }),
+        },
+      );
+      if (!res.ok) {
+        throw new Error('Failed to update onboarding progress');
+      }
+      onStepComplete(stepId);
+    } catch (err) {
+      setMarkError(
+        err instanceof Error ? err.message : 'Something went wrong',
+      );
+    } finally {
+      setPendingStepId(null);
+    }
+  }
+
+  const progressPct = (completedCount / ONBOARDING_STEPS.length) * 100;
+
+  return (
+    <div className="rounded-lg border border-gray-200 bg-white p-4 shadow-sm">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="text-base font-semibold text-gray-900">
+          Getting Started
+        </h2>
+        <p className="text-sm text-gray-500">
+          {completedCount} of {ONBOARDING_STEPS.length} steps completed
+        </p>
+      </div>
+
+      <div
+        className="mt-2 h-2 w-full overflow-hidden rounded-full bg-gray-200"
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={ONBOARDING_STEPS.length}
+        aria-valuenow={completedCount}
+        aria-label="Onboarding progress"
+      >
+        <div
+          className="h-full rounded-full bg-emerald-500"
+          style={{ width: `${progressPct}%` }}
+        />
+      </div>
+
+      {markError && (
+        <div
+          role="alert"
+          className="mt-3 rounded-md border border-red-300 bg-red-50 p-3 text-sm text-red-800"
+        >
+          {markError}
+        </div>
+      )}
+
+      <ul className="mt-4 space-y-3">
+        {ONBOARDING_STEPS.map((step) => {
+          const isComplete = completedSet.has(step.id);
+          const isPending = pendingStepId === step.id;
+          return (
+            <li
+              key={step.id}
+              className="flex flex-wrap items-start justify-between gap-3 rounded-md border border-gray-100 p-3"
+            >
+              <div className="flex items-start gap-3">
+                <span
+                  aria-hidden="true"
+                  className={`mt-0.5 flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-full text-xs font-semibold ${
+                    isComplete
+                      ? 'bg-emerald-500 text-white'
+                      : 'border border-gray-300 bg-white text-gray-400'
+                  }`}
+                >
+                  {isComplete ? '✓' : ''}
+                </span>
+                <div>
+                  <p
+                    className={`text-sm font-medium ${
+                      isComplete
+                        ? 'text-gray-400 line-through'
+                        : 'text-gray-900'
+                    }`}
+                  >
+                    {step.title}
+                  </p>
+                  <p className="text-xs text-gray-500">{step.description}</p>
+                  <p className="mt-1 text-xs text-gray-500">
+                    Status: {isComplete ? 'Completed' : 'Not completed'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <a
+                  href={step.href}
+                  className="rounded-md border border-gray-300 px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50"
+                >
+                  {step.actionLabel}
+                </a>
+                {!isComplete && (
+                  <button
+                    type="button"
+                    onClick={() => markComplete(step.id)}
+                    disabled={isPending}
+                    className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    {isPending ? 'Saving…' : 'Mark complete'}
+                  </button>
+                )}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 function formatNumber(value: number): string {
   return new Intl.NumberFormat().format(value);
 }
@@ -155,6 +353,9 @@ export default function CooperativeDashboard({
   const [stats, setStats] = useState<CooperativeStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [onboardingCompleted, setOnboardingCompleted] = useState<string[]>(
+    [],
+  );
 
   const isCooperativeAdmin = role === 'cooperative_admin';
 
@@ -193,12 +394,36 @@ export default function CooperativeDashboard({
       }
     }
 
+    async function loadOnboarding() {
+      try {
+        const res = await fetch(
+          `/api/cooperatives/${cooperativeId}/onboarding`,
+        );
+        if (!res.ok) {
+          return;
+        }
+        const data = (await res.json()) as OnboardingState;
+        if (!cancelled && Array.isArray(data?.completedSteps)) {
+          setOnboardingCompleted(data.completedSteps);
+        }
+      } catch {
+        // Onboarding progress is non-critical; ignore load failures.
+      }
+    }
+
     load();
+    loadOnboarding();
 
     return () => {
       cancelled = true;
     };
   }, [cooperativeId, isCooperativeAdmin]);
+
+  function handleStepComplete(stepId: string) {
+    setOnboardingCompleted((prev) =>
+      prev.includes(stepId) ? prev : [...prev, stepId],
+    );
+  }
 
   if (!isCooperativeAdmin) {
     return (
@@ -240,6 +465,12 @@ export default function CooperativeDashboard({
           Aggregate performance across all cooperative members.
         </p>
       </div>
+
+      <OnboardingChecklist
+        cooperativeId={cooperativeId}
+        completedSteps={onboardingCompleted}
+        onStepComplete={handleStepComplete}
+      />
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
         <StatCard

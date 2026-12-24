@@ -44,12 +44,15 @@ describe('GET /api/meters/:id', () => {
     expect(res.status).toBe(200)
     const json = await res.json()
     expect(json.id).toBe('meter-1')
+    expect(json).toMatchInlineSnapshot()
   })
 
   it('returns 404 when meter not found', async () => {
     mockDb({ found: false })
     const res = await GET(makeRequest(), makeParams('missing'))
     expect(res.status).toBe(404)
+    const json = await res.json()
+    expect(json).toMatchInlineSnapshot()
   })
 })
 
@@ -60,11 +63,14 @@ describe('DELETE /api/meters/:id', () => {
     expect(res.status).toBe(200)
     const json = await res.json()
     expect(json.active).toBe(false)
+    expect(json).toMatchInlineSnapshot()
   })
 
   it('returns 404 when meter not found', async () => {
     mockDb({ found: false })
     const res = await DELETE(makeRequest(), makeParams('missing'))
     expect(res.status).toBe(404)
+    const json = await res.json()
+    expect(json).toMatchInlineSnapshot()
   })
 })

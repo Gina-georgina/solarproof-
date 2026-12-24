@@ -39,6 +39,24 @@ function makeParams(id: string) {
   return { params: Promise.resolve({ id }) }
 }
 
+function normalizeVerifyBody(body: Record<string, any>) {
+  const normalize = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(normalize)
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>).map(([key, val]) => {
+          if (/tx|hash/i.test(key) && typeof val === 'string') return [key, '<hash>']
+          if (/timestamp|_at$/i.test(key) && typeof val === 'string') return [key, '<timestamp>']
+          if (key === 'id' && typeof val === 'string') return [key, '<id>']
+          return [key, normalize(val)]
+        })
+      )
+    }
+    return value
+  }
+  return normalize(body)
+}
+
 function makeDb(cert: unknown, reading: unknown) {
   const maybeSingle = vi.fn().mockResolvedValue({ data: cert })
   const single = vi.fn().mockResolvedValue({ data: reading })
@@ -60,6 +78,7 @@ describe('GET /api/verify/[id]', () => {
     vi.mocked(verifyTurnstileToken).mockResolvedValue(true)
     const res = await GET(makeRequest('not-valid', { token: VALID_TOKEN }), makeParams('not-valid'))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 404 when certificate not found', async () => {
@@ -71,6 +90,7 @@ describe('GET /api/verify/[id]', () => {
       makeParams(VALID_UUID)
     )
     expect(res.status).toBe(404)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('returns 200 with full chain for valid UUID', async () => {
@@ -106,6 +126,7 @@ describe('GET /api/verify/[id]', () => {
     expect(body.meter_proof.verified).toBe(true)
     expect(res.headers.get('Cache-Control')).toContain('max-age=60')
     expect(res.headers.get('X-Cache')).toBe('MISS')
+    expect(normalizeVerifyBody(body)).toMatchInlineSnapshot()
   })
 
   it('returns cached result on cache hit', async () => {
@@ -136,6 +157,7 @@ describe('GET /api/verify/[id]', () => {
     expect(res.status).toBe(403)
     expect(verifyTurnstileToken).not.toHaveBeenCalled()
     expect(createAnonClient).not.toHaveBeenCalled()
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('rejects request with invalid token', async () => {
@@ -147,6 +169,7 @@ describe('GET /api/verify/[id]', () => {
     expect(res.status).toBe(403)
     expect(verifyTurnstileToken).toHaveBeenCalledWith('bad-token', expect.anything())
     expect(createAnonClient).not.toHaveBeenCalled()
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('accepts request with valid token', async () => {
@@ -190,5 +213,6 @@ describe('GET /api/verify/[id]', () => {
       60_000
     )
     expect(createAnonClient).not.toHaveBeenCalled()
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 })

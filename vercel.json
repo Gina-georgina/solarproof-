@@ -21,5 +21,25 @@
       "regions": ["iad1", "fra1", "sin1"],
       "maxDuration": 30
     }
-  }
+  },
+  "headers": [
+    {
+      "source": "/api/verify/:path*",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, s-maxage=60, stale-while-revalidate=30"
+        }
+      ]
+    },
+    {
+      "source": "/api/v1/verify/:path*",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, s-maxage=60, stale-while-revalidate=30"
+        }
+      ]
+    }
+  ]
 }

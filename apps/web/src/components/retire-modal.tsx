@@ -39,7 +39,6 @@ export function RetireModal({
   const [error, setError] = useState<string | null>(null)
   const [succeeded, setSucceeded] = useState(false)
   const inputRef = useRef<HTMLTextAreaElement>(null)
-  const triggerRef = useRef<Element | null>(null)
   // Guard against double-submits (e.g. rapid Enter presses) so we never
   // start two concurrent retire transactions from the same modal.
   const inFlightRef = useRef(false)

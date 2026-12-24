@@ -1,7 +1,7 @@
 'use client'
 // .
 
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useRouter, usePathname, useSearchParams } from 'next/navigation'
 import { Vote, Plus, Clock, CheckCircle, XCircle, Minus, ChevronDown, ChevronUp, ChevronLeft, ChevronRight } from 'lucide-react'
 import { useWallet } from '@/hooks/useWallet'
@@ -9,6 +9,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { ProposalListSkeleton } from '@/components/skeleton'
 import { ErrorBoundary } from '@/components/error-boundary'
 import { GovernanceEmptyState } from '@/components/empty-states'
+import { useToast } from '@/components/toast'
 
 const PAGE_SIZES = [10, 25, 50] as const
 type PageSize = typeof PAGE_SIZES[number]
@@ -16,7 +17,7 @@ type PageSize = typeof PAGE_SIZES[number]
 // ── Types ──────────────────────────────────────────────────────────────────────
 
 type VoteChoice = 'for' | 'against' | 'abstain'
-type ProposalStatus = 'active' | 'passed' | 'rejected' | 'pending' | 'expired'
+type ProposalStatus = 'active' | 'passed' | 'rejected' | 'pending' | 'expired' | 'cancelled'
 
 interface Tally { for: number; against: number; abstain: number }
 
@@ -78,11 +79,11 @@ async function createProposal(body: {
   return res.json()
 }
 
-async function castVote(proposalId: string, choice: VoteChoice): Promise<void> {
+async function castVote(proposalId: string, choice: VoteChoice, idempotencyKey: string): Promise<void> {
   const res = await fetch(`/api/governance/${proposalId}/vote`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ choice }),
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
+    body: JSON.stringify({ choice, idempotency_key: idempotencyKey }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
@@ -110,6 +111,7 @@ const STATUS_BADGE: Record<ProposalStatus, string> = {
   rejected: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300',
   pending: 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400',
   expired: 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400',
+  cancelled: 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400',
 }
 
 // ── Sub-components ─────────────────────────────────────────────────────────────
@@ -478,13 +480,19 @@ function Field({
 
 export default function GovernancePage() {
   const { connected } = useWallet()
+  const t = useTranslations('emptyStates.governance')
   const qc = useQueryClient()
   const router = useRouter()
   const pathname = usePathname()
   const searchParams = useSearchParams()
   const [showForm, setShowForm] = useState(false)
-  const [voteError, setVoteError] = useState<string | null>(null)
   const [tallyRefetching, setTallyRefetching] = useState(false)
+  const toast = useToast()
+  // Tracks the in-flight vote so retries reuse the same idempotency key and
+  // duplicate submissions for the same proposal are ignored.
+  const inFlightVoteRef = useRef<{ id: string; choice: VoteChoice; idempotencyKey: string } | null>(null)
+  const lastFailedVoteRef = useRef<{ id: string; choice: VoteChoice; idempotencyKey: string } | null>(null)
+  const toastIdRef = useRef<string | null>(null)
 
   // Pagination state from URL
   const page = Math.max(1, Number(searchParams.get('page') ?? '1'))
@@ -510,38 +518,87 @@ export default function GovernancePage() {
   const totalPages = pageData?.totalPages ?? 1
 
   const voteMutation = useMutation({
-    mutationFn: ({ id, choice }: { id: string; choice: VoteChoice }) => castVote(id, choice),
+    mutationFn: ({ id, choice, idempotencyKey }: { id: string; choice: VoteChoice; idempotencyKey: string }) =>
+      castVote(id, choice, idempotencyKey),
     // Optimistic update: immediately reflect the user's vote and increment the tally
     onMutate: async ({ id, choice }) => {
       await qc.cancelQueries({ queryKey: ['proposals'] })
-      const previous = qc.getQueryData<Proposal[]>(['proposals'])
-      qc.setQueryData<Proposal[]>(['proposals'], (old = []) =>
-        old.map((p) => {
+      // Snapshot every cached proposals query (paginated keys and legacy key)
+      const previous = qc.getQueriesData<ProposalsPage | Proposal[]>({ queryKey: ['proposals'] })
+      const applyOptimistic = (old: ProposalsPage | Proposal[] | undefined) => {
+        if (!old) return old
+        const update = (p: Proposal): Proposal => {
           if (p.id !== id) return p
-          const newTally = { ...p.tally, [choice]: p.tally[choice] + 1 }
+          // Avoid double-counting if the user already has this vote recorded
+          if (p.userVote === choice) return p
+          const newTally = { ...p.tally }
+          if (p.userVote) newTally[p.userVote] = Math.max(0, newTally[p.userVote] - 1)
+          newTally[choice] = newTally[choice] + 1
           return { ...p, tally: newTally, userVote: choice }
-        })
-      )
+        }
+        if (Array.isArray(old)) return old.map(update)
+        return { ...old, data: old.data.map(update) }
+      }
+      qc.setQueriesData<ProposalsPage | Proposal[]>({ queryKey: ['proposals'] }, applyOptimistic)
       return { previous }
     },
-    onError: (err: Error, _vars, context) => {
-      // Roll back optimistic update on failure
+    onError: (err: Error, vars, context) => {
+      // Roll back every optimistic update on failure
       if (context?.previous) {
-        qc.setQueryData(['proposals'], context.previous)
+        for (const [key, data] of context.previous) {
+          qc.setQueryData(key, data)
+        }
       }
-      setVoteError(err.message)
+      lastFailedVoteRef.current = vars
+      const message = err.message || 'Failed to cast vote'
+      toastIdRef.current = toast.error(`Vote failed: ${message}`, {
+        action: {
+          label: 'Retry',
+          onClick: () => retryVote(),
+        },
+      })
+    },
+    onSuccess: () => {
+      lastFailedVoteRef.current = null
+      if (toastIdRef.current) {
+        toast.dismiss(toastIdRef.current)
+        toastIdRef.current = null
+      }
     },
     onSettled: async () => {
+      inFlightVoteRef.current = null
       // Re-fetch to sync server-authoritative tally
       setTallyRefetching(true)
       await qc.invalidateQueries({ queryKey: ['proposals'] })
       setTallyRefetching(false)
-      setVoteError(null)
     },
   })
 
+  function submitVote(id: string, choice: VoteChoice, idempotencyKey: string) {
+    // Guard against duplicate submissions while a vote is in flight
+    if (inFlightVoteRef.current) return
+    inFlightVoteRef.current = { id, choice, idempotencyKey }
+    voteMutation.mutate({ id, choice, idempotencyKey })
+  }
+
   function handleVote(id: string, choice: VoteChoice) {
-    voteMutation.mutate({ id, choice })
+    if (inFlightVoteRef.current) return
+    const idempotencyKey =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${id}-${choice}-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    submitVote(id, choice, idempotencyKey)
+  }
+
+  function retryVote() {
+    const failed = lastFailedVoteRef.current
+    if (!failed || inFlightVoteRef.current) return
+    if (toastIdRef.current) {
+      toast.dismiss(toastIdRef.current)
+      toastIdRef.current = null
+    }
+    // Reuse the same idempotency key so the server does not record a duplicate vote
+    submitVote(failed.id, failed.choice, failed.idempotencyKey)
   }
 
   function handleCreated() {
@@ -589,16 +646,6 @@ export default function GovernancePage() {
         </p>
       )}
 
-      {voteError && (
-        <div
-          role="alert"
-          aria-live="polite"
-          className="mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/40 dark:text-red-400"
-        >
-          {voteError}
-        </div>
-      )}
-
       {tallyRefetching && (
         <div
           role="status"
@@ -641,8 +688,11 @@ export default function GovernancePage() {
         </section>
       )}
 
-      {!isLoading && !error && active.length === 0 && closed.length === 0 && (
+      {!isLoading && !error && total === 0 && active.length === 0 && closed.length === 0 && (
         <GovernanceEmptyState
+          heading={t('heading')}
+          description={t('description')}
+          ctaLabel={t('cta')}
           onCreateProposal={() => {
             setShowForm(true)
             if (typeof document !== 'undefined') {

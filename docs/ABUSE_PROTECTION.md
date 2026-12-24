@@ -84,43 +84,13 @@ Trusted internal services may bypass the challenge by sending an admin token in 
 
 ---
 
-## IP auto-ban (Fail2Ban equivalent)
+## Revoked-token blocklist (JTI)
 
-Beyond per-email lockout, repeated `401` responses from a single IP address (a typical credential-stuffing pattern) trigger an automatic IP-level ban.
+Refresh-token revocation is tracked in Redis under `revoked_tokens:*` keys. Every `revokeToken()` call writes the key with a TTL equal to the token's remaining lifetime (the token's `exp` minus the current time), so entries expire automatically and never need a manual sweep.
 
-| Setting | Value |
-|---|---|
-| Trigger threshold | 50 `401` responses from one IP |
-| Counting window | 10 minutes (sliding) |
-| Ban duration | 1 hour |
-| Response while banned | `HTTP 403 Forbidden` on all API routes |
+**Expected key count ceiling:** the number of live keys is bounded by the peak token issuance rate multiplied by the maximum token lifetime — i.e. at most `refresh tokens issued per second × max refresh token TTL (seconds)`. Because each key expires at the same instant its token would have expired, the blocklist cannot grow without bound as long as tokens have a finite TTL.
 
-### Behaviour
-
-- Every `401` response returned by an API route increments a per-IP counter in Redis.
-- When the counter reaches **50 within a 10-minute window**, the IP is added to the ban list and receives `HTTP 403` for **all** API routes for **1 hour**.
-- The ban is enforced in `apps/web/src/middleware.ts` before any route handler runs, so banned IPs never reach the application logic.
-- Bans expire automatically when their Redis TTL elapses; no cleanup job is required.
-
-### Redis key layout
-
-| Key | Type | TTL | Purpose |
-|---|---|---|---|
-| `abuse:401:<ip>` | counter | 10 minutes | Number of `401` responses seen from `<ip>` in the current window |
-| `abuse:ban:<ip>` | string | 1 hour | Present while `<ip>` is banned; value records the ban timestamp/reason |
-
-The counter key is refreshed on each `401` so the window slides; the ban key is written once the threshold is crossed and is left to expire on its own.
-
-### Admin unban
-
-Administrators can inspect and lift bans through `/api/admin/bans` (requires a valid admin token, see [Internal service calls](#internal-service-calls)):
-
-| Method | Path | Description |
-|---|---|---|
-| `GET` | `/api/admin/bans` | List currently banned IPs with their remaining TTL |
-| `DELETE` | `/api/admin/bans` | Unban a single IP; body: `{ "ip": "<address>" }` |
-
-A successful `DELETE` removes the `abuse:ban:<ip>` key immediately, so the IP regains access without waiting for the TTL to expire.
+**Soak-test expectation:** a 7-day soak test must show the key count plateauing at or below that ceiling rather than growing monotonically. Any `revokeToken()` path that writes a key without a TTL is a bug and will be caught by the unit tests asserting the TTL equals the token expiry.
 
 ---
 

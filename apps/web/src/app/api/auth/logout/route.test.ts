@@ -27,6 +27,12 @@ describe('POST /api/auth/logout', () => {
     mockAuth(errorResponse, true)
     const res = await POST(makeRequest())
     expect(res.status).toBe(401)
+    const body = await res.json()
+    expect(body).toMatchInlineSnapshot(`
+      {
+        "error": "Unauthorized",
+      }
+    `)
   })
 
   it('revokes the access token before signing out', async () => {
@@ -51,6 +57,11 @@ describe('POST /api/auth/logout', () => {
     expect(res.status).toBe(200)
     const body = await res.json()
     expect(body.ok).toBe(true)
+    expect(body).toMatchInlineSnapshot(`
+      {
+        "ok": true,
+      }
+    `)
   })
 
   it('returns 500 when signOut fails', async () => {

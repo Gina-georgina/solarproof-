@@ -221,6 +221,13 @@ describe('idempotency key prevents duplicate mint (issue #110)', () => {
     expect(json.reading_id).toBeDefined()
     expect(json.job_id).toBeDefined()
 
+    // Snapshot the response shape (IDs are normalized so the snapshot stays stable)
+    expect({
+      ...json,
+      reading_id: typeof json.reading_id,
+      job_id: typeof json.job_id,
+    }).toMatchInlineSnapshot()
+
     // enqueue was called exactly once
     expect(enqueue).toHaveBeenCalledTimes(1)
     // response was stored in idempotency store
@@ -250,6 +257,13 @@ describe('idempotency key prevents duplicate mint (issue #110)', () => {
     // Must return the exact same reading_id and job_id
     expect(json2.reading_id).toBe(json1.reading_id)
     expect(json2.job_id).toBe(json1.job_id)
+
+    // Snapshot the replayed response shape (IDs normalized)
+    expect({
+      ...json2,
+      reading_id: typeof json2.reading_id,
+      job_id: typeof json2.job_id,
+    }).toMatchInlineSnapshot()
 
     // enqueue must have been called only once total — no second mint
     expect(enqueue).toHaveBeenCalledTimes(1)
@@ -322,6 +336,13 @@ describe('idempotency key prevents duplicate mint (issue #110)', () => {
 
     // Every field of the response body must match exactly
     expect(json2).toEqual(json1)
+
+    // Snapshot the cached response shape (IDs normalized)
+    expect({
+      ...json2,
+      reading_id: typeof json2.reading_id,
+      job_id: typeof json2.job_id,
+    }).toMatchInlineSnapshot()
   })
 
   it('test_issue_110_request_without_key_is_processed_normally', async () => {
@@ -335,6 +356,13 @@ describe('idempotency key prevents duplicate mint (issue #110)', () => {
     expect(res.status).toBe(202)
     const json = await res.json()
     expect(json.reading_id).toBeDefined()
+
+    // Snapshot the response shape when no idempotency key is supplied
+    expect({
+      ...json,
+      reading_id: typeof json.reading_id,
+      job_id: typeof json.job_id,
+    }).toMatchInlineSnapshot()
 
     // storeIdempotentResponse must NOT have been called (no key to store under)
     expect(storeIdempotentResponse).not.toHaveBeenCalled()
@@ -367,6 +395,7 @@ describe('idempotency key prevents duplicate mint (issue #110)', () => {
     expect(res.status).toBe(202)
     const json = await res.json()
     expect(json.reading_id).toBe('cached-id-xyz')
+    expect(json).toMatchInlineSnapshot()
     expect(enqueue).not.toHaveBeenCalled()
   })
 })

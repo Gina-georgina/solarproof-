@@ -133,10 +133,14 @@ impl AuditRegistry {
     /// * `api_signer` — the only address authorised to call `anchor()`.
     ///
     /// # Panics
-    /// Panics with `"already initialized"` if called more than once.
+    /// * `"admin cannot be zero address"` if `admin` is `Address::zero()`.
+    /// * `"already initialized"` if called more than once.
     pub fn initialize(env: Env, admin: Address, api_signer: Address) {
         if env.storage().instance().has(&DataKey::Admin) {
             panic!("already initialized");
+        }
+        if admin == Address::zero() {
+            panic!("admin cannot be zero address");
         }
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
@@ -696,6 +700,30 @@ mod tests {
         let admin2 = Address::generate(&env);
         let signer2 = Address::generate(&env);
         client.initialize(&admin2, &signer2);
+    }
+
+    #[test]
+    #[should_panic(expected = "admin cannot be zero address")]
+    fn test_initialize_rejects_zero_admin() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(AuditRegistry, ());
+        let client = AuditRegistryClient::new(&env, &id);
+        let api_signer = Address::generate(&env);
+        client.initialize(&Address::zero(), &api_signer);
+    }
+
+    #[test]
+    fn test_initialize_stores_valid_roles() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(AuditRegistry, ());
+        let client = AuditRegistryClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let api_signer = Address::generate(&env);
+        client.initialize(&admin, &api_signer);
+        assert_eq!(client.admin(), admin);
+        assert_eq!(client.api_signer(), api_signer);
     }
 
     #[test]
