@@ -260,7 +260,7 @@ fn tally_vote_counts_preserved_after_execution() {
     client.finalize(&pid);
 
     env.ledger()
-        .with_mut(|l| l.sequence_number += EXECUTE_TIMELOCK);
+        .with_mut(|l| l.timestamp += 1_u64);
     client.execute(&pid);
 
     let proposal = client.get_proposal(&pid).unwrap();
