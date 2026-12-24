@@ -30,13 +30,19 @@ const BOT_TOKEN = 'test-bot-token'
 
 function makeRequest(
   id: string | null,
-  opts: { botToken?: string; adminToken?: string; ip?: string } = {}
+  opts: {
+    botToken?: string
+    adminToken?: string
+    ip?: string
+    correlationId?: string
+  } = {}
 ) {
   const url = new URL(`http://localhost/api/verify${id ? `?id=${id}` : ''}`)
   const headers: Record<string, string> = {}
   if (opts.botToken) headers['cf-turnstile-response'] = opts.botToken
   if (opts.adminToken) headers['x-admin-token'] = opts.adminToken
   if (opts.ip) headers['x-forwarded-for'] = opts.ip
+  if (opts.correlationId) headers['x-correlation-id'] = opts.correlationId
   return new NextRequest(url, { headers })
 }
 
@@ -176,5 +182,57 @@ describe('GET /api/verify', () => {
     vi.mocked(createAnonClient).mockReturnValue({ from } as never)
     const res = await GET(makeRequest(VALID_HASH, { botToken: BOT_TOKEN }))
     expect(res.status).toBe(404)
+  })
+
+  describe('correlation ID propagation', () => {
+    const UUID_RE =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+    it('echoes an explicit x-correlation-id header back on the response', async () => {
+      const correlationId = 'b2c3d4e5-f6a7-4890-bcde-f12345678901'
+      const from = makeDb(null, null)
+      vi.mocked(createAnonClient).mockReturnValue({ from } as never)
+      const res = await GET(
+        makeRequest(VALID_UUID, { botToken: BOT_TOKEN, correlationId })
+      )
+      expect(res.headers.get('X-Correlation-Id')).toBe(correlationId)
+    })
+
+    it('generates a UUID correlation ID when the header is absent', async () => {
+      const from = makeDb(null, null)
+      vi.mocked(createAnonClient).mockReturnValue({ from } as never)
+      const res = await GET(makeRequest(VALID_UUID, { botToken: BOT_TOKEN }))
+      const header = res.headers.get('X-Correlation-Id')
+      expect(header).toBeTruthy()
+      expect(header).toMatch(UUID_RE)
+    })
+
+    it('includes the correlation ID header on 400 error responses', async () => {
+      const correlationId = 'c3d4e5f6-a7b8-4901-cdef-234567890123'
+      const res = await GET(
+        makeRequest(null, { botToken: BOT_TOKEN, correlationId })
+      )
+      expect(res.status).toBe(400)
+      expect(res.headers.get('X-Correlation-Id')).toBe(correlationId)
+    })
+
+    it('includes the correlation ID header on 404 error responses', async () => {
+      const correlationId = 'd4e5f6a7-b8c9-4012-def0-345678901234'
+      const from = makeDb(null, null)
+      vi.mocked(createAnonClient).mockReturnValue({ from } as never)
+      const res = await GET(
+        makeRequest(VALID_UUID, { botToken: BOT_TOKEN, correlationId })
+      )
+      expect(res.status).toBe(404)
+      expect(res.headers.get('X-Correlation-Id')).toBe(correlationId)
+    })
+
+    it('generates a UUID correlation ID on error responses without the header', async () => {
+      const res = await GET(makeRequest(null, { botToken: BOT_TOKEN }))
+      expect(res.status).toBe(400)
+      const header = res.headers.get('X-Correlation-Id')
+      expect(header).toBeTruthy()
+      expect(header).toMatch(UUID_RE)
+    })
   })
 })

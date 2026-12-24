@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
 export interface NotificationPreferences {
   inApp: boolean;
@@ -7,6 +8,21 @@ export interface NotificationPreferences {
   webhook: boolean;
   webhookUrl: string;
   webhookSecret: string;
+  monthlyReportEnabled: boolean;
+  reportEmail: string;
+}
+
+/**
+ * Preferences as exposed to API callers. The webhook secret is never returned
+ * in plaintext; callers only learn whether one is configured.
+ */
+export interface PublicNotificationPreferences {
+  inApp: boolean;
+  email: boolean;
+  emailAddress: string;
+  webhook: boolean;
+  webhookUrl: string;
+  webhookSecretConfigured: boolean;
   monthlyReportEnabled: boolean;
   reportEmail: string;
 }
@@ -23,7 +39,83 @@ const DEFAULT_PREFERENCES: NotificationPreferences = {
 };
 
 // In-memory store keyed by operator id. Replace with persistent storage in production.
+// webhookSecret is stored encrypted (Supabase Vault ciphertext), never plaintext.
 const preferencesStore = new Map<string, NotificationPreferences>();
+
+function getSupabaseAdmin(): SupabaseClient | null {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !serviceKey) {
+    return null;
+  }
+  return createClient(url, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+/**
+ * Encrypt a webhook secret using Supabase Vault (pgsodium) via the
+ * `vault_create_secret` RPC. Returns the secret id as a reference string.
+ */
+async function encryptWebhookSecret(plaintext: string): Promise<string> {
+  if (plaintext.length === 0) {
+    return '';
+  }
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    throw new Error('Supabase Vault is not configured.');
+  }
+  const { data, error } = await supabase.rpc('vault_create_secret', {
+    secret: plaintext,
+    name: `webhook_secret_${Date.now()}_${Math.random().toString(36).slice(2)}`,
+  });
+  if (error || !data) {
+    throw new Error(`Failed to encrypt webhook secret: ${error?.message ?? 'unknown error'}`);
+  }
+  const secretId = typeof data === 'string' ? data : (data as { id?: string }).id;
+  if (!secretId) {
+    throw new Error('Failed to encrypt webhook secret: no secret id returned.');
+  }
+  return `vault:${secretId}`;
+}
+
+/**
+ * Decrypt a webhook secret reference using Supabase Vault. Only used
+ * server-side when the secret is actually needed (e.g. signing webhooks).
+ */
+export async function decryptWebhookSecret(reference: string): Promise<string> {
+  if (reference.length === 0) {
+    return '';
+  }
+  if (!reference.startsWith('vault:')) {
+    // Legacy plaintext value; treat as-is for backwards compatibility.
+    return reference;
+  }
+  const secretId = reference.slice('vault:'.length);
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    throw new Error('Supabase Vault is not configured.');
+  }
+  const { data, error } = await supabase.rpc('vault_read_secret', { id: secretId });
+  if (error) {
+    throw new Error(`Failed to decrypt webhook secret: ${error.message}`);
+  }
+  const decrypted =
+    typeof data === 'string' ? data : (data as { decrypted_secret?: string })?.decrypted_secret;
+  if (typeof decrypted !== 'string') {
+    throw new Error('Failed to decrypt webhook secret: unexpected response.');
+  }
+  return decrypted;
+}
+
+function toPublicPreferences(preferences: NotificationPreferences): PublicNotificationPreferences {
+  const { webhookSecret, ...rest } = preferences;
+  return {
+    ...rest,
+    webhookSecretConfigured: webhookSecret.length > 0,
+  };
+}
+=======
 
 function getOperatorId(req: NextRequest): string {
   const headerId = req.headers.get('x-operator-id');
@@ -160,7 +252,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   try {
     const operatorId = getOperatorId(req);
     const preferences = getPreferences(operatorId);
-    return NextResponse.json({ preferences }, { status: 200 });
+    return NextResponse.json({ preferences: toPublicPreferences(preferences) }, { status: 200 });
   } catch (error) {
     return NextResponse.json(
       { error: 'Failed to retrieve notification preferences.' },
@@ -188,12 +280,22 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
   try {
     const operatorId = getOperatorId(req);
     const existing = getPreferences(operatorId);
+    const incomingSecret = result.preferences.webhookSecret;
+
+    // Only re-encrypt when a new secret is supplied. An empty value keeps the
+    // existing stored secret so callers that omit it do not wipe it out.
+    let storedSecret = existing.webhookSecret;
+    if (incomingSecret.length > 0) {
+      storedSecret = await encryptWebhookSecret(incomingSecret);
+    }
+
     const updated: NotificationPreferences = {
       ...existing,
       ...result.preferences,
+      webhookSecret: storedSecret,
     };
     preferencesStore.set(operatorId, updated);
-    return NextResponse.json({ preferences: { ...updated } }, { status: 200 });
+    return NextResponse.json({ preferences: toPublicPreferences(updated) }, { status: 200 });
   } catch (error) {
     return NextResponse.json(
       { error: 'Failed to save notification preferences.' },

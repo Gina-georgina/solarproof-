@@ -49,7 +49,7 @@
   │  └─────────────────────┘ │   │                   minted, tx hashes)     │
   │  ┌─────────────────────┐ │   │  • certificates  (id, kwh, retired,      │
   │  │   audit_registry    │ │   │                   anchor_tx, mint_tx,    │
-  │  │   immutable anchors │ │   │                   ew_token_id)            │
+  │  │   immutable anchors │ │   │                   erc1888_token_id)      │
   │  └─────────────────────┘ │   │  • cooperative_goals (id, cooperative_id,│
   │  ┌─────────────────────┐ │   │                   period, target_kwh)    │
   │  │community_governance │ │   │                                          │
@@ -62,11 +62,11 @@
   ┌─────────────────────────────────────────────────────────────────────────┐
   │              Energy Web Origin Bridge (Node.js + ethers.js)             │
   │                                                                         │
-  │  1. Receive new certificate (id, kwh, anchor_tx)                        │
+  │  1. Receive new certificate via Supabase realtime (id, kwh, anchor_tx)  │
   │  2. Issue ERC-1888 EAC token on Energy Web Chain                        │
   │     metadata: { solarproofCertId, solarproofAnchorTx, kwh }             │
-  │  3. Store ERC-1888 token ID on certificate (ew_token_id)                │
-  │  4. Retry with backoff on failure; idempotent per certificate           │
+  │  3. Store ERC-1888 token ID on certificate (erc1888_token_id)           │
+  │  4. Best-effort: retry with backoff, never blocks certificate minting   │
   └─────────────────────────────────────────────────────────────────────────┘
         │
         │  ERC-1888 mint
@@ -206,16 +206,30 @@ locale catalog contains all translation keys.
 | Monitoring | Sentry | Runtime error tracking (client + server + edge) |
 | Analytics | Vercel Analytics + Speed Insights | Frontend performance and usage |
 
-### Energy Web Origin Bridge (`services/ew-origin-bridge/`)
+### Energy Web Origin Bridge (`apps/bridge/`)
 
 A standalone Node.js microservice (ethers.js) that mirrors each new SolarProof
-certificate as an ERC-1888 EAC token on Energy Web Chain. It consumes certificate
-creation events, embeds the SolarProof Stellar anchor tx hash in the token
-metadata, and writes the resulting ERC-1888 token ID back onto the certificate
-record. Failures are retried with backoff; issuance is idempotent per certificate.
+certificate as an ERC-1888 EAC token on Energy Web Chain. It subscribes to Supabase
+realtime events on `certificates`, embeds the SolarProof Stellar anchor tx hash in
+the token metadata, and writes the resulting ERC-1888 token ID back onto the
+certificate record (`erc1888_token_id`). Issuance is best-effort: failures are
+retried with backoff and recorded on the certificate, and never affect minting on
+Stellar. A certificate is never issued twice.
 
 See [ADR-008: Energy Web Origin Bridge](./adr/008-energy-web-origin-bridge.md)
 and [IREC / Energy Web Interop](./IREC_ENERGYWEB_INTEROP.md) for details.
+
+### Async Job Queue (`enqueue`, `anchor_and_mint` worker)
+
+Anchoring and minting are executed asynchronously: API routes enqueue a job
+(via `enqueue`) and the `anchor_and_mint` worker processes it in the background,
+moving the job through its lifecycle states and retrying transient failures
+(Stellar RPC timeouts, open circuit breakers) with backoff.
+
+For the queue architecture, job lifecycle states, how to inspect stuck jobs in
+the Supabase dashboard, common failure modes and their recovery steps, and how
+to manually re-enqueue a failed job using `scripts/requeue-job.mjs`, see the
+[Job Queue Runbook](./runbooks/job-queue.md).
 
 ---
 
@@ -231,8 +245,8 @@ and [IREC / Energy Web Interop](./IREC_ENERGYWEB_INTEROP.md) for details.
 7. API calls energy_token.mint(recipient, kwh_stroops) → mint_tx_hash
 8. API inserts certificate row in Supabase
 9. Energy Web Origin bridge issues ERC-1888 EAC token on Energy Web Chain,
-   embedding anchor_tx_hash in token metadata → ew_token_id
-10. Bridge stores ew_token_id on the certificate row
+   embedding anchor_tx_hash in token metadata → erc1888_token_id
+10. Bridge stores erc1888_token_id on the certificate row
 11. Operator views certificate on /certificates (web) or mobile reading history
 12. Auditor verifies full chain on /verify or via an embedded widget
 ```
@@ -254,3 +268,122 @@ and [IREC / Energy Web Interop](./IREC_ENERGYWEB_INTEROP.md) for details.
 See [ADR-008: Energy Web Origin Bridge](./adr/008-energy-web-origin-bridge.md)
 for the bridge's token metadata schema, retry/idempotency model, and security
 considerations.
+
+---
+
+## Multi-Cooperative Support (Design)
+
+Backlog item #608 / issue #919. This section is the design contract that must be
+merged before any implementation work begins. It covers the database schema,
+API contract changes, governance scoping, and UI flows required to support more
+than one cooperative per deployment.
+
+### Goals
+
+- Strict row-level isolation between cooperatives for every tenant-owned table.
+- Every API route derives `cooperative_id` from the authenticated session, never
+  from client-supplied request parameters.
+- Governance proposals belong to exactly one cooperative and are invisible to
+  members of other cooperatives.
+- Users who belong to more than one cooperative can switch the active
+  cooperative from the UI.
+
+### Database Schema
+
+New and changed tables:
+
+| Table | Change | Notes |
+|---|---|---|
+| `cooperatives` | unchanged | `id`, `name`, `admin_addr` |
+| `cooperative_members` | **new** | `(cooperative_id, user_id, role, created_at)`; unique on `(cooperative_id, user_id)`; `role` in `owner`, `admin`, `operator`, `viewer` |
+| `meters` | add `cooperative_id` | NOT NULL, FK → `cooperatives(id)`; indexed |
+| `readings` | add `cooperative_id` | NOT NULL, FK → `cooperatives(id)`; indexed; denormalized from the meter for fast RLS filtering |
+| `certificates` | add `cooperative_id` | NOT NULL, FK → `cooperatives(id)`; indexed |
+| `cooperative_goals` | unchanged | already carries `cooperative_id` |
+| `governance_proposals` | add `cooperative_id` | NOT NULL, FK → `cooperatives(id)`; indexed |
+| `governance_votes` | add `cooperative_id` | NOT NULL, FK → `cooperatives(id)`; indexed; must match the parent proposal's cooperative |
+
+Migration outline:
+
+1. Create `cooperative_members` and backfill one `owner` row per existing
+   cooperative from the current admin address.
+2. Add nullable `cooperative_id` columns to `meters`, `readings`,
+   `certificates`, `governance_proposals`, and `governance_votes`.
+3. Backfill from the single existing cooperative, then set `NOT NULL` and add
+   the foreign keys and indexes.
+4. Enable RLS on every tenant-owned table.
+
+### Row-Level Security
+
+All tenant-owned tables use the same policy shape, keyed on the caller's
+membership:
+
+```sql
+create policy "members read own cooperative"
+  on certificates for select
+  using (
+    cooperative_id in (
+      select cooperative_id from cooperative_members
+      where user_id = auth.uid()
+    )
+  );
+```
+
+- `select`, `insert`, `update`, and `delete` policies are defined per table and
+  each requires membership in the row's `cooperative_id`.
+- Writes additionally require a role of `owner`, `admin`, or `operator` where
+  appropriate (e.g. retiring a certificate requires `operator` or above).
+- The service role used by server-side route handlers bypasses RLS; route
+  handlers must therefore apply the same `cooperative_id` filter explicitly.
+- `cooperatives` itself is readable only for cooperatives the caller is a member
+  of.
+
+### API Contract Changes
+
+- The authenticated session carries the active `cooperative_id`. It is resolved
+  server-side from `cooperative_members` and the user's selected cooperative
+  (stored in the session cookie / JWT claim), never from a query parameter or
+  request body.
+- Every route handler that reads or writes tenant data filters by the session's
+  `cooperative_id`:
+  - `GET /api/certificates` — filter by `cooperative_id` in addition to date and
+    meter filters.
+  - `POST /api/readings` — resolve the meter, verify it belongs to the session's
+    cooperative, and stamp `cooperative_id` on the reading and certificate.
+  - `POST /api/certificates/[id]/retire` — reject with 404 if the certificate's
+    `cooperative_id` does not match the session.
+  - `GET /api/goals`, `POST /api/goals` — scoped to the session's cooperative.
+  - `GET /api/verify` — remains public and unscoped; it resolves by certificate
+    ID or tx hash and returns the cooperative name as public data.
+- A request whose session has no active cooperative, or whose active cooperative
+  the user is no longer a member of, returns `403`.
+- New endpoint `GET /api/cooperatives` returns the cooperatives the caller
+  belongs to (id, name, role) for the UI selector.
+- New endpoint `POST /api/cooperatives/switch` sets the active cooperative in the
+  session after verifying membership.
+
+### Governance Scoping
+
+- `governance_proposals` and `governance_votes` carry `cooperative_id`.
+- Proposal listing, detail, creation, and voting endpoints filter by the
+  session's `cooperative_id`; a proposal from another cooperative returns `404`.
+- The `community_governance` Soroban contract stores `cooperative_id` alongside
+  each proposal so on-chain votes are attributable to a single cooperative.
+- Vote weight and eligibility are computed from `cooperative_members` for the
+  proposal's cooperative only.
+
+### UI Flows
+
+- **Cooperative selector**: shown in the app header only when the signed-in user
+  belongs to more than one cooperative. Selecting a cooperative calls
+  `POST /api/cooperatives/switch` and refreshes server components so all data
+  views reflect the new scope.
+- **Single-cooperative users**: no selector is rendered; the active cooperative
+  is implied by their sole membership.
+- **Dashboard, certificates, goals, and governance pages**: all read data for
+  the active cooperative and display its name in the page header.
+- **Mobile app**: the meter list and reading history are scoped to the active
+  cooperative; the cooperative selector is available from the account screen.
+- **Empty state**: users with no cooperative membership see a message directing
+  them to contact an administrator.
+=======

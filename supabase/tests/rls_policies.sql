@@ -93,5 +93,56 @@ begin
   raise notice 'Test 5 PASS: admin sees all meters';
 end $$;
 
+-- ── Setup: readings for both cooperatives (issue #904) ───────────────────────
+-- Seed a reading for cooperative A's meter (00000000-0000-0000-0000-000000000010)
+-- and one for cooperative B's meter (00000000-0000-0000-0000-000000000020).
+insert into readings (id, meter_id, reading_value, timestamp) values
+  ('00000000-0000-0000-0000-000000000101',
+   '00000000-0000-0000-0000-000000000010',
+   100.5,
+   '2024-01-01T00:00:00Z'),
+  ('00000000-0000-0000-0000-000000000102',
+   '00000000-0000-0000-0000-000000000020',
+   200.5,
+   '2024-01-01T00:00:00Z')
+  on conflict (id) do nothing;
+
+-- ── Test 6: member of coop A sees only coop A's readings ─────────────────────
+do $$
+declare
+  cnt int;
+begin
+  perform tests.set_claim('00000000-0000-0000-0000-000000000001');
+  select count(*) into cnt from readings
+  where meter_id = '00000000-0000-0000-0000-000000000010';
+  assert cnt = 1, format('Test 6 FAIL: expected 1 own reading, got %s', cnt);
+  raise notice 'Test 6 PASS: member sees own readings';
+end $$;
+
+-- ── Test 7: member of coop A cannot see coop B's readings ────────────────────
+do $$
+declare
+  cnt int;
+begin
+  perform tests.set_claim('00000000-0000-0000-0000-000000000001');
+  select count(*) into cnt from readings
+  where meter_id = '00000000-0000-0000-0000-000000000020';
+  assert cnt = 0, format('Test 7 FAIL: expected 0 cross-tenant readings, got %s', cnt);
+  raise notice 'Test 7 PASS: member cannot see other cooperative readings';
+end $$;
+
+-- ── Test 8: admin role sees readings from all cooperatives ───────────────────
+do $$
+declare
+  cnt int;
+begin
+  perform tests.set_claim('00000000-0000-0000-0000-000000000001', 'admin');
+  select count(*) into cnt from readings
+  where meter_id in ('00000000-0000-0000-0000-000000000010',
+                     '00000000-0000-0000-0000-000000000020');
+  assert cnt >= 2, format('Test 8 FAIL: admin expected >= 2 readings, got %s', cnt);
+  raise notice 'Test 8 PASS: admin sees readings from all cooperatives';
+end $$;
+
 -- ── Cleanup ──────────────────────────────────────────────────────────────────
 drop function if exists tests.set_claim(text, text);

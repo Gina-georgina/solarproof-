@@ -423,3 +423,26 @@ export async function sendApiKeyExpiryEmail(
   `)
   await sendEmail({ to, subject: 'SolarProof: meter API key expires in 7 days', html })
 }
+
+/**
+ * Send a cooperative invitation email (#801).
+ *
+ * Best-effort like every other email here: failures are logged by sendEmail and
+ * never thrown, so inviting still succeeds (the admin also gets the link).
+ * The link contains the single-use token and expires after 48 hours.
+ */
+export async function sendInvitationEmail(
+  to: string,
+  params: { cooperative_name: string; role: 'admin' | 'viewer'; invite_url: string; expires_at: string },
+): Promise<void> {
+  const escape = (value: string) =>
+    value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  const html = baseTemplate('You have been invited to SolarProof 🤝', `
+    <p>You have been invited to join <strong>${escape(params.cooperative_name)}</strong> on SolarProof
+      as <strong>${params.role === 'admin' ? 'an admin' : 'a viewer (read-only)'}</strong>.</p>
+    <p><a href="${escape(params.invite_url)}" style="display:inline-block;padding:10px 18px;background:#2563eb;color:#fff;border-radius:6px;text-decoration:none">Accept invitation</a></p>
+    <p>This link expires on <strong>${escape(params.expires_at.slice(0, 16).replace('T', ' '))} UTC</strong> (48 hours after it was sent) and can only be used once.</p>
+    <p>If you were not expecting this invitation you can safely ignore this email.</p>
+  `)
+  await sendEmail({ to, subject: `SolarProof: you've been invited to ${params.cooperative_name}`, html })
+}

@@ -12,7 +12,8 @@ Soroban provides three storage tiers, each with different cost characteristics:
 | Storage type | TTL behaviour | Use case | Approximate base rent |
 |---|---|---|---|
 | **Instance** | Tied to the contract instance; extended automatically when the contract is invoked | Small, always-needed values (admin, minter, counters) | Cheapest per call — shared ledger entry with the contract |
-| **Persistent** | Independent TTL; must be extended explicitly or via `extend_ttl` calls | Per-address balances, allowances, per-hash anchors | Mid-range; one ledger entry per key |
+| **Persistent** | Independent TTL; must be extended explicitly or via `extend_ttl` calls | Allowances, retired flags, per-hash anchors | Mid-range; one ledger entry per key |
+| **Permanent** | No TTL — the entry never expires and cannot be bumped | Per-address energy_token balances (issue #832) | Same entry-level costs as persistent; no rent extensions |
 | **Temporary** | Short-lived; expires automatically without extension | Nonces, idempotency guards | Lowest rent — entries are free to expire |
 
 ### Cost model summary

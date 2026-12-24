@@ -11,12 +11,15 @@ const STORAGE_KEY = 'solarproof-wallet'
  */
 const SESSION_POLL_MS = 30_000
 
+export type WalletType = 'freighter' | 'walletconnect'
+
 interface WalletState {
   address: string | null
   connected: boolean
+  walletType: WalletType | null
 }
 
-const initial: WalletState = { address: null, connected: false }
+const initial: WalletState = { address: null, connected: false, walletType: null }
 
 function isFreighterAvailable(): boolean {
   return typeof window !== 'undefined' && 'freighter' in window
@@ -26,6 +29,21 @@ function isFreighterAvailable(): boolean {
 function getFreighter(): any {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return (window as any).freighter
+}
+
+/**
+ * WalletConnect support is provided through an optional bridge injected on
+ * `window.walletConnect` (e.g. by the WalletConnect provider). When absent,
+ * WalletConnect connections are unavailable but Freighter keeps working.
+ */
+function isWalletConnectAvailable(): boolean {
+  return typeof window !== 'undefined' && 'walletConnect' in window
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function getWalletConnect(): any {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return (window as any).walletConnect
 }
 
 /**
@@ -66,8 +84,42 @@ export function useWallet() {
    * is visible. Immediately expires the session if the wallet is no longer
    * authorised (e.g. the user locked Freighter or removed the permission).
    */
-  const startPoll = useCallback(() => {
+  const startPoll = useCallback((walletType: WalletType = 'freighter') => {
     stopPoll()
+
+    if (walletType === 'walletconnect') {
+      if (!isWalletConnectAvailable()) return
+
+      pollRef.current = setInterval(async () => {
+        if (document.visibilityState === 'hidden') return
+
+        try {
+          const wc = getWalletConnect()
+          const isConnected: boolean = await wc.isConnected()
+          if (!isConnected) {
+            expireSession()
+          } else {
+            const currentAddress: string = await wc.getAccount()
+            setState((prev) => {
+              if (prev.address !== currentAddress) {
+                const next: WalletState = {
+                  address: currentAddress,
+                  connected: true,
+                  walletType: 'walletconnect',
+                }
+                sessionStorage.setItem(STORAGE_KEY, JSON.stringify(next))
+                return next
+              }
+              return prev
+            })
+          }
+        } catch {
+          expireSession()
+        }
+      }, SESSION_POLL_MS)
+      return
+    }
+
     if (!isFreighterAvailable()) return
 
     pollRef.current = setInterval(async () => {
@@ -84,7 +136,11 @@ export function useWallet() {
           const currentAddress: string = await freighter.getPublicKey()
           setState((prev) => {
             if (prev.address !== currentAddress) {
-              const next: WalletState = { address: currentAddress, connected: true }
+              const next: WalletState = {
+                address: currentAddress,
+                connected: true,
+                walletType: 'freighter',
+              }
               sessionStorage.setItem(STORAGE_KEY, JSON.stringify(next))
               return next
             }
@@ -105,8 +161,32 @@ export function useWallet() {
         const stored = sessionStorage.getItem(STORAGE_KEY)
         if (!stored) return
 
-        const { address } = JSON.parse(stored) as WalletState
-        if (!address || !isFreighterAvailable()) {
+        const { address, walletType } = JSON.parse(stored) as WalletState
+        const restoredType: WalletType = walletType === 'walletconnect' ? 'walletconnect' : 'freighter'
+
+        if (!address) {
+          clearPersistedSession()
+          return
+        }
+
+        if (restoredType === 'walletconnect') {
+          if (!isWalletConnectAvailable()) {
+            clearPersistedSession()
+            return
+          }
+          const wc = getWalletConnect()
+          const isConnected: boolean = await wc.isConnected()
+          if (isConnected) {
+            const currentAddress: string = await wc.getAccount()
+            setState({ address: currentAddress, connected: true, walletType: 'walletconnect' })
+            startPoll('walletconnect')
+          } else {
+            clearPersistedSession()
+          }
+          return
+        }
+
+        if (!isFreighterAvailable()) {
           clearPersistedSession()
           return
         }
@@ -117,8 +197,8 @@ export function useWallet() {
         if (isAllowed) {
           // Verify the persisted address still matches the active account.
           const currentAddress: string = await freighter.getPublicKey()
-          setState({ address: currentAddress, connected: true })
-          startPoll()
+          setState({ address: currentAddress, connected: true, walletType: 'freighter' })
+          startPoll('freighter')
         } else {
           // Session was invalid — clear everything so stale data never shows.
           clearPersistedSession()
@@ -141,7 +221,21 @@ export function useWallet() {
   useEffect(() => {
     async function handleVisibilityChange() {
       if (document.visibilityState !== 'visible') return
-      if (!state.connected || !isFreighterAvailable()) return
+      if (!state.connected) return
+
+      if (state.walletType === 'walletconnect') {
+        if (!isWalletConnectAvailable()) return
+        try {
+          const wc = getWalletConnect()
+          const isConnected: boolean = await wc.isConnected()
+          if (!isConnected) expireSession()
+        } catch {
+          expireSession()
+        }
+        return
+      }
+
+      if (!isFreighterAvailable()) return
 
       try {
         const freighter = getFreighter()
@@ -156,38 +250,68 @@ export function useWallet() {
 
     document.addEventListener('visibilitychange', handleVisibilityChange)
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange)
-  }, [state.connected, expireSession])
+  }, [state.connected, state.walletType, expireSession])
 
   // ── connect ────────────────────────────────────────────────────────────────
-  const connect = useCallback(async () => {
-    if (!isFreighterAvailable()) {
-      throw new Error('Freighter wallet extension not found. Please install it.')
-    }
-    setLoading(true)
-    try {
-      const freighter = getFreighter()
-      await freighter.requestAccess()
-      const address: string = await freighter.getPublicKey()
-      const next: WalletState = { address, connected: true }
-      // Update in-memory state first so the navbar reacts immediately;
-      // persistence is best-effort and must not delay the UI update.
-      setState(next)
-      try {
-        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(next))
-      } catch {
-        // Storage unavailable (e.g. private mode) — keep the live session.
+  const connect = useCallback(
+    async (preferredType?: WalletType) => {
+      const walletType: WalletType =
+        preferredType ?? (isFreighterAvailable() ? 'freighter' : 'walletconnect')
+
+      if (walletType === 'walletconnect') {
+        if (!isWalletConnectAvailable()) {
+          throw new Error('WalletConnect is not available. Please install a compatible wallet.')
+        }
+      } else if (!isFreighterAvailable()) {
+        throw new Error('Freighter wallet extension not found. Please install it.')
       }
-      startPoll()
-      return address
-    } finally {
-      setLoading(false)
-    }
-  }, [startPoll])
+
+      setLoading(true)
+      try {
+        let address: string
+        if (walletType === 'walletconnect') {
+          const wc = getWalletConnect()
+          await wc.connect()
+          address = await wc.getAccount()
+        } else {
+          const freighter = getFreighter()
+          await freighter.requestAccess()
+          address = await freighter.getPublicKey()
+        }
+
+        const next: WalletState = { address, connected: true, walletType }
+        // Update in-memory state first so the navbar reacts immediately;
+        // persistence is best-effort and must not delay the UI update.
+        setState(next)
+        try {
+          sessionStorage.setItem(STORAGE_KEY, JSON.stringify(next))
+        } catch {
+          // Storage unavailable (e.g. private mode) — keep the live session.
+        }
+        startPoll(walletType)
+        return address
+      } finally {
+        setLoading(false)
+      }
+    },
+    [startPoll]
+  )
 
   // ── disconnect ─────────────────────────────────────────────────────────────
   const disconnect = useCallback(() => {
+    const activeType = state.walletType
+    // Best-effort provider-side disconnect so the wallet itself clears the session.
+    try {
+      if (activeType === 'walletconnect' && isWalletConnectAvailable()) {
+        void getWalletConnect().disconnect?.()
+      } else if (activeType === 'freighter' && isFreighterAvailable()) {
+        void getFreighter().disconnect?.()
+      }
+    } catch {
+      // Ignore provider errors — local state is cleared regardless.
+    }
     expireSession()
-  }, [expireSession])
+  }, [state.walletType, expireSession])
 
   return { ...state, loading, connect, disconnect }
 }

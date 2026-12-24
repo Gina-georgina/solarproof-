@@ -1,0 +1,88 @@
+name: Migration Drift Detection
+
+on:
+  schedule:
+    # Run nightly at 03:00 UTC
+    - cron: '0 3 * * *'
+  pull_request:
+    paths:
+      - 'supabase/migrations/**'
+      - 'scripts/check-migration-drift.sh'
+      - '.github/workflows/migration-drift.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: migration-drift-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  migration-drift:
+    name: Check migration drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Verify migration drift script exists
+        run: |
+          if [ ! -f scripts/check-migration-drift.sh ]; then
+            echo "::error::scripts/check-migration-drift.sh not found. Cannot verify migration drift."
+            exit 1
+          fi
+          chmod +x scripts/check-migration-drift.sh
+
+      - name: Check migration drift
+        id: drift
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          if [ -z "${SUPABASE_DB_URL}" ]; then
+            echo "::error::SUPABASE_DB_URL secret is not configured. Migration drift detection requires a database connection string."
+            exit 1
+          fi
+
+          set +e
+          output=$(bash scripts/check-migration-drift.sh 2>&1)
+          status=$?
+          set -e
+
+          echo "${output}"
+
+          if [ "${status}" -ne 0 ]; then
+            {
+              echo "### Migration drift detected"
+              echo ""
+              echo "The \`migration_registry\` table in the live Supabase database does not match the migration files in \`supabase/migrations/\`."
+              echo ""
+              echo "This usually means one of the following:"
+              echo "- A migration file was added or removed without being applied to the database."
+              echo "- A migration was applied to the database but its file is missing from \`supabase/migrations/\`."
+              echo "- The \`migration_registry\` table is out of sync with the repository."
+              echo ""
+              echo "Resolve the drift by reconciling \`supabase/migrations/\` with \`migration_registry\`, then re-run this workflow."
+              echo ""
+              echo "<details><summary>Drift check output</summary>"
+              echo ""
+              echo '```'
+              echo "${output}"
+              echo '```'
+              echo ""
+              echo "</details>"
+            } >> "${GITHUB_STEP_SUMMARY}"
+
+            echo "::error::Migration drift detected between migration_registry and supabase/migrations/. See the job summary for details."
+            exit 1
+          fi
+
+          echo "No migration drift detected: migration_registry matches supabase/migrations/."
