@@ -287,6 +287,158 @@ export function isAuthError(result: unknown): result is NextResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Public API keys (issue #871)
+//
+// Third-party developers (auditors, marketplaces) need read-only access to
+// certificate data without an operator account. Public API keys are prefixed
+// with `pk_`, stored hashed (SHA-256) in the `api_keys` table, and are limited
+// to a fixed set of read-only scopes.
+// ---------------------------------------------------------------------------
+
+/** Prefix identifying a public (non-operator) API key. */
+export const PUBLIC_API_KEY_PREFIX = 'pk_'
+
+/** Scopes a public API key may hold. All are read-only. */
+export const PUBLIC_API_KEY_SCOPES = [
+  'certificates:read',
+  'verify:read',
+] as const
+
+export type PublicApiKeyScope = (typeof PUBLIC_API_KEY_SCOPES)[number]
+
+/** Rate limit applied to every public API key (requests per minute). */
+export const PUBLIC_API_KEY_RATE_LIMIT_PER_MINUTE = 100
+
+/**
+ * Map of read-only endpoint paths to the scope required to access them.
+ * Public API keys are only accepted on these paths.
+ */
+const PUBLIC_API_KEY_ROUTE_SCOPES: Record<string, PublicApiKeyScope> = {
+  '/api/v1/certificates': 'certificates:read',
+  '/api/v1/verify': 'verify:read',
+}
+
+export interface PublicApiKeyContext {
+  keyId: string
+  cooperativeId: string
+  scopes: PublicApiKeyScope[]
+}
+
+export interface ApiKeyRecord {
+  id: string
+  cooperative_id: string
+  key_hash: string
+  scopes: string[] | null
+  revoked_at: string | null
+  expires_at: string | null
+}
+
+/** Hash a raw public API key for at-rest storage/lookup (SHA-256, hex). */
+export function hashApiKey(rawKey: string): string {
+  return createHash('sha256').update(rawKey).digest('hex')
+}
+
+/** Generate a cryptographically random raw public API key. */
+export function generatePublicApiKey(): string {
+  return `${PUBLIC_API_KEY_PREFIX}${randomBytes(24).toString('base64url')}`
+}
+
+/**
+ * Extract a raw public API key from the Authorization header, if present.
+ * Returns `null` when the header is absent or does not carry a `pk_` key.
+ */
+export function extractPublicApiKey(req: NextRequest): string | null {
+  const authHeader = req.headers.get('authorization') ?? ''
+  if (!authHeader.startsWith('Bearer ')) return null
+  const token = authHeader.slice(7).trim()
+  return token.startsWith(PUBLIC_API_KEY_PREFIX) ? token : null
+}
+
+/**
+ * Determine the scope required for a request path, if the path is one that
+ * public API keys may access. Returns `null` for any other path.
+ */
+export function requiredScopeForPath(pathname: string): PublicApiKeyScope | null {
+  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname
+  return PUBLIC_API_KEY_ROUTE_SCOPES[normalized] ?? null
+}
+
+/**
+ * Authenticate a public API key and enforce read-only scope access.
+ *
+ * - Only GET requests to the documented read-only endpoints are permitted.
+ * - The key must exist, be unrevoked, unexpired, and hold the scope required
+ *   by the request path.
+ *
+ * Returns a `PublicApiKeyContext` on success, or a `NextResponse` error.
+ */
+export async function requirePublicApiKey(
+  req: NextRequest
+): Promise<PublicApiKeyContext | NextResponse> {
+  const rawKey = extractPublicApiKey(req)
+  if (!rawKey) {
+    return NextResponse.json({ error: 'Missing API key' }, { status: 401 })
+  }
+
+  if (req.method !== 'GET') {
+    return NextResponse.json(
+      { error: 'API keys are read-only' },
+      { status: 403 }
+    )
+  }
+
+  const requiredScope = requiredScopeForPath(req.nextUrl.pathname)
+  if (!requiredScope) {
+    return NextResponse.json(
+      { error: 'API key is not permitted for this endpoint' },
+      { status: 403 }
+    )
+  }
+
+  const db = createServiceClient()
+  const { data, error } = await db
+    .from('api_keys')
+    .select('id, cooperative_id, key_hash, scopes, revoked_at, expires_at')
+    .eq('key_hash', hashApiKey(rawKey))
+    .maybeSingle()
+
+  if (error || !data) {
+    return NextResponse.json({ error: 'Invalid API key' }, { status: 401 })
+  }
+
+  const record = data as ApiKeyRecord
+
+  if (record.revoked_at) {
+    await auditLog({
+      action: 'auth.revoked_api_key',
+      metadata: { keyId: record.id, path: req.nextUrl.pathname },
+    })
+    return NextResponse.json({ error: 'API key has been revoked' }, { status: 401 })
+  }
+
+  if (record.expires_at && new Date(record.expires_at).getTime() <= Date.now()) {
+    return NextResponse.json({ error: 'API key has expired' }, { status: 401 })
+  }
+
+  const granted = (record.scopes ?? []).filter((scope): scope is PublicApiKeyScope =>
+    (PUBLIC_API_KEY_SCOPES as readonly string[]).includes(scope)
+  )
+
+  if (!granted.includes(requiredScope)) {
+    return NextResponse.json(
+      { error: `API key lacks required scope: ${requiredScope}` },
+      { status: 403 }
+    )
+  }
+
+  return {
+    keyId: record.id,
+    cooperativeId: record.cooperative_id,
+    scopes: granted,
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Refresh-token session management (issue #770)
 //
 // Refresh tokens are stored hashed in the `refresh_tokens` table. Each token

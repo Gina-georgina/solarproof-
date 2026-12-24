@@ -146,7 +146,10 @@ export async function POST(req: NextRequest) {
     .maybeSingle()
 
   if (existing) {
-    return NextResponse.json({ error: 'A meter with this public key already exists' }, { status: 409 })
+    return NextResponse.json(
+      { error: 'This public key is already registered to another meter' },
+      { status: 409 }
+    )
   }
 
   const { data, error } = await db
@@ -161,7 +164,16 @@ export async function POST(req: NextRequest) {
     .select()
     .single()
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+  if (error) {
+    // Handle race condition / global UNIQUE constraint violation on pubkey_hex
+    if (error.code === '23505') {
+      return NextResponse.json(
+        { error: 'This public key is already registered to another meter' },
+        { status: 409 }
+      )
+    }
+    return NextResponse.json({ error: error.message }, { status: 500 })
+  }
   // Return full row including api_key — only shown once at registration
   return NextResponse.json(data, { status: 201 })
 }

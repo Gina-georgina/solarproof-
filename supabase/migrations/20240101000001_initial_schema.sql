@@ -12,7 +12,7 @@ create table meters (
   id uuid primary key default gen_random_uuid(),
   cooperative_id uuid not null references cooperatives(id) on delete cascade,
   serial_number text not null unique,
-  pubkey_hex text not null,   -- Ed25519 public key (64 hex chars = 32 bytes)
+  pubkey_hex text not null unique,   -- Ed25519 public key (64 hex chars = 32 bytes), globally unique
   active boolean not null default true,
   created_at timestamptz not null default now()
 );

@@ -132,6 +132,43 @@ describe('POST /api/meters', () => {
     `)
   })
 
+  it('returns 409 when pubkey is already registered by a different cooperative', async () => {
+    mockDb({ existing: { id: 'other-coop-meter', cooperative_id: 'coop-2' } })
+    const res = await POST(makeRequest(VALID_BODY))
+    expect(res.status).toBe(409)
+    const json = await res.json()
+    expect(json.error).toMatch(/already exists/i)
+    expect(json.error).toMatch(/pubkey|public key/i)
+  })
+
+  it('returns 409 when insert fails with a unique violation', async () => {
+    const insertSingle = vi.fn().mockResolvedValue({
+      data: null,
+      error: { code: '23505', message: 'duplicate key value violates unique constraint "meters_pubkey_hex_key"' },
+    })
+    vi.mocked(createServiceClient).mockReturnValue({
+      from: vi.fn().mockReturnValue({
+        select: vi.fn().mockImplementation((_fields, options) => {
+          if (options?.count) return Promise.resolve({ count: 0, error: null })
+          return {
+            eq: vi.fn().mockReturnValue({
+              maybeSingle: vi.fn().mockResolvedValue({ data: null }),
+              single: vi.fn().mockResolvedValue({ data: { account_type: 'cooperative' }, error: null }),
+            }),
+          }
+        }),
+        insert: vi.fn().mockReturnValue({
+          select: vi.fn().mockReturnValue({ single: insertSingle }),
+        }),
+      }),
+    } as unknown as ReturnType<typeof createServiceClient>)
+
+    const res = await POST(makeRequest(VALID_BODY))
+    expect(res.status).toBe(409)
+    const json = await res.json()
+    expect(json.error).toMatch(/already exists/i)
+  })
+
   it('returns 201 when meter is registered successfully', async () => {
     mockDb()
     const res = await POST(makeRequest(VALID_BODY))
