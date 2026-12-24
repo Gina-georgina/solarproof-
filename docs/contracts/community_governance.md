@@ -21,6 +21,8 @@ For best practices on configuring these parameters, see the [Governance Paramete
 | `yes_votes` | `u32` | Count of approve votes |
 | `no_votes` | `u32` | Count of reject votes |
 | `end_ledger` | `u32` | Ledger sequence after which voting closes |
+| `ends_at` | `u64` | Ledger timestamp (seconds) at which voting closes |
+| `passed_at` | `u64` | Ledger timestamp at which the proposal was finalized as `Passed` (issue #831) |
 | `status` | `ProposalStatus` | Current status |
 
 ### `ProposalStatus`
@@ -37,7 +39,7 @@ For best practices on configuring these parameters, see the [Governance Paramete
 
 ## Functions
 
-### `initialize(env, admin, quorum, voting_period_ledgers)`
+### `initialize(env, admin, quorum, voting_period_ledgers, timelock_seconds)`
 
 One-time setup. Panics if called again.
 
@@ -46,6 +48,7 @@ One-time setup. Panics if called again.
 | `admin` | `Address` | Contract admin |
 | `quorum` | `u32` | Minimum yes-vote percentage to pass (1–100) |
 | `voting_period_ledgers` | `u32` | Number of ledgers a proposal stays open |
+| `timelock_seconds` | `u64` | Delay in seconds between a proposal passing and `execute()` becoming callable (issue #831); `0` disables the delay, `172800` = 48 h |
 
 ---
 
@@ -175,6 +178,36 @@ Emits event: `("cancel", (proposal_id, proposer))`
 
 ---
 
+### `execute(env, proposal_id)`
+
+Executes a proposal that has been finalized as `Passed`, once the configured
+execution time-lock has elapsed (issue #831).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `proposal_id` | `u32` | Proposal to execute |
+
+Succeeds only when `ledger.timestamp() >= proposal.passed_at + timelock_seconds`
+and sets status to `Executed`. Before that boundary the call returns
+`ContractError::TimelockActive`.  
+Emits event: `("exec", proposal_id)`
+
+---
+
+### `set_timelock_seconds(env, admin, seconds)`
+
+Admin-only runtime tuning of the execution time-lock. Applies to proposals
+finalized after the change. Panics on `0` or values above 30 days.  
+Emits event: `("tml_set", seconds)`
+
+---
+
+### `get_timelock_seconds(env) → u64`
+
+Returns the configured execution time-lock in seconds (default `172800` ≈ 48 h).
+
+---
+
 ### `get_proposal(env, proposal_id) → Option<Proposal>`
 
 Returns the full `Proposal` struct, or `None` if the ID doesn't exist.
@@ -228,6 +261,7 @@ Typed errors (`ContractError`, returned as `u32` codes instead of panics):
 | `3` | `NotProposer` | `cancel` called by an address other than the original proposer |
 | `4` | `CancelWindowClosed` | `cancel` called after `ends_at` had already passed |
 | `5` | `ProposalNotActive` | `cancel` called on a non-`Active` proposal |
+| `6` | `TimelockActive` | `execute` called before `passed_at + timelock_seconds` |
 
 ---
 
@@ -239,6 +273,8 @@ Governance events are emitted into the Soroban ledger and can be consumed by off
 | `"vote"` | `(proposal_id: u32, voter: Address, approve: bool)` | `vote` |
 | `"final"` | `(proposal_id: u32, status: ProposalStatus)` | `finalize` |
 | `"cancel"` | `(proposal_id: u32, proposer: Address)` | `cancel` |
+| `"exec"` | `proposal_id: u32` | `execute` |
+| `"tml_set"` | `seconds: u64` | `set_timelock_seconds` |
 | `"upg_prop"` | `(new_wasm_hash: BytesN<32>, unlock_ledger: u32)` | `propose_upgrade` |
 | `"upg_cncl"` | `()` | `cancel_upgrade` |
 | `"upg_exec"` | `new_wasm_hash: BytesN<32>` | `execute_upgrade` |

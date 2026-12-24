@@ -15,7 +15,11 @@ use soroban_sdk::{
 };
 
 const VOTING_PERIOD: u32 = 100;
-const EXECUTE_TIMELOCK: u32 = 8_640;
+/// Voting period in seconds (10 s per ledger) — used to satisfy the
+/// ledger-timestamp deadline enforced by finalize().
+const VOTING_PERIOD_SECONDS: u64 = 1_010;
+/// Execution time-lock configured for the lifecycle suite (48 h, issue #831).
+const EXECUTE_TIMELOCK_SECONDS: u64 = 172_800;
 
 fn setup() -> (Env, CommunityGovernanceClient<'static>) {
     let env = Env::default();
@@ -24,7 +28,7 @@ fn setup() -> (Env, CommunityGovernanceClient<'static>) {
     let client = CommunityGovernanceClient::new(&env, &id);
     let admin = soroban_sdk::Address::generate(&env);
     // quorum=100 (1%), voting_period=100 ledgers
-    client.initialize(&admin, &100_u32, &VOTING_PERIOD);
+    client.initialize(&admin, &100_u32, &VOTING_PERIOD, &0_u64);
     (env, client)
 }
 
@@ -49,18 +53,28 @@ fn lifecycle_pass_and_execute() {
         client.vote(&soroban_sdk::Address::generate(&env), &id, &true);
     }
 
-    // Advance past voting period
+    // Advance past voting period (sequence + timestamp deadline)
     env.ledger()
         .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    env.ledger()
+        .with_mut(|l| l.timestamp += VOTING_PERIOD_SECONDS);
+    env.ledger()
+        .with_mut(|l| l.timestamp += VOTING_PERIOD_SECONDS);
     client.finalize(&id);
 
     let proposal = client.get_proposal(&id).unwrap();
     assert_eq!(proposal.status, ProposalStatus::Passed);
     assert_eq!(proposal.yes_votes, 3);
 
-    // Advance past execution timelock
+    // Before the 48 h time-lock elapses, execute() returns TimelockActive.
+    assert_eq!(
+        client.try_execute(&id),
+        Err(Ok(ContractError::TimelockActive))
+    );
+
+    // Advance past execution time-lock (ledger timestamp)
     env.ledger()
-        .with_mut(|l| l.sequence_number += EXECUTE_TIMELOCK);
+        .with_mut(|l| l.timestamp += EXECUTE_TIMELOCK_SECONDS);
     client.execute(&id);
 
     assert_eq!(
@@ -85,6 +99,8 @@ fn lifecycle_reject_blocks_execution() {
 
     env.ledger()
         .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    env.ledger()
+        .with_mut(|l| l.timestamp += VOTING_PERIOD_SECONDS);
     client.finalize(&id);
 
     assert_eq!(
@@ -115,6 +131,8 @@ fn lifecycle_quorum_not_met_blocks_execution() {
 
     env.ledger()
         .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    env.ledger()
+        .with_mut(|l| l.timestamp += VOTING_PERIOD_SECONDS);
     client.finalize(&id);
 
     // 1 yes / 2 total = 50% < 51% threshold → Rejected
@@ -143,6 +161,8 @@ fn lifecycle_expired_proposal_cannot_execute() {
     // No votes cast — advance past voting period
     env.ledger()
         .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    env.ledger()
+        .with_mut(|l| l.timestamp += VOTING_PERIOD_SECONDS);
     client.finalize(&id);
 
     assert_eq!(
@@ -183,6 +203,8 @@ fn lifecycle_finalize_before_deadline_fails() {
     // Once the deadline passes, finalization succeeds.
     env.ledger()
         .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    env.ledger()
+        .with_mut(|l| l.timestamp += VOTING_PERIOD_SECONDS);
     client.finalize(&id);
     assert_eq!(
         client.get_proposal(&id).unwrap().status,
@@ -238,6 +260,8 @@ fn active_proposals_filters_finalized() {
     // Advance past the voting period and finalize the three non-active ones.
     env.ledger()
         .with_mut(|l| l.sequence_number += VOTING_PERIOD + 1);
+    env.ledger()
+        .with_mut(|l| l.timestamp += VOTING_PERIOD_SECONDS);
     client.finalize(&passed);
     client.finalize(&rejected);
     client.finalize(&expired);

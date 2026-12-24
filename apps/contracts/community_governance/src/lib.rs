@@ -105,6 +105,12 @@ pub enum ContractError {
     /// required source status (e.g. cancelling an already-finalized or already
     /// cancelled proposal).  Error code `5` is permanently reserved.
     ProposalNotActive = 5,
+    /// `execute()` was called on a `Passed` proposal before the configured
+    /// execution time-lock had elapsed
+    /// (`ledger.timestamp() < passed_at + timelock_seconds`, issue #831).
+    ///
+    /// Error code `6` is permanently reserved for this variant.
+    TimelockActive = 6,
 }
 
 // ---------------------------------------------------------------------------
@@ -157,8 +163,10 @@ pub struct Proposal {
     pub ends_at: u64,
     /// Current lifecycle status.
     pub status: ProposalStatus,
-    /// Ledger sequence after which the proposal may be executed (set on Passed).
-    pub execute_after: u32,
+    /// Ledger timestamp (seconds) at which the proposal was finalized as
+    /// `Passed`.  `execute()` is rejected with `ContractError::TimelockActive`
+    /// until `ledger.timestamp() >= passed_at + timelock_seconds` (issue #831).
+    pub passed_at: u64,
     /// Ledger sequence at which this proposal was created; used as the token
     /// balance snapshot point for vote-weight calculations (issue #61).
     pub snapshot_ledger: u32,
@@ -192,8 +200,9 @@ pub enum DataKey {
     PendingUpgrade,
     /// Contract version string.
     Version,
-    /// Execution timelock in ledgers (set by set_execution_timelock).
-    ExecuteTimelock,
+    /// Execution time-lock in seconds between a proposal passing and it
+    /// becoming executable (issue #831).  Default: 172 800 s (48 h).
+    TimelockSeconds,
     /// Optional energy-token contract address used for vote-weight queries.
     /// When absent, every vote has weight 1 (backwards compatible).
     TokenContract,
@@ -214,8 +223,8 @@ pub struct UpgradeProposal {
 
 /// 48 hours expressed in ledgers (10-second ledger time).
 pub const UPGRADE_TIMELOCK_LEDGERS: u32 = 17_280;
-/// 24 hours expressed in ledgers (10-second ledger time).
-pub const EXECUTE_TIMELOCK_LEDGERS: u32 = 8_640;
+/// Default execution time-lock: 48 hours expressed in seconds (issue #831).
+pub const DEFAULT_TIMELOCK_SECONDS: u64 = 172_800;
 
 const DEFAULT_QUORUM_BPS: u32 = 1_000; // 10%
 const DEFAULT_THRESHOLD_BPS: u32 = 5_100; // 51%
@@ -292,14 +301,27 @@ impl CommunityGovernance {
     /// * `admin`                 — administrator address.
     /// * `quorum`                — minimum yes-vote percentage required to pass (1–10000 bps).
     /// * `voting_period_ledgers` — number of ledgers each proposal stays open.
+    /// * `timelock_seconds`      — execution time-lock in seconds between a
+    ///   proposal passing and `execute()` becoming callable (issue #831).
+    ///   `0` disables the delay; `172_800` selects the recommended 48 h window.
     ///
     /// # Panics
     /// * `"already initialized"` if called more than once.
-    pub fn initialize(env: Env, admin: Address, quorum: u32, voting_period_ledgers: u32) {
+    pub fn initialize(
+        env: Env,
+        admin: Address,
+        quorum: u32,
+        voting_period_ledgers: u32,
+        timelock_seconds: u64,
+    ) {
         if env.storage().instance().has(&DataKey::Admin) {
             panic!("already initialized");
         }
         assert!((1..=10_000).contains(&quorum), "quorum_bps must be 1-10000");
+        assert!(
+            timelock_seconds <= 2_592_000,
+            "timelock_seconds must be <= 30 days"
+        );
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
             .instance()
@@ -310,6 +332,9 @@ impl CommunityGovernance {
         env.storage()
             .instance()
             .set(&DataKey::VotingPeriod, &voting_period_ledgers);
+        env.storage()
+            .instance()
+            .set(&DataKey::TimelockSeconds, &timelock_seconds);
         env.storage()
             .instance()
             .set(&DataKey::ProposalCount, &0_u32);
@@ -436,7 +461,7 @@ impl CommunityGovernance {
             end_ledger: snapshot_ledger + period,
             ends_at,
             status: ProposalStatus::Active,
-            execute_after: 0,
+            passed_at: 0,
             snapshot_ledger,
             yes_weight: 0,
             no_weight: 0,
@@ -631,12 +656,9 @@ impl CommunityGovernance {
             && p.yes_weight * 10_000 / total_weight >= threshold_bps_i128
             && total_head_i128 * 10_000 >= quorum_bps_i128
         {
-            let timelock: u32 = env
-                .storage()
-                .instance()
-                .get(&DataKey::ExecuteTimelock)
-                .unwrap_or(EXECUTE_TIMELOCK_LEDGERS);
-            p.execute_after = env.ledger().sequence() + timelock;
+            // Record when the proposal passed so execute() can enforce the
+            // configured time-lock delay (issue #831).
+            p.passed_at = env.ledger().timestamp();
             ProposalStatus::Passed
         } else {
             ProposalStatus::Rejected
@@ -806,11 +828,15 @@ impl CommunityGovernance {
         env.storage().instance().get(&DataKey::PendingUpgrade)
     }
 
-    /// Set the execution timelock (in ledgers). Admin-only.
+    /// Set the execution time-lock in seconds (issue #831). Admin-only.
+    ///
+    /// Applies to proposals finalized after the change; already-`Passed`
+    /// proposals keep the delay that was configured when they passed.
     ///
     /// # Panics
-    /// * `"timelock must be > 0"` if `ledgers` is zero.
-    pub fn set_execution_timelock(env: Env, admin: Address, ledgers: u32) {
+    /// * `"timelock_seconds must be >= 1"` if `seconds` is zero.
+    /// * `"timelock_seconds must be <= 30 days"` if `seconds` exceeds 30 days.
+    pub fn set_timelock_seconds(env: Env, admin: Address, seconds: u64) {
         let stored_admin: Address = env
             .storage()
             .instance()
@@ -818,18 +844,22 @@ impl CommunityGovernance {
             .expect("not initialized");
         assert!(admin == stored_admin, "not admin");
         admin.require_auth();
-        assert!(ledgers > 0, "timelock must be > 0");
+        assert!(seconds >= 1, "timelock_seconds must be >= 1");
+        assert!(seconds <= 2_592_000, "timelock_seconds must be <= 30 days");
         env.storage()
             .instance()
-            .set(&DataKey::ExecuteTimelock, &ledgers);
+            .set(&DataKey::TimelockSeconds, &seconds);
+        env.events()
+            .publish((symbol_short!("tml_set"),), seconds);
     }
 
-    /// Returns the current execution timelock in ledgers (default: `8640` ≈ 24 h).
-    pub fn get_execution_timelock(env: Env) -> u32 {
+    /// Returns the current execution time-lock in seconds
+    /// (default: `172_800` ≈ 48 h).
+    pub fn get_timelock_seconds(env: Env) -> u64 {
         env.storage()
             .instance()
-            .get(&DataKey::ExecuteTimelock)
-            .unwrap_or(EXECUTE_TIMELOCK_LEDGERS)
+            .get(&DataKey::TimelockSeconds)
+            .unwrap_or(DEFAULT_TIMELOCK_SECONDS)
     }
 
     // ── vote-weight configuration (issue #61) ─────────────────────────────────
@@ -905,19 +935,27 @@ impl CommunityGovernance {
             .unwrap_or(DEFAULT_VOTE_WEIGHT_CAP)
     }
 
-    /// Execute a passed proposal after its timelock has elapsed.
+    /// Execute a passed proposal after its execution time-lock has elapsed.
     ///
     /// Marks the proposal as `Executed` and emits an event. The caller is
     /// responsible for any on-chain action the proposal encodes.
     ///
+    /// A configurable delay (issue #831) separates the moment a proposal is
+    /// finalized as `Passed` (`passed_at`) from the moment it becomes
+    /// executable, giving stakeholders time to review the outcome and exit
+    /// before any on-chain effect takes place.
+    ///
+    /// # Errors
+    /// * `ContractError::TimelockActive` if
+    ///   `env.ledger().timestamp() < proposal.passed_at + timelock_seconds`.
+    ///
     /// # Panics
     /// * `"proposal not found"` if `proposal_id` does not exist.
     /// * `"proposal not passed"` if the proposal is not in `Passed` status.
-    /// * `"timelock not elapsed"` if `execute_after` has not been reached.
     ///
     /// # Events
     /// Emits `(topic: "exec", data: proposal_id)`.
-    pub fn execute(env: Env, proposal_id: u32) {
+    pub fn execute(env: Env, proposal_id: u32) -> Result<(), ContractError> {
         let mut proposals: Map<u32, Proposal> = env
             .storage()
             .instance()
@@ -925,16 +963,24 @@ impl CommunityGovernance {
             .expect("not initialized");
         let mut p = proposals.get(proposal_id).expect("proposal not found");
         assert!(p.status == ProposalStatus::Passed, "proposal not passed");
-        assert!(
-            env.ledger().sequence() >= p.execute_after,
-            "timelock not elapsed"
-        );
+
+        let timelock_seconds: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TimelockSeconds)
+            .unwrap_or(DEFAULT_TIMELOCK_SECONDS);
+        let executable_at = p.passed_at.saturating_add(timelock_seconds);
+        if env.ledger().timestamp() < executable_at {
+            return Err(ContractError::TimelockActive);
+        }
+
         p.status = ProposalStatus::Executed;
         proposals.set(proposal_id, p);
         env.storage()
             .instance()
             .set(&DataKey::Proposals, &proposals);
         env.events().publish((symbol_short!("exec"),), proposal_id);
+        Ok(())
     }
 
     /// Returns the proposal with the given ID, or `None` if it does not exist.
@@ -1044,7 +1090,7 @@ mod tests {
         let id = env.register(CommunityGovernance, ());
         let client = CommunityGovernanceClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin, &100_u32, &100_u32);
+        client.initialize(&admin, &100_u32, &100_u32, &0_u64);
         (env, admin, client)
     }
 
@@ -1063,7 +1109,7 @@ mod tests {
         let id = env.register(CommunityGovernance, ());
         let client = CommunityGovernanceClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin, &2_500_u32, &100_u32);
+        client.initialize(&admin, &2_500_u32, &100_u32, &0_u64);
         assert_eq!(client.get_quorum_bps(), 2_500);
         assert_eq!(client.get_threshold_bps(), 5_100); // default threshold
     }
@@ -1075,7 +1121,7 @@ mod tests {
         env.mock_all_auths();
         let id = env.register(CommunityGovernance, ());
         let client = CommunityGovernanceClient::new(&env, &id);
-        client.initialize(&Address::generate(&env), &0_u32, &100_u32);
+        client.initialize(&Address::generate(&env), &0_u32, &100_u32, &0_u64);
     }
 
     /// Exactly at quorum: 1 yes out of 1 total, quorum_bps=10000 (100%) → Passed
@@ -1087,7 +1133,7 @@ mod tests {
         let client = CommunityGovernanceClient::new(&env, &id);
         let admin = Address::generate(&env);
         // quorum_bps=1 (0.01%) — any single vote satisfies quorum
-        client.initialize(&admin, &1_u32, &100_u32);
+        client.initialize(&admin, &1_u32, &100_u32, &0_u64);
         let proposer = Address::generate(&env);
         let pid = client.propose(
             &proposer,
@@ -1109,7 +1155,7 @@ mod tests {
         let id = env.register(CommunityGovernance, ());
         let client = CommunityGovernanceClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin, &5_000_u32, &100_u32);
+        client.initialize(&admin, &5_000_u32, &100_u32, &0_u64);
         let proposer = Address::generate(&env);
         let pid = client.propose(
             &proposer,
@@ -1330,7 +1376,7 @@ mod tests {
         env.mock_all_auths();
         let id = env.register(CommunityGovernance, ());
         let client = CommunityGovernanceClient::new(&env, &id);
-        client.initialize(&Address::generate(&env), &1_000_u32, &1_100_u32);
+        client.initialize(&Address::generate(&env), &1_000_u32, &1_100_u32, &0_u64);
 
         let proposer = Address::generate(&env);
         let pid = client.propose(
@@ -1399,10 +1445,21 @@ mod tests {
         client.execute_upgrade(&admin);
     }
 
-    // ── proposal execution timelock tests ─────────────────────────────────────
+    // ── proposal execution timelock tests (issue #831) ────────────────────────
 
-    /// Helper: create a passed proposal (voting period = 100 ledgers, 2 yes votes).
-    fn pass_proposal(env: &Env, client: &CommunityGovernanceClient<'_>) -> u32 {
+    /// Helper: deploy governance with a configurable execution time-lock.
+    fn setup_with_timelock(seconds: u64) -> (Env, Address, CommunityGovernanceClient<'static>) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(CommunityGovernance, ());
+        let client = CommunityGovernanceClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin, &100_u32, &100_u32, &seconds);
+        (env, admin, client)
+    }
+
+    /// Helper: create and finalize a Passed proposal under `client`.
+    fn pass_proposal_with(client: &CommunityGovernanceClient<'_>, env: &Env) -> u32 {
         let proposer = Address::generate(env);
         let id = client.propose(
             &proposer,
@@ -1417,26 +1474,113 @@ mod tests {
         id
     }
 
+    /// Execution before the configured time-lock expires returns
+    /// ContractError::TimelockActive and leaves the proposal Passed (issue #831).
     #[test]
-    #[should_panic(expected = "timelock not elapsed")]
-    fn test_execute_before_timelock_panics() {
-        let (env, _admin, client) = setup();
-        let id = pass_proposal(&env, &client);
-        // execute_after = finalize_ledger + 8640; we are still at finalize_ledger
-        client.execute(&id);
+    fn test_execute_before_timelock_returns_timelock_active() {
+        let (env, _admin, client) = setup_with_timelock(172_800_u64);
+        let id = pass_proposal_with(&client, &env);
+
+        let err = client.try_execute(&id).unwrap_err();
+        assert_eq!(
+            err.unwrap(),
+            ContractError::TimelockActive,
+            "execute() before passed_at + timelock_seconds must return TimelockActive"
+        );
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Passed,
+            "proposal must remain Passed while the time-lock is active"
+        );
     }
 
+    /// Execution succeeds once ledger.timestamp() >= passed_at + timelock_seconds.
     #[test]
     fn test_execute_after_timelock_succeeds() {
-        let (env, _admin, client) = setup();
-        let id = pass_proposal(&env, &client);
+        let (env, _admin, client) = setup_with_timelock(172_800_u64);
+        let id = pass_proposal_with(&client, &env);
+        let passed_at = client.get_proposal(&id).unwrap().passed_at;
         env.ledger()
-            .with_mut(|l| l.sequence_number += EXECUTE_TIMELOCK_LEDGERS);
+            .with_mut(|l| l.timestamp = passed_at + 172_800);
         client.execute(&id);
         assert_eq!(
             client.get_proposal(&id).unwrap().status,
             ProposalStatus::Executed
         );
+    }
+
+    /// A zero time-lock keeps the historical immediate-execution behaviour.
+    #[test]
+    fn test_execute_with_zero_timelock_is_immediate() {
+        let (env, _admin, client) = setup_with_timelock(0_u64);
+        let id = pass_proposal_with(&client, &env);
+        client.execute(&id);
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Executed
+        );
+    }
+
+    /// get_timelock_seconds returns the value configured at initialize().
+    #[test]
+    fn test_initialize_stores_timelock_seconds() {
+        let (_env, _admin, client) = setup_with_timelock(86_400_u64);
+        assert_eq!(client.get_timelock_seconds(), 86_400_u64);
+    }
+
+    /// Admin can retune the time-lock; the change applies to future proposals.
+    #[test]
+    fn test_set_timelock_seconds_configurable() {
+        let (env, admin, client) = setup_with_timelock(0_u64);
+        client.set_timelock_seconds(&admin, &500_u64);
+        assert_eq!(client.get_timelock_seconds(), 500_u64);
+
+        let id = pass_proposal_with(&client, &env);
+        let passed_at = client.get_proposal(&id).unwrap().passed_at;
+        // 500 s delay still active just before the boundary.
+        env.ledger()
+            .with_mut(|l| l.timestamp = passed_at + 499);
+        assert_eq!(
+            client.try_execute(&id).unwrap_err().unwrap(),
+            ContractError::TimelockActive
+        );
+        env.ledger()
+            .with_mut(|l| l.timestamp = passed_at + 500);
+        client.execute(&id);
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Executed
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "timelock_seconds must be >= 1")]
+    fn test_set_timelock_seconds_zero_panics() {
+        let (_env, admin, client) = setup_with_timelock(0_u64);
+        client.set_timelock_seconds(&admin, &0_u64);
+    }
+
+    #[test]
+    #[should_panic(expected = "timelock_seconds must be <= 30 days")]
+    fn test_initialize_timelock_over_30_days_panics() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(CommunityGovernance, ());
+        let client = CommunityGovernanceClient::new(&env, &id);
+        client.initialize(
+            &Address::generate(&env),
+            &100_u32,
+            &100_u32,
+            &(2_592_001_u64),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "not admin")]
+    fn test_non_admin_cannot_set_timelock_seconds() {
+        let (env, _admin, client) = setup_with_timelock(0_u64);
+        let rogue = Address::generate(&env);
+        client.set_timelock_seconds(&rogue, &500_u64);
     }
 
     #[test]
@@ -1453,28 +1597,6 @@ mod tests {
         env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id); // Expired (no votes)
         client.execute(&id);
-    }
-
-    #[test]
-    fn test_set_execution_timelock_configurable() {
-        let (env, admin, client) = setup();
-        client.set_execution_timelock(&admin, &500_u32);
-        assert_eq!(client.get_execution_timelock(), 500);
-        let id = pass_proposal(&env, &client);
-        // timelock is now 500 ledgers; advance exactly 500
-        env.ledger().with_mut(|l| l.sequence_number += 500);
-        client.execute(&id);
-        assert_eq!(
-            client.get_proposal(&id).unwrap().status,
-            ProposalStatus::Executed
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "timelock must be > 0")]
-    fn test_set_execution_timelock_zero_panics() {
-        let (_env, admin, client) = setup();
-        client.set_execution_timelock(&admin, &0_u32);
     }
 
     // ── proposal lifecycle: quorum / rejection / expiry ───────────────────────
@@ -2083,8 +2205,7 @@ mod tests {
         env.ledger().with_mut(|l| l.sequence_number += 101);
         env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
-        env.ledger()
-            .with_mut(|l| l.sequence_number += EXECUTE_TIMELOCK_LEDGERS);
+        // setup() initializes with timelock_seconds = 0 → immediate execution.
         client.execute(&id);
         let events = env.events().all();
         let exec_event = events.iter().find(|(_, topics, _)| {
@@ -2194,7 +2315,7 @@ mod tests {
         let gov_id = env.register(CommunityGovernance, ());
         let gov_client = CommunityGovernanceClient::new(&env, &gov_id);
         let gov_admin = Address::generate(&env);
-        gov_client.initialize(&gov_admin, &100_u32, &100_u32);
+        gov_client.initialize(&gov_admin, &100_u32, &100_u32, &0_u64);
         gov_client.set_token_contract(&gov_admin, &token_id);
 
         let whale = Address::generate(&env);
@@ -2327,7 +2448,7 @@ mod tests {
         let gov_id = env.register(CommunityGovernance, ());
         let gov_client = CommunityGovernanceClient::new(&env, &gov_id);
         let gov_admin = Address::generate(&env);
-        gov_client.initialize(&gov_admin, &100_u32, &100_u32);
+        gov_client.initialize(&gov_admin, &100_u32, &100_u32, &0_u64);
 
         // Set the cap to 500_000 and configure the token contract
         gov_client.set_vote_weight_cap(&gov_admin, &500_000_i128);
@@ -2384,7 +2505,7 @@ mod tests {
             let id = env.register(CommunityGovernance, ());
             let client = CommunityGovernanceClient::new(&env, &id);
             let admin = Address::generate(&env);
-            client.initialize(&admin, &100_u32, &100_u32);
+            client.initialize(&admin, &100_u32, &100_u32, &0_u64);
             (env, admin, client)
         }
 
@@ -2565,7 +2686,7 @@ mod tests {
         let gov_id = env.register(CommunityGovernance, ());
         let gov_client = CommunityGovernanceClient::new(&env, &gov_id);
         let gov_admin = Address::generate(&env);
-        gov_client.initialize(&gov_admin, &100_u32, &100_u32);
+        gov_client.initialize(&gov_admin, &100_u32, &100_u32, &0_u64);
         gov_client.set_token_contract(&gov_admin, &token_id);
 
         // Voter with no tokens

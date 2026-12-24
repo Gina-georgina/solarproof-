@@ -228,12 +228,14 @@ Cooperative governance contract for proposal creation, voting, and proposal fina
 
 ### Public functions
 
-- `initialize(admin: Address, quorum: u32, voting_period_ledgers: u32)`
+- `initialize(admin: Address, quorum: u32, voting_period_ledgers: u32, timelock_seconds: u64)`
   - `admin`: contract administrator
   - `quorum`: pass threshold as percentage (1..100)
   - `voting_period_ledgers`: ledger span for voting
+  - `timelock_seconds`: execution time-lock in seconds between a proposal
+    passing and `execute()` becoming callable (issue #831); `0` disables it
   - Returns: `()`
-  - Errors: `already initialized`, `quorum must be 1-100`
+  - Errors: `already initialized`, `quorum must be 1-100`, `timelock_seconds must be <= 30 days`
 
 - `propose(proposer: Address, title: String, description: String) -> u32`
   - `proposer`: address creating the proposal
@@ -268,6 +270,23 @@ Cooperative governance contract for proposal creation, voting, and proposal fina
     `ledger.timestamp() < ends_at`; cancellation is terminal
   - Emits: `cancelled` event `(proposal_id, proposer)`
 
+- `execute(proposal_id: u32)`
+  - `proposal_id`: target proposal
+  - Returns: `()`
+  - Errors: `proposal not found`, `proposal not passed`, `TimelockActive` (6)
+  - Logic: succeeds once `ledger.timestamp() >= passed_at + timelock_seconds`;
+    sets status to `Executed` (issue #831 time-lock between pass and execution)
+  - Emits: `exec` event `(proposal_id)`
+
+- `set_timelock_seconds(admin: Address, seconds: u64)`
+  - `seconds`: new execution time-lock in seconds (1..2_592_000)
+  - Returns: `()`
+  - Authorization: requires `admin` signature
+  - Emits: `timelock_set` event `(seconds)`
+
+- `get_timelock_seconds() -> u64`
+  - Returns the configured execution time-lock in seconds (default `172800`)
+
 - `get_proposal(proposal_id: u32) -> Option<Proposal>`
   - Returns stored proposal or `None`
 
@@ -289,6 +308,9 @@ Cooperative governance contract for proposal creation, voting, and proposal fina
 - `cancelled`: published on successful `cancel`
   - Topics: `(Symbol("cancel"),)`
   - Data: `(proposal_id: u32, proposer: Address)`
+- `exec`: published on successful `execute`
+  - Topics: `(Symbol("exec"),)`
+  - Data: `(proposal_id: u32)`
 - `admin_rotated`: published on successful `rotate_admin`
   - Topics: `(Symbol("admin_rotated"),)`
   - Data: `(old_admin: Address, new_admin: Address)`
