@@ -210,3 +210,71 @@ fn approve_overflow_guard_returns_typed_error() {
     let result = client.try_approve(&owner, &spender, &-1_i128);
     assert_eq!(result, Err(Ok(ContractError::AmountMustBeNonNegative)));
 }
+
+// ── time-limited allowance expiry (#846) ─────────────────────────────────────
+//
+// TODO(#846): SEP-41 allowances have no built-in expiry yet. These tests are
+// written against the planned `approve_with_expiry(owner, spender, amount,
+// expires_at)` entry point and are `#[ignore]`d until the feature lands so the
+// contract test suite is in place before the feature is merged. Remove the
+// `#[ignore]` attributes once the entry point exists.
+
+const ALLOWANCE_TTL: u64 = 1_000;
+
+#[test]
+#[ignore = "TODO(#846): awaiting time-limited allowance feature"]
+fn transfer_from_fails_after_allowance_expires() {
+    let (env, client) = setup();
+    let owner = Address::generate(&env);
+    let spender = Address::generate(&env);
+    let to = Address::generate(&env);
+
+    env.ledger().set_timestamp(100);
+    client.mint(&owner, &100_i128);
+    client.approve_with_expiry(&owner, &spender, &50_i128, &(100 + ALLOWANCE_TTL));
+
+    // Advance ledger time past the expiry timestamp.
+    env.ledger().set_timestamp(100 + ALLOWANCE_TTL + 1);
+
+    // transfer_from must fail once the allowance has expired.
+    client.transfer_from(&spender, &owner, &to, &10_i128);
+}
+
+#[test]
+#[ignore = "TODO(#846): awaiting time-limited allowance feature"]
+fn transfer_from_succeeds_before_allowance_expires() {
+    let (env, client) = setup();
+    let owner = Address::generate(&env);
+    let spender = Address::generate(&env);
+    let to = Address::generate(&env);
+
+    env.ledger().set_timestamp(100);
+    client.mint(&owner, &100_i128);
+    client.approve_with_expiry(&owner, &spender, &50_i128, &(100 + ALLOWANCE_TTL));
+
+    // Still one second before expiry — the allowance is valid.
+    env.ledger().set_timestamp(100 + ALLOWANCE_TTL - 1);
+
+    client.transfer_from(&spender, &owner, &to, &10_i128);
+    assert_eq!(client.balance(&to), 10_i128);
+    assert_eq!(client.balance(&owner), 90_i128);
+}
+
+#[test]
+#[ignore = "TODO(#846): awaiting time-limited allowance feature"]
+fn allowance_expiry_exactly_at_current_ledger_timestamp() {
+    let (env, client) = setup();
+    let owner = Address::generate(&env);
+    let spender = Address::generate(&env);
+    let to = Address::generate(&env);
+
+    env.ledger().set_timestamp(100);
+    client.mint(&owner, &100_i128);
+    client.approve_with_expiry(&owner, &spender, &50_i128, &(100 + ALLOWANCE_TTL));
+
+    // Boundary: ledger timestamp equals the expiry timestamp exactly.
+    // Expiry is exclusive, so the allowance is no longer usable here.
+    env.ledger().set_timestamp(100 + ALLOWANCE_TTL);
+
+    client.transfer_from(&spender, &owner, &to, &10_i128);
+}

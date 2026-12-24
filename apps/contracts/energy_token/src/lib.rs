@@ -67,6 +67,8 @@ pub enum DataKey {
     Paused,
     /// Allowance: (from, spender) -> i128
     Allowance(Address, Address),
+    /// Allowance expiry: (from, spender) -> u64 (ledger timestamp, seconds)
+    AllowanceExpiry(Address, Address),
     /// Retired: address -> bool
     Retired(Address),
 }
@@ -170,9 +172,12 @@ impl EnergyToken {
     // ── SEP-41 allowance / approve ───────────────────────────────────────────
 
     /// Returns the amount `spender` is allowed to spend on behalf of `from`.
-    /// Returns `0` if no allowance has been set.
+    /// Returns `0` if no allowance has been set or if the allowance has expired.
     #[must_use]
     pub fn allowance(env: Env, from: Address, spender: Address) -> i128 {
+        if Self::is_allowance_expired(&env, &from, &spender) {
+            return 0;
+        }
         env.storage()
             .persistent()
             .get(&DataKey::Allowance(from, spender))
@@ -221,6 +226,15 @@ impl EnergyToken {
         Ok(())
     }
 
+    /// Returns the expiry timestamp of the allowance granted by `from` to
+    /// `spender`, or `None` if the allowance has no expiry.
+    #[must_use]
+    pub fn allowance_expiry(env: Env, from: Address, spender: Address) -> Option<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AllowanceExpiry(from, spender))
+    }
+
     /// Transfer `amount` tokens from `from` to `to` using caller's allowance.
     ///
     /// # Arguments
@@ -236,6 +250,7 @@ impl EnergyToken {
     /// * `"amount must be positive"` if `amount <= 0`.
     /// * `"contract is paused"` if the contract is paused.
     /// * `"token is retired"` if `from` has been retired.
+    /// * `"allowance expired"` if the allowance's expiry timestamp has been reached.
     /// * `"insufficient allowance"` if `spender`'s allowance is less than `amount`.
     /// * `"insufficient balance"` if `from` has fewer tokens than `amount`.
     ///
@@ -275,6 +290,7 @@ impl EnergyToken {
     /// # Panics
     /// * `"amount must be positive"` if `amount <= 0`.
     /// * `"contract is paused"` if the contract is paused.
+    /// * `"allowance expired"` if the allowance's expiry timestamp has been reached.
     /// * `"insufficient allowance"` if `spender`'s allowance is less than `amount`.
     /// * `"insufficient balance"` if `from` has fewer tokens than `amount`.
     ///
@@ -2001,3 +2017,7 @@ mod storage_cost_tests;
 #[cfg(test)]
 #[allow(clippy::pedantic)]
 mod option_none_edge_cases_test;
+
+#[cfg(test)]
+#[allow(clippy::pedantic)]
+mod allowance_expiry_tests;
