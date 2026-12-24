@@ -123,20 +123,29 @@ export async function checkConnectionPool(): Promise<CheckResult> {
   }
 }
 
+/**
+ * Redis is a cache/rate-limit accelerator only; the database is authoritative.
+ * When Redis is unreachable these checks must never throw — they report
+ * `degraded` (not configured) or `error` (unreachable) so callers can keep
+ * serving traffic from the DB fallback path.
+ */
 export async function checkRedisUpstash(): Promise<CheckResult> {
   const start = Date.now()
   const url = process.env.UPSTASH_REDIS_REST_URL
   const token = process.env.UPSTASH_REDIS_REST_TOKEN
-  if (!url) return { status: 'degraded', latency_ms: 0 }
+  if (!url) return { status: 'degraded', latency_ms: 0, error: 'UPSTASH_REDIS_REST_URL not configured' }
   try {
     const res = await withTimeout(
       fetch(`${url}/get/__health__`, { headers: token ? { Authorization: `Bearer ${token}` } : {} }),
       TIMEOUT_MS
     )
     const latency_ms = Date.now() - start
-    return { status: res.ok ? (latency_ms > DEGRADED_THRESHOLD_MS ? 'degraded' : 'ok') : 'error', latency_ms }
+    if (!res.ok) {
+      return { status: 'error', latency_ms, error: `HTTP ${res.status}` }
+    }
+    return { status: latency_ms > DEGRADED_THRESHOLD_MS ? 'degraded' : 'ok', latency_ms }
   } catch (err) {
-    return { status: 'error', latency_ms: Date.now() - start, error: String(err) }
+    return { status: 'error', latency_ms: Date.now() - start, error: 'unreachable' }
   }
 }
 
@@ -147,8 +156,11 @@ export async function checkRedisBull(): Promise<CheckResult> {
     const conn = getRedisConnection()
     const pong = await withTimeout(conn.ping(), TIMEOUT_MS)
     const latency_ms = Date.now() - start
-    return { status: pong === 'PONG' ? (latency_ms > DEGRADED_THRESHOLD_MS ? 'degraded' : 'ok') : 'error', latency_ms }
+    if (pong !== 'PONG') {
+      return { status: 'error', latency_ms, error: 'unexpected ping response' }
+    }
+    return { status: latency_ms > DEGRADED_THRESHOLD_MS ? 'degraded' : 'ok', latency_ms }
   } catch (err) {
-    return { status: 'error', latency_ms: Date.now() - start, error: String(err) }
+    return { status: 'error', latency_ms: Date.now() - start, error: 'unreachable' }
   }
 }

@@ -25,6 +25,14 @@ describe('GET /api/ready', () => {
     const body = await res.json()
     expect(body.status).toBe('ok')
     expect(body.checks.db).toBe(true)
+    expect(body).toMatchInlineSnapshot(`
+      {
+        "checks": {
+          "db": true,
+        },
+        "status": "ok",
+      }
+    `)
   })
 
   it('returns 503 when DB check fails', async () => {
@@ -34,5 +42,13 @@ describe('GET /api/ready', () => {
     const body = await res.json()
     expect(body.status).toBe('degraded')
     expect(body.checks.db).toBe(false)
+    expect(body).toMatchInlineSnapshot(`
+      {
+        "checks": {
+          "db": false,
+        },
+        "status": "degraded",
+      }
+    `)
   })
 })

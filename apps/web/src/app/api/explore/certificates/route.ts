@@ -6,12 +6,24 @@ export const dynamic = 'force-dynamic';
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
 
+const ENERGY_TYPES = ['solar', 'wind', 'hydro', 'biomass'] as const;
+type EnergyType = (typeof ENERGY_TYPES)[number];
+
+function parseEnergyType(value: string | null): EnergyType | null {
+  if (!value) return null;
+  const normalized = value.trim().toLowerCase();
+  return (ENERGY_TYPES as readonly string[]).includes(normalized)
+    ? (normalized as EnergyType)
+    : null;
+}
+
 interface CertificateRow {
   id: string;
   kwh: number;
   issued_at: string;
   expires_at: string | null;
   retired: boolean;
+  energy_type: string | null;
   cooperatives: { name: string } | { name: string }[] | null;
 }
 
@@ -68,6 +80,15 @@ export async function GET(request: NextRequest) {
   const dateTo = parseDate(searchParams.get('date_to'));
   const minKwh = parseNumber(searchParams.get('min_kwh'));
   const maxKwh = parseNumber(searchParams.get('max_kwh'));
+  const energyTypeParam = searchParams.get('energy_type');
+  const energyType = parseEnergyType(energyTypeParam);
+
+  if (energyTypeParam && energyTypeParam.trim() !== '' && !energyType) {
+    return NextResponse.json(
+      { error: `Invalid energy_type. Must be one of: ${ENERGY_TYPES.join(', ')}` },
+      { status: 400 }
+    );
+  }
 
   const supabase = createClient(supabaseUrl, supabaseAnonKey, {
     auth: { persistSession: false, autoRefreshToken: false },
@@ -79,7 +100,7 @@ export async function GET(request: NextRequest) {
   let query = supabase
     .from('certificates')
     .select(
-      'id, kwh, issued_at, expires_at, retired, cooperatives!inner(name)',
+      'id, kwh, issued_at, expires_at, retired, energy_type, cooperatives!inner(name)',
       { count: 'exact' }
     )
     .eq('verified', true)
@@ -106,6 +127,10 @@ export async function GET(request: NextRequest) {
     query = query.lte('kwh', maxKwh);
   }
 
+  if (energyType) {
+    query = query.eq('energy_type', energyType);
+  }
+
   const { data, error, count } = await query;
 
   if (error) {
@@ -123,6 +148,7 @@ export async function GET(request: NextRequest) {
     issued_at: row.issued_at,
     expires_at: row.expires_at,
     retired: row.retired,
+    energy_type: row.energy_type,
     cooperative_name: getCooperativeName(row.cooperatives),
   }));
 

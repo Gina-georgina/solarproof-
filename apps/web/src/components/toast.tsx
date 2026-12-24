@@ -4,10 +4,16 @@ import { createContext, useCallback, useContext, useReducer, useRef } from 'reac
 
 export type ToastVariant = 'success' | 'error' | 'pending'
 
+export interface ToastAction {
+  label: string
+  onClick: () => void
+}
+
 export interface Toast {
   id: string
   variant: ToastVariant
   message: string
+  action?: ToastAction
 }
 
 type Action =
@@ -25,7 +31,7 @@ function reducer(state: Toast[], action: Action): Toast[] {
 
 interface ToastContextValue {
   toasts: Toast[]
-  toast: (variant: ToastVariant, message: string) => string
+  toast: (variant: ToastVariant, message: string, action?: ToastAction) => string
   dismiss: (id: string) => void
 }
 
@@ -42,9 +48,9 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const toast = useCallback(
-    (variant: ToastVariant, message: string) => {
+    (variant: ToastVariant, message: string, action?: ToastAction) => {
       const id = crypto.randomUUID()
-      dispatch({ type: 'ADD', toast: { id, variant, message } })
+      dispatch({ type: 'ADD', toast: { id, variant, message, action } })
       if (variant !== 'pending') {
         timers.current.set(id, setTimeout(() => dismiss(id), 5000))
       }
@@ -108,6 +114,17 @@ export function ToastContainer() {
               aria-hidden="true"
             />
             <p className="flex-1 text-sm">{toast.message}</p>
+            {toast.action && (
+              <button
+                onClick={() => {
+                  toast.action?.onClick()
+                  dismiss(toast.id)
+                }}
+                className="ms-1 shrink-0 text-sm font-medium underline underline-offset-2 hover:opacity-80"
+              >
+                {toast.action.label}
+              </button>
+            )}
             <button
               onClick={() => dismiss(toast.id)}
               aria-label={t('dismiss')}

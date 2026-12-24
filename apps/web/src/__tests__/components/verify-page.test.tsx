@@ -209,6 +209,102 @@ describe('VerifyPage tx hash lookup', () => {
   })
 })
 
+describe('VerifyPage reading hash lookup', () => {
+  const READING_HASH = 'b'.repeat(64)
+
+  const mockReadingAnchored = {
+    reading_hash: READING_HASH,
+    meter_name: 'Meter Alpha-01',
+    kwh: 7.25,
+    timestamp: '2024-02-01T08:30:00.000Z',
+    anchor_ledger: 51234567,
+    certificate_id: 'cert-reading-789',
+  }
+
+  const mockReadingUnanchored = {
+    reading_hash: READING_HASH,
+    meter_name: 'Meter Beta-02',
+    kwh: 3.5,
+    timestamp: '2024-02-02T11:00:00.000Z',
+    anchor_ledger: null,
+    certificate_id: null,
+  }
+
+  it('auto-resolves a reading from ?reading=<64-hex> on mount', async () => {
+    mockSearchParams.set('reading', READING_HASH)
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => mockReadingAnchored,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<VerifyPage />)
+
+    await waitFor(() => screen.getByRole('status'))
+    expect(fetchMock).toHaveBeenCalled()
+    const calledUrl = String(fetchMock.mock.calls[0][0])
+    expect(calledUrl).toContain(READING_HASH)
+    expect((screen.getByRole('searchbox') as HTMLInputElement).value).toBe(READING_HASH)
+  })
+
+  it('displays meter name, kWh, timestamp, anchor ledger and certificate ID', async () => {
+    mockSearchParams.set('reading', READING_HASH)
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => mockReadingAnchored,
+    }))
+
+    render(<VerifyPage />)
+
+    const status = await waitFor(() => screen.getByRole('status'))
+    const text = status.textContent ?? ''
+    expect(text).toContain('Meter Alpha-01')
+    expect(text).toMatch(/7\.25/)
+    expect(text).toContain('2024-02-01T08:30:00.000Z')
+    expect(text).toContain('51234567')
+    expect(text).toContain('cert-reading-789')
+  })
+
+  it('shows a "Not yet anchored" state when the reading has no anchor', async () => {
+    mockSearchParams.set('reading', READING_HASH)
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => mockReadingUnanchored,
+    }))
+
+    render(<VerifyPage />)
+
+    const status = await waitFor(() => screen.getByRole('status'))
+    expect(status.textContent).toMatch(/not yet anchored/i)
+    expect(status.textContent).toContain('Meter Beta-02')
+  })
+
+  it('rejects an invalid reading hash without issuing a request', async () => {
+    mockSearchParams.set('reading', 'not-a-valid-hash')
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<VerifyPage />)
+
+    const alert = await waitFor(() => screen.getByRole('alert'))
+    expect(alert.textContent).toMatch(/invalid/i)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('shows a not-found message for an unknown reading hash', async () => {
+    mockSearchParams.set('reading', READING_HASH)
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: false,
+      json: async () => ({ error: 'Not found' }),
+    }))
+
+    render(<VerifyPage />)
+
+    const alert = await waitFor(() => screen.getByRole('alert'))
+    expect(alert.textContent).toMatch(/not found/i)
+  })
+})
+
 describe('VerifyPage kiosk mode', () => {
   beforeEach(() => {
     mockSearchParams.set('kiosk', '1')

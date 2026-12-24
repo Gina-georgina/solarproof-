@@ -5,6 +5,17 @@ on:
   schedule:
     # Re-check high severity security PRs after the 24h waiting window
     - cron: '0 * * * *'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Dependabot PR number to evaluate'
+        required: true
+        type: string
+      dry_run:
+        description: 'Evaluate only; never approve or merge'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -13,7 +24,9 @@ permissions:
 jobs:
   auto-merge:
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' && github.actor == 'dependabot[bot]'
+    if: |
+      (github.event_name == 'pull_request' && github.actor == 'dependabot[bot]') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run != 'true')
     steps:
       - name: Fetch Dependabot metadata
         id: meta
@@ -23,6 +36,9 @@ jobs:
 
       - name: Determine security update
         id: security
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           LABELS='${{ toJSON(github.event.pull_request.labels.*.name) }}'
           GHSA_ID='${{ steps.meta.outputs.ghsa-id }}'
@@ -31,6 +47,8 @@ jobs:
           if echo "$LABELS" | grep -q 'security-advisory'; then
             IS_SECURITY=true
           elif [ -n "$GHSA_ID" ]; then
+            IS_SECURITY=true
+          elif printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" | grep -Eiq 'GHSA-|CVE-|security advisory|security-update'; then
             IS_SECURITY=true
           fi
           echo "is_security=$IS_SECURITY" >> "$GITHUB_OUTPUT"
@@ -60,7 +78,10 @@ jobs:
           echo "severity=$SEVERITY" >> "$GITHUB_OUTPUT"
 
       - name: Auto-merge critical security updates immediately
-        if: steps.security.outputs.is_security == 'true' && steps.severity.outputs.severity == 'critical'
+        if: |
+          github.event.inputs.dry_run != 'true' &&
+          steps.security.outputs.is_security == 'true' &&
+          steps.severity.outputs.severity == 'critical'
         run: gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
@@ -72,15 +93,119 @@ jobs:
           echo "High severity security update detected (CVSS ${{ steps.severity.outputs.score }})."
           echo "Auto-merge will be enabled by the scheduled re-check job after the 24h window."
 
-      - name: Auto-merge minor and patch updates (non-security, npm/cargo)
+      - name: Auto-approve and auto-merge patch updates (non-security, all ecosystems)
         if: |
+          github.event.inputs.dry_run != 'true' &&
           steps.security.outputs.is_security != 'true' &&
-          (steps.meta.outputs.update-type == 'version-update:semver-patch' || steps.meta.outputs.update-type == 'version-update:semver-minor') &&
-          (steps.meta.outputs.package-ecosystem == 'npm' || steps.meta.outputs.package-ecosystem == 'cargo')
-        run: gh pr merge --auto --squash "$PR_URL"
+          steps.meta.outputs.update-type == 'version-update:semver-patch'
+        run: |
+          set -euo pipefail
+          gh pr review --approve "$PR_URL" || echo "Approval skipped (already approved or not permitted)."
+          gh pr merge --auto --squash --delete-branch "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Flag minor, major and security updates for manual review
+        if: |
+          github.event.inputs.dry_run != 'true' &&
+          (
+            steps.meta.outputs.update-type == 'version-update:semver-minor' ||
+            steps.meta.outputs.update-type == 'version-update:semver-major' ||
+            (
+              steps.security.outputs.is_security == 'true' &&
+              steps.severity.outputs.severity != 'critical' &&
+              steps.severity.outputs.severity != 'high'
+            )
+          )
+        run: |
+          set -euo pipefail
+          gh pr edit "$PR_URL" --add-label manual-review || echo "Could not add manual-review label."
+          UPDATE_TYPE='${{ steps.meta.outputs.update-type }}'
+          IS_SECURITY='${{ steps.security.outputs.is_security }}'
+          SEVERITY='${{ steps.severity.outputs.severity }}'
+          gh pr comment "$PR_URL" --body "Manual review required: update type \`${UPDATE_TYPE}\`, security update: \`${IS_SECURITY}\`${SEVERITY:+, severity: \`${SEVERITY}\`}. Auto-merge is only enabled for non-security patch updates."
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  dry-run:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'true'
+    steps:
+      - name: Fetch PR details
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh pr view "$PR_NUMBER" --repo "$REPO" \
+            --json title,body,labels,author,url \
+            > pr.json
+          echo "url=$(jq -r '.url' pr.json)" >> "$GITHUB_OUTPUT"
+          echo "title=$(jq -r '.title' pr.json)" >> "$GITHUB_OUTPUT"
+          echo "author=$(jq -r '.author.login' pr.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Evaluate policy (no mutations)
+        env:
+          PR_TITLE: ${{ steps.pr.outputs.title }}
+          PR_AUTHOR: ${{ steps.pr.outputs.author }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+        run: |
+          set -euo pipefail
+          LABELS=$(jq -c '[.labels[].name]' pr.json)
+          PR_BODY=$(jq -r '.body // ""' pr.json)
+          GHSA_ID='${{ steps.meta.outputs.ghsa-id }}'
+          UPDATE_TYPE='${{ steps.meta.outputs.update-type }}'
+          IS_SECURITY=false
+          if echo "$LABELS" | grep -q 'security-advisory'; then
+            IS_SECURITY=true
+          elif [ -n "$GHSA_ID" ]; then
+            IS_SECURITY=true
+          elif printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" | grep -Eiq 'GHSA-|CVE-|security advisory|security-update'; then
+            IS_SECURITY=true
+          fi
+
+          CVSS='${{ steps.meta.outputs.cvss }}'
+          SCORE=$(echo "$CVSS" | jq -r 'if type == "array" and length > 0 then (map(.score) | max) else 0 end' 2>/dev/null || echo 0)
+          if [ -z "$SCORE" ] || [ "$SCORE" = "null" ]; then SCORE=0; fi
+          SEVERITY=none
+          if [ "$IS_SECURITY" = 'true' ]; then
+            if awk "BEGIN {exit !($SCORE >= 9.0)}"; then
+              SEVERITY=critical
+            elif awk "BEGIN {exit !($SCORE >= 7.0)}"; then
+              SEVERITY=high
+            elif awk "BEGIN {exit !($SCORE >= 4.0)}"; then
+              SEVERITY=medium
+            else
+              SEVERITY=low
+            fi
+          fi
+
+          if [ "$IS_SECURITY" = 'true' ] && [ "$SEVERITY" = 'critical' ]; then
+            DECISION=would-auto-merge
+          elif [ "$IS_SECURITY" = 'true' ] && [ "$SEVERITY" = 'high' ]; then
+            DECISION=would-defer-24h
+          elif [ "$IS_SECURITY" != 'true' ] && [ "$UPDATE_TYPE" = 'version-update:semver-patch' ]; then
+            DECISION=would-auto-merge
+          else
+            DECISION=manual-review
+          fi
+
+          echo "PR: $PR_URL (author: $PR_AUTHOR)"
+          echo "update-type: $UPDATE_TYPE"
+          echo "is-security: $IS_SECURITY"
+          echo "severity: $SEVERITY (CVSS $SCORE)"
+          echo "decision: $DECISION"
+          echo "Dry run: no approval, label or merge was performed."
 
   high-severity-recheck:
     runs-on: ubuntu-latest

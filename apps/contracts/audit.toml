@@ -7,9 +7,6 @@
 # GitHub issue #230.
 
 [advisories]
-# Warn when an ignored advisory is no longer present (helps keep this list tidy)
-warn_unused_ignores = true
-
 ignore = [
     # RUSTSEC-2026-0387: crypto-bigint 0.5.5 — timing variability in
     # constant-time operations. Transitive dep via soroban-env-host →

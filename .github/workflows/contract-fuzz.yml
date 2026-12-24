@@ -47,13 +47,33 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
 
-      - name: Fuzz audit_registry.anchor
+      - name: Fuzz audit_registry.anchor (seeded corpus)
         working-directory: apps/contracts/fuzz
-        run: cargo fuzz run fuzz_anchor -- -max_total_time=30 -max_len=128
+        run: |
+          seeds=$(find corpus/fuzz_anchor -maxdepth 1 -type f ! -name '*.md' | sort | paste -sd, -)
+          cargo fuzz run fuzz_anchor -- -max_total_time=30 -max_len=128 -seed_inputs="$seeds"
 
-      - name: Fuzz community_governance.vote
+      - name: Fuzz energy_token.mint (seeded corpus)
         working-directory: apps/contracts/fuzz
-        run: cargo fuzz run fuzz_vote -- -max_total_time=30 -max_len=128
+        run: |
+          seeds=$(find corpus/fuzz_mint -maxdepth 1 -type f ! -name '*.md' | sort | paste -sd, -)
+          cargo fuzz run fuzz_mint -- -max_total_time=30 -max_len=128 -seed_inputs="$seeds"
+
+      - name: Fuzz community_governance.vote (seeded corpus)
+        working-directory: apps/contracts/fuzz
+        run: |
+          seeds=$(find corpus/fuzz_vote -maxdepth 1 -type f ! -name '*.md' | sort | paste -sd, -)
+          cargo fuzz run fuzz_vote -- -max_total_time=30 -max_len=128 -seed_inputs="$seeds"
+
+      - name: Fuzz community_governance lifecycle (seeded corpus)
+        working-directory: apps/contracts/fuzz
+        run: |
+          seeds=$(find corpus/fuzz_governance -maxdepth 1 -type f ! -name '*.md' | sort | paste -sd, -)
+          cargo fuzz run fuzz_governance -- -max_total_time=30 -max_len=128 -seed_inputs="$seeds"
+
+      - name: Verify committed corpus seeds match the captures manifest
+        working-directory: apps/contracts/fuzz
+        run: python3 ../../../scripts/fuzz-seeds/encode_seeds.py --check
 
       - name: Report fuzz job runtime
         if: always()

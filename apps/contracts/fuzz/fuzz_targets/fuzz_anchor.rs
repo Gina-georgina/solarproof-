@@ -7,12 +7,26 @@
 //!   - re-using the same nonce (different hash) returns AlreadyAnchored
 //!   - total_anchors is monotonically increasing
 //!   - no panics occur on any valid (hash, nonce) pair
+//!
+//! Seed corpus entries (see `fuzz/corpus/fuzz_anchor/`) cover bucket-boundary
+//! IDs (bucket 0, 512 and 1023) as well as wraparound cases, so the bucket
+//! index derivation is exercised at both ends of its range.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use soroban_sdk::{testutils::Address as _, Address, BytesN, Env};
 use audit_registry::{AuditRegistry, AuditRegistryClient, Error};
+
+/// Number of buckets the registry partitions anchor IDs into.
+const BUCKET_COUNT: u32 = 1024;
+
+/// Derive the bucket index for a 32-byte ID the same way the contract does:
+/// the first four bytes interpreted as a big-endian u32, modulo the bucket count.
+fn bucket_index(id: &[u8; 32]) -> u32 {
+    let raw = u32::from_be_bytes([id[0], id[1], id[2], id[3]]);
+    raw % BUCKET_COUNT
+}
 
 fuzz_target!(|data: &[u8]| {
     let mut hash_bytes = [0_u8; 32];
@@ -79,11 +93,46 @@ fuzz_target!(|data: &[u8]| {
         "count must not increment when hash is duplicated"
     );
 
+    // ── Repeated anchoring of the exact same (hash, nonce) pair ──────────────
+    let dup_pair = client.anchor(&api_signer, &hash, &nonce);
+    assert_eq!(
+        dup_pair,
+        Err(Error::AlreadyAnchored),
+        "re-anchoring the identical (hash, nonce) pair must return AlreadyAnchored"
+    );
+    assert_eq!(
+        client.total_anchors(), 1,
+        "count must not increment on repeated identical anchor"
+    );
+
     // ── A completely distinct (hash, nonce) pair must succeed ────────────────
     // Only do this when we have bytes that produce a genuinely different alt hash.
     if alt_hash_bytes != hash_bytes {
         let result2 = client.anchor(&api_signer, &alt_hash, &fresh_nonce);
         assert_eq!(result2, Ok(()), "second anchor with distinct hash and nonce should succeed");
         assert_eq!(client.total_anchors(), 2, "total_anchors must be 2 after second anchor");
+
+        // Re-anchoring the second hash must also be rejected.
+        let dup_second = client.anchor(&api_signer, &alt_hash, &fresh_nonce);
+        assert_eq!(
+            dup_second,
+            Err(Error::AlreadyAnchored),
+            "re-anchoring the second hash must return AlreadyAnchored"
+        );
+        assert_eq!(
+            client.total_anchors(), 2,
+            "count must not increment when the second hash is duplicated"
+        );
     }
+
+    // ── Bucket-boundary sanity check ─────────────────────────────────────────
+    // The bucket index derived from the input hash must always be in range,
+    // including for the wraparound inputs supplied by the seed corpus.
+    let bucket = bucket_index(&hash_bytes);
+    assert!(
+        bucket < BUCKET_COUNT,
+        "bucket index {} must be within 0..{}",
+        bucket,
+        BUCKET_COUNT
+    );
 });

@@ -1,4 +1,4 @@
-//! Overflow/underflow test coverage for energy_token arithmetic (#559).
+//! Overflow/underflow test coverage for energy_token arithmetic (#559, #889).
 //!
 //! Tests every arithmetic path that involves i128 addition or subtraction:
 //! - mint(): balance overflow, total_minted overflow
@@ -8,10 +8,14 @@
 //! - transfer_from(): recipient balance overflow
 //! - approve(): negative amount rejected
 //! - zero-amount rejections (positive-only guard)
+//!
+//! Overflow paths are asserted against the typed `ContractError::Overflow`
+//! variant (rather than a panic) so the suite is valid under `--release`,
+//! where i128 arithmetic would otherwise wrap silently.
 
 #![cfg(test)]
 
-use energy_token::{EnergyToken, EnergyTokenClient};
+use energy_token::{ContractError, EnergyToken, EnergyTokenClient};
 use soroban_sdk::{testutils::Address as _, Address, Env};
 
 fn setup() -> (Env, EnergyTokenClient<'static>) {
@@ -28,27 +32,27 @@ fn setup() -> (Env, EnergyTokenClient<'static>) {
 // ── mint: balance overflow ────────────────────────────────────────────────────
 
 #[test]
-#[should_panic(expected = "overflow: balance")]
 fn mint_overflows_recipient_balance() {
     let (env, client) = setup();
     let user = Address::generate(&env);
     // Fill balance to i128::MAX
     client.mint(&user, &i128::MAX);
-    // Any positive mint must now overflow
-    client.mint(&user, &1_i128);
+    // Any positive mint must now overflow and return a typed error
+    let result = client.try_mint(&user, &1_i128);
+    assert_eq!(result, Err(Ok(ContractError::Overflow)));
 }
 
 // ── mint: total_minted overflow ───────────────────────────────────────────────
 
 #[test]
-#[should_panic(expected = "overflow: total_minted")]
 fn mint_overflows_total_minted() {
     let (env, client) = setup();
     let a = Address::generate(&env);
     let b = Address::generate(&env);
     // Two recipients — balance per address is fine, but total_minted overflows
     client.mint(&a, &i128::MAX);
-    client.mint(&b, &1_i128);
+    let result = client.try_mint(&b, &1_i128);
+    assert_eq!(result, Err(Ok(ContractError::Overflow)));
 }
 
 // ── mint: zero and negative amount rejected ───────────────────────────────────
@@ -113,7 +117,6 @@ fn transfer_underflows_sender() {
 // ── transfer: recipient balance overflow ──────────────────────────────────────
 
 #[test]
-#[should_panic(expected = "overflow: recipient balance")]
 fn transfer_overflows_recipient_balance() {
     let (env, client) = setup();
     let from = Address::generate(&env);
@@ -122,7 +125,8 @@ fn transfer_overflows_recipient_balance() {
     client.mint(&to, &(i128::MAX - 10));
     // Give `from` enough to trigger overflow on recipient
     client.mint(&from, &20_i128);
-    client.transfer(&from, &to, &20_i128);
+    let result = client.try_transfer(&from, &to, &20_i128);
+    assert_eq!(result, Err(Ok(ContractError::Overflow)));
 }
 
 #[test]
@@ -173,7 +177,6 @@ fn approve_negative_amount_rejected() {
 // ── transfer_from: recipient overflow ────────────────────────────────────────
 
 #[test]
-#[should_panic(expected = "overflow: recipient balance")]
 fn transfer_from_overflows_recipient() {
     let (env, client) = setup();
     let owner = Address::generate(&env);
@@ -182,5 +185,96 @@ fn transfer_from_overflows_recipient() {
     client.mint(&owner, &20_i128);
     client.mint(&to, &(i128::MAX - 10));
     client.approve(&owner, &spender, &20_i128);
-    client.transfer_from(&spender, &owner, &to, &20_i128);
+    let result = client.try_transfer_from(&spender, &owner, &to, &20_i128);
+    assert_eq!(result, Err(Ok(ContractError::Overflow)));
+}
+
+// ── checked arithmetic: burn / approve ───────────────────────────────────────
+
+#[test]
+fn burn_overflow_guard_returns_typed_error() {
+    let (env, client) = setup();
+    let user = Address::generate(&env);
+    client.mint(&user, &100_i128);
+    // Burning more than the balance must surface a typed error, never wrap
+    let result = client.try_burn(&user, &(i128::MAX));
+    assert_eq!(result, Err(Ok(ContractError::InsufficientBalance)));
+}
+
+#[test]
+fn approve_overflow_guard_returns_typed_error() {
+    let (env, client) = setup();
+    let owner = Address::generate(&env);
+    let spender = Address::generate(&env);
+    // Negative allowance is rejected via checked arithmetic, not a panic
+    let result = client.try_approve(&owner, &spender, &-1_i128);
+    assert_eq!(result, Err(Ok(ContractError::AmountMustBeNonNegative)));
+}
+
+// ── time-limited allowance expiry (#846) ─────────────────────────────────────
+//
+// TODO(#846): SEP-41 allowances have no built-in expiry yet. These tests are
+// written against the planned `approve_with_expiry(owner, spender, amount,
+// expires_at)` entry point and are `#[ignore]`d until the feature lands so the
+// contract test suite is in place before the feature is merged. Remove the
+// `#[ignore]` attributes once the entry point exists.
+
+const ALLOWANCE_TTL: u64 = 1_000;
+
+#[test]
+#[ignore = "TODO(#846): awaiting time-limited allowance feature"]
+fn transfer_from_fails_after_allowance_expires() {
+    let (env, client) = setup();
+    let owner = Address::generate(&env);
+    let spender = Address::generate(&env);
+    let to = Address::generate(&env);
+
+    env.ledger().set_timestamp(100);
+    client.mint(&owner, &100_i128);
+    client.approve_with_expiry(&owner, &spender, &50_i128, &(100 + ALLOWANCE_TTL));
+
+    // Advance ledger time past the expiry timestamp.
+    env.ledger().set_timestamp(100 + ALLOWANCE_TTL + 1);
+
+    // transfer_from must fail once the allowance has expired.
+    client.transfer_from(&spender, &owner, &to, &10_i128);
+}
+
+#[test]
+#[ignore = "TODO(#846): awaiting time-limited allowance feature"]
+fn transfer_from_succeeds_before_allowance_expires() {
+    let (env, client) = setup();
+    let owner = Address::generate(&env);
+    let spender = Address::generate(&env);
+    let to = Address::generate(&env);
+
+    env.ledger().set_timestamp(100);
+    client.mint(&owner, &100_i128);
+    client.approve_with_expiry(&owner, &spender, &50_i128, &(100 + ALLOWANCE_TTL));
+
+    // Still one second before expiry — the allowance is valid.
+    env.ledger().set_timestamp(100 + ALLOWANCE_TTL - 1);
+
+    client.transfer_from(&spender, &owner, &to, &10_i128);
+    assert_eq!(client.balance(&to), 10_i128);
+    assert_eq!(client.balance(&owner), 90_i128);
+}
+
+#[test]
+#[ignore = "TODO(#846): awaiting time-limited allowance feature"]
+fn allowance_expiry_exactly_at_current_ledger_timestamp() {
+    let (env, client) = setup();
+    let owner = Address::generate(&env);
+    let spender = Address::generate(&env);
+    let to = Address::generate(&env);
+
+    env.ledger().set_timestamp(100);
+    client.mint(&owner, &100_i128);
+    client.approve_with_expiry(&owner, &spender, &50_i128, &(100 + ALLOWANCE_TTL));
+
+    // Boundary: ledger timestamp equals the expiry timestamp exactly.
+    // Expiry is exclusive, so the allowance is no longer usable here.
+    env.ledger().set_timestamp(100 + ALLOWANCE_TTL);
+
+    client.transfer_from(&spender, &owner, &to, &10_i128);
 }

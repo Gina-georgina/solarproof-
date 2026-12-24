@@ -111,3 +111,36 @@ The snapshot must be updated deliberately, never to simply make CI pass:
    the same change as the code that caused the size change.
 5. Re-run `bash scripts/check-wasm-size.sh`; it must pass with the updated
    snapshot committed.
+
+## Fuzz targets
+
+Property-based fuzz targets for the contracts live under `apps/contracts/fuzz/`
+and are run in CI by the `contract-fuzz.yml` workflow. Fuzz targets are not
+snapshot tests, but they guard the same contract entry points against
+unexpected panics and invariant violations.
+
+### `audit_registry` `anchor()`
+
+The `audit_registry` fuzz target exercises `anchor()` with arbitrary 32-byte
+inputs and asserts the following properties:
+
+- **Arbitrary 32-byte inputs**: any 32-byte hash is accepted by `anchor()` and
+  recorded under the expected bucket without panicking.
+- **Duplicate anchors**: anchoring the same hash twice must return the
+  duplicate error rather than overwriting or panicking. The target explicitly
+  re-anchors each accepted hash and asserts the duplicate error is returned.
+- **Bucket boundaries**: the seed corpus includes hash IDs that map to bucket
+  index `0`, `512`, and `1023`, plus inputs that exercise bucket wraparound, so
+  boundary conditions are covered from the first fuzz iteration.
+
+CI runs the target for at least 60 seconds (`cargo fuzz run ... -- -max_total_time=60`)
+and fails on any panic or property violation. When changing `anchor()` or its
+bucket mapping, run the fuzz target locally before opening a PR:
+
+```
+cd apps/contracts
+cargo fuzz run audit_registry_anchor -- -max_total_time=60
+```
+
+If the bucket mapping changes, update the boundary seed corpus entries so they
+still map to buckets `0`, `512`, and `1023`.

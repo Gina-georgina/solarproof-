@@ -86,6 +86,62 @@ jobs:
         if: always()
         run: supabase stop
 
+  bridge-integration:
+    name: Bridge certificate-to-ERC1888 integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Start Supabase local stack
+        run: supabase start
+
+      - name: Apply all migrations (forward)
+        run: supabase db reset
+
+      - name: Export local Supabase connection details
+        run: |
+          # supabase start exposes postgres on port 54322 and the API on 54321 by default.
+          echo "DATABASE_URL=postgresql://postgres:postgres@localhost:54322/postgres" >> "$GITHUB_ENV"
+          echo "SUPABASE_URL=http://localhost:54321" >> "$GITHUB_ENV"
+          echo "SUPABASE_ANON_KEY=$(supabase status -o env | awk -F= '/^ANON_KEY=/{print $2}' | tr -d '"')" >> "$GITHUB_ENV"
+          echo "SUPABASE_SERVICE_ROLE_KEY=$(supabase status -o env | awk -F= '/^SERVICE_ROLE_KEY=/{print $2}' | tr -d '"')" >> "$GITHUB_ENV"
+
+      - name: Install bridge dependencies
+        working-directory: bridge
+        run: npm ci
+
+      - name: Run bridge certificate-to-ERC1888 integration tests
+        env:
+          # Point the bridge at the local Supabase instance started above.
+          DATABASE_URL: postgresql://postgres:postgres@localhost:54322/postgres
+          SUPABASE_URL: http://localhost:54321
+        run: |
+          echo "### Bridge Certificate-to-ERC1888 Integration Tests" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+
+          if npx vitest run tests/integration/bridge-certificate-to-erc1888.test.ts; then
+            echo "✅ Bridge certificate-to-ERC1888 integration tests passed." >> "$GITHUB_STEP_SUMMARY"
+          else
+            EXIT_CODE=$?
+            echo "❌ Bridge certificate-to-ERC1888 integration tests failed — see logs above." >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "**Action required:** The certificate-to-ERC1888 mint path is broken." >> "$GITHUB_STEP_SUMMARY"
+            echo "Fix the bridge before merging." >> "$GITHUB_STEP_SUMMARY"
+            exit $EXIT_CODE
+          fi
+
+      - name: Stop Supabase local stack
+        if: always()
+        run: supabase stop
+
   migration-drift:
     name: Migration drift detection
     runs-on: ubuntu-latest

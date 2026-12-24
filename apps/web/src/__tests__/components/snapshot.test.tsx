@@ -21,6 +21,7 @@ import { LanguageSwitcher } from '@/components/language-switcher'
 import { ToastProvider, ToastContainer } from '@/components/toast'
 import { Navbar } from '@/components/navbar'
 import {
+  EmptyState,
   DashboardEmptyState,
   CertificatesEmptyState,
   MetersEmptyState,
@@ -228,23 +229,58 @@ describe('Navbar snapshots', () => {
 })
 
 describe('Empty state snapshots', () => {
+  it('EmptyState renders icon, heading, and CTA', () => {
+    const { container, getByRole, getByTestId } = render(
+      <EmptyState
+        icon={<div data-testid="empty-state-icon" />}
+        title="Nothing here yet"
+        description="Add your first item to get started."
+        action={{ label: 'Get started', href: '/start' }}
+      />
+    )
+    expect(getByTestId('empty-state-icon')).toBeTruthy()
+    expect(getByRole('heading')).toBeTruthy()
+    expect(getByRole('link', { name: 'Get started' })).toBeTruthy()
+    expect(container.firstChild).toMatchSnapshot()
+  })
+
+  it('EmptyState renders a button CTA when no href is provided', () => {
+    const onClick = vi.fn()
+    const { container, getByRole } = render(
+      <EmptyState
+        icon={<div data-testid="empty-state-icon" />}
+        title="No proposals"
+        description="Create the first proposal."
+        action={{ label: 'Create proposal', onClick }}
+      />
+    )
+    expect(getByRole('button', { name: 'Create proposal' })).toBeTruthy()
+    expect(container.firstChild).toMatchSnapshot()
+  })
+
   it('DashboardEmptyState renders correctly', () => {
     const { container } = render(<DashboardEmptyState />)
     expect(container.firstChild).toMatchSnapshot()
   })
 
   it('CertificatesEmptyState renders correctly', () => {
-    const { container } = render(<CertificatesEmptyState />)
+    const { container, getByRole } = render(<CertificatesEmptyState />)
+    expect(getByRole('heading')).toBeTruthy()
+    expect(getByRole('link')).toBeTruthy()
     expect(container.firstChild).toMatchSnapshot()
   })
 
   it('MetersEmptyState renders correctly', () => {
-    const { container } = render(<MetersEmptyState />)
+    const { container, getByRole } = render(<MetersEmptyState />)
+    expect(getByRole('heading')).toBeTruthy()
+    expect(getByRole('link')).toBeTruthy()
     expect(container.firstChild).toMatchSnapshot()
   })
 
   it('GovernanceEmptyState renders correctly', () => {
-    const { container } = render(<GovernanceEmptyState />)
+    const { container, getByRole } = render(<GovernanceEmptyState />)
+    expect(getByRole('heading')).toBeTruthy()
+    expect(getByRole('button', { name: /create proposal/i })).toBeTruthy()
     expect(container.firstChild).toMatchSnapshot()
   })
 })

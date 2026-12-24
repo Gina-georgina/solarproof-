@@ -36,12 +36,15 @@ describe('GET /api/jobs/[id]', () => {
     expect(res.status).toBe(404)
     const body = await res.json()
     expect(body.error).toBe('Job not found')
+    expect(body).toMatchInlineSnapshot()
   })
 
   it('returns 404 when data is null without error', async () => {
     mockDb(null, null)
     const res = await GET(makeRequest(), makeParams())
     expect(res.status).toBe(404)
+    const body = await res.json()
+    expect(body).toMatchInlineSnapshot()
   })
 
   it('returns 200 with job data on success', async () => {
@@ -62,6 +65,11 @@ describe('GET /api/jobs/[id]', () => {
     expect(body.id).toBe('job-uuid-1234')
     expect(body.type).toBe('anchor_and_mint')
     expect(body.status).toBe('completed')
+    expect({
+      ...body,
+      created_at: '<timestamp>',
+      updated_at: '<timestamp>',
+    }).toMatchInlineSnapshot()
   })
 
   it('returns job with failed status and error field', async () => {
@@ -81,5 +89,10 @@ describe('GET /api/jobs/[id]', () => {
     const body = await res.json()
     expect(body.status).toBe('failed')
     expect(body.error).toBe('stellar network timeout')
+    expect({
+      ...body,
+      created_at: '<timestamp>',
+      updated_at: '<timestamp>',
+    }).toMatchInlineSnapshot()
   })
 })

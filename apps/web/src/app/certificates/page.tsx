@@ -16,6 +16,22 @@ import { CertificatesEmptyState } from '@/components/empty-states/certificates-e
 
 const MAX_BULK = 100
 
+const ENERGY_TYPES = ['solar', 'wind', 'hydro', 'biomass'] as const
+type EnergyType = (typeof ENERGY_TYPES)[number]
+
+const ENERGY_TYPE_STYLES: Record<EnergyType, string> = {
+  solar:
+    'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400',
+  wind: 'bg-sky-100 text-sky-700 dark:bg-sky-900/30 dark:text-sky-400',
+  hydro: 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400',
+  biomass:
+    'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400',
+}
+
+function isEnergyType(value: string): value is EnergyType {
+  return (ENERGY_TYPES as readonly string[]).includes(value)
+}
+
 interface Certificate {
   id: string
   kwh: number
@@ -26,6 +42,7 @@ interface Certificate {
   retired_by: string | null
   mint_tx_hash: string | null
   meter_id: string | null
+  energy_type: EnergyType | null
 }
 
 function isExpired(cert: Certificate): boolean {
@@ -39,10 +56,26 @@ interface CertificatesResponse {
   total: number
 }
 
+interface MeterOption {
+  id: string
+  serial_number: string | null
+  label?: string | null
+}
+
 async function fetchCertificates(params: URLSearchParams): Promise<CertificatesResponse> {
   const res = await fetch(`/api/certificates?${params.toString()}`)
   if (!res.ok) throw new Error('Failed to load certificates')
   return res.json()
+}
+
+async function fetchMeters(address: string): Promise<MeterOption[]> {
+  const res = await fetch(`/api/meters?wallet_address=${encodeURIComponent(address)}`)
+  if (!res.ok) throw new Error('Failed to load meters')
+  const json = await res.json().catch(() => ({}))
+  const list: MeterOption[] = Array.isArray(json) ? json : (json?.data ?? json?.meters ?? [])
+  return list
+    .filter((m): m is MeterOption => Boolean(m && typeof m.id === 'string'))
+    .map((m) => ({ ...m, serial_number: m.serial_number ?? null }))
 }
 
 // ── Loading skeleton ──────────────────────────────────────────────────────────
@@ -50,6 +83,7 @@ async function fetchCertificates(params: URLSearchParams): Promise<CertificatesR
 const SKELETON_COLUMNS = [
   'Certificate ID',
   'Meter ID',
+  'Energy Type',
   'kWh',
   'Issued',
   'Status',
@@ -85,7 +119,7 @@ function CertificateTableSkeleton() {
       </thead>
       <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
         {Array.from({ length: 8 }).map((_, i) => (
-          <TableRowSkeleton key={i} cols={7} />
+          <TableRowSkeleton key={i} cols={8} />
         ))}
       </tbody>
     </table>
@@ -204,6 +238,7 @@ export default function CertificatesPage() {
       date_from: '',
       date_to: '',
       meter_id: '',
+      energy_type: '',
       min_kwh: '',
       max_kwh: '',
     },
@@ -215,6 +250,7 @@ export default function CertificatesPage() {
   const dateFrom = filters.date_from
   const dateTo = filters.date_to
   const meterId = filters.meter_id
+  const energyType = filters.energy_type
   const minKwh = filters.min_kwh
   const maxKwh = filters.max_kwh
 
@@ -226,6 +262,13 @@ export default function CertificatesPage() {
     setDraft(q)
   }, [q])
 
+  // Registered meters for the connected operator, used to populate the meter dropdown
+  const { data: meters = [] } = useQuery({
+    queryKey: ['meters', address],
+    queryFn: () => fetchMeters(address as string),
+    enabled: Boolean(address),
+  })
+
   // Mirror persisted filters into the URL so links stay shareable
   useEffect(() => {
     if (!isHydrated) return
@@ -235,6 +278,7 @@ export default function CertificatesPage() {
     if (dateFrom) params.set('date_from', dateFrom)
     if (dateTo) params.set('date_to', dateTo)
     if (meterId) params.set('meter_id', meterId)
+    if (energyType) params.set('energy_type', energyType)
     if (minKwh) params.set('min_kwh', minKwh)
     if (maxKwh) params.set('max_kwh', maxKwh)
     const next = params.toString()
@@ -242,7 +286,27 @@ export default function CertificatesPage() {
     if (next !== current) {
       router.replace(next ? `${pathname}?${next}` : pathname, { scroll: false })
     }
-  }, [isHydrated, q, status, dateFrom, dateTo, meterId, minKwh, maxKwh, pathname, router, searchParams])
+  }, [isHydrated, q, status, dateFrom, dateTo, meterId, energyType, minKwh, maxKwh, pathname, router, searchParams])
+
+  // Restore filters from URL query params on mount / browser back-forward navigation
+  useEffect(() => {
+    if (!isHydrated) return
+    const urlQ = searchParams.get('q') ?? ''
+    const urlStatus = searchParams.get('status') ?? ''
+    const urlDateFrom = searchParams.get('date_from') ?? ''
+    const urlDateTo = searchParams.get('date_to') ?? ''
+    const urlMeterId = searchParams.get('meter_id') ?? ''
+    const urlMinKwh = searchParams.get('min_kwh') ?? ''
+    const urlMaxKwh = searchParams.get('max_kwh') ?? ''
+    if (urlQ !== q) setFilter('q', urlQ)
+    if (urlStatus !== status) setFilter('status', urlStatus)
+    if (urlDateFrom !== dateFrom) setFilter('date_from', urlDateFrom)
+    if (urlDateTo !== dateTo) setFilter('date_to', urlDateTo)
+    if (urlMeterId !== meterId) setFilter('meter_id', urlMeterId)
+    if (urlMinKwh !== minKwh) setFilter('min_kwh', urlMinKwh)
+    if (urlMaxKwh !== maxKwh) setFilter('max_kwh', urlMaxKwh)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isHydrated, searchParams])
 
   function pushParams(updates: Record<string, string>) {
     for (const [k, v] of Object.entries(updates)) {
@@ -255,7 +319,7 @@ export default function CertificatesPage() {
     resetFilters()
   }
 
-  const hasFilters = q || status || dateFrom || dateTo || meterId || minKwh || maxKwh
+  const hasFilters = q || status || dateFrom || dateTo || meterId || energyType || minKwh || maxKwh
 
   const queryParams = new URLSearchParams()
   if (q) queryParams.set('q', q)
@@ -263,11 +327,12 @@ export default function CertificatesPage() {
   if (dateFrom) queryParams.set('date_from', dateFrom)
   if (dateTo) queryParams.set('date_to', dateTo)
   if (meterId) queryParams.set('meter_id', meterId)
+  if (energyType) queryParams.set('energy_type', energyType)
   if (minKwh) queryParams.set('min_kwh', minKwh)
   if (maxKwh) queryParams.set('max_kwh', maxKwh)
 
   const { data: response, isLoading, error } = useQuery({
-    queryKey: ['certificates', q, status, dateFrom, dateTo, meterId, minKwh, maxKwh],
+    queryKey: ['certificates', q, status, dateFrom, dateTo, meterId, energyType, minKwh, maxKwh],
     queryFn: () => fetchCertificates(queryParams),
   })
 
@@ -345,7 +410,7 @@ export default function CertificatesPage() {
       const txHash: string | null = json?.tx_hash ?? json?.retire_tx_hash ?? null
       // Commit the confirmed state into the cache, then reconcile with the server.
       qc.setQueryData<CertificatesResponse | undefined>(
-        ['certificates', q, status, dateFrom, dateTo, meterId],
+        ['certificates', q, status, dateFrom, dateTo, meterId, minKwh, maxKwh],
         (prev) => {
           if (!prev) return prev
           return {
@@ -473,20 +538,49 @@ export default function CertificatesPage() {
             </select>
           </div>
 
-          {/* Meter filter */}
+          {/* Meter serial-number filter */}
           <div className="flex items-center gap-1.5">
             <label htmlFor="meter-filter" className="text-xs text-gray-500 dark:text-gray-400">
               Meter
             </label>
-            <input
+            <select
               id="meter-filter"
-              type="text"
               value={meterId}
               onChange={(e) => pushParams({ meter_id: e.target.value })}
-              placeholder="Meter ID…"
-              aria-label="Filter by meter ID"
-              className="w-36 rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-900 placeholder-gray-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-yellow-400 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
-            />
+              aria-label="Filter by meter serial number"
+              className="w-44 rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-yellow-400 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
+            >
+              <option value="">All meters</option>
+              {meters.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.serial_number || m.label || `${m.id.slice(0, 8)}…`}
+                </option>
+              ))}
+              {meterId && !meters.some((m) => m.id === meterId) && (
+                <option value={meterId}>{meterId.slice(0, 8)}…</option>
+              )}
+            </select>
+          </div>
+
+          {/* Energy type filter */}
+          <div className="flex items-center gap-1.5">
+            <label htmlFor="energy-type-filter" className="text-xs text-gray-500 dark:text-gray-400">
+              Energy
+            </label>
+            <select
+              id="energy-type-filter"
+              value={energyType}
+              onChange={(e) => pushParams({ energy_type: e.target.value })}
+              aria-label="Filter by energy type"
+              className="rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-yellow-400 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
+            >
+              <option value="">All</option>
+              {ENERGY_TYPES.map((type) => (
+                <option key={type} value={type}>
+                  {type.charAt(0).toUpperCase() + type.slice(1)}
+                </option>
+              ))}
+            </select>
           </div>
 
           {/* kWh range */}
@@ -523,8 +617,12 @@ export default function CertificatesPage() {
             />
           </div>
 
-          {/* Date range */}
-          <div className="flex items-center gap-1.5">
+          {/* Date range picker (from/to) */}
+          <div
+            className="flex items-center gap-1.5"
+            role="group"
+            aria-label="Filter by issue date range"
+          >
             <label htmlFor="date-from" className="text-xs text-gray-500 dark:text-gray-400">
               From
             </label>
@@ -532,12 +630,11 @@ export default function CertificatesPage() {
               id="date-from"
               type="date"
               value={dateFrom}
+              max={dateTo || undefined}
               onChange={(e) => pushParams({ date_from: e.target.value })}
               aria-label="Filter from date"
               className="rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-yellow-400 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
             />
-          </div>
-          <div className="flex items-center gap-1.5">
             <label htmlFor="date-to" className="text-xs text-gray-500 dark:text-gray-400">
               To
             </label>
@@ -545,6 +642,7 @@ export default function CertificatesPage() {
               id="date-to"
               type="date"
               value={dateTo}
+              min={dateFrom || undefined}
               onChange={(e) => pushParams({ date_to: e.target.value })}
               aria-label="Filter to date"
               className="rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-yellow-400 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
@@ -600,7 +698,7 @@ export default function CertificatesPage() {
         )}
 
         {!isLoading && !error && data.length === 0 ? (
-          <CertificatesEmptyState onRegisterMeter={() => router.push('/meters')} />
+          <CertificatesEmptyState onRegisterMeter={() => router.push('/meters/register')} />
         ) : (
         <ErrorBoundary inline label="Certificate table">
         <div className="overflow-hidden rounded-xl border border-gray-200 dark:border-gray-800">
@@ -624,7 +722,7 @@ export default function CertificatesPage() {
                       className="h-4 w-4 rounded border-gray-300 text-green-600 focus-visible:ring-green-500"
                     />
                   </th>
-                  {['Certificate ID', 'Meter ID', 'kWh', 'Issued', 'Expires', 'Status', 'Action'].map((h) => (
+                  {['Certificate ID', 'Meter ID', 'Energy Type', 'kWh', 'Issued', 'Expires', 'Status', 'Action'].map((h) => (
                     <th
                       key={h}
                       scope="col"
@@ -661,6 +759,17 @@ export default function CertificatesPage() {
                       </td>
                       <td className="px-4 py-3 font-mono text-xs text-gray-500 dark:text-gray-400">
                         {cert.meter_id ? `${cert.meter_id.slice(0, 8)}…` : '—'}
+                      </td>
+                      <td className="px-4 py-3">
+                        {cert.energy_type && isEnergyType(cert.energy_type) ? (
+                          <span
+                            className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium capitalize ${ENERGY_TYPE_STYLES[cert.energy_type]}`}
+                          >
+                            {cert.energy_type}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-gray-400 dark:text-gray-500">—</span>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-gray-900 dark:text-gray-100">{cert.kwh.toFixed(3)}</td>
                       <td className="px-4 py-3 text-gray-600 dark:text-gray-400">
@@ -722,7 +831,7 @@ export default function CertificatesPage() {
                   ))
                 ) : (
                   <tr>
-                    <td colSpan={8} className="px-4 py-8 text-center text-sm text-gray-500 dark:text-gray-400">
+                    <td colSpan={9} className="px-4 py-8 text-center text-sm text-gray-500 dark:text-gray-400">
                       No certificates found.
                     </td>
                   </tr>

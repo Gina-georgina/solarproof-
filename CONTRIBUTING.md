@@ -274,6 +274,33 @@ Use the [issue templates](../../issues/new/choose). For security vulnerabilities
 
 ---
 
+## API Response Schema Snapshots
+
+API route tests under `apps/web/src/app/api/__tests__/` use **Vitest inline snapshots** (`toMatchInlineSnapshot()`) to lock down the full response shape of every route — not just the status code. This catches accidental field removals, renames, or type changes that a status-code assertion would miss.
+
+### How it works
+
+- Each API route test asserts the parsed JSON body against an inline snapshot stored directly in the test file.
+- CI runs the test suite with snapshot checking enabled, so **any divergence between the actual response and the committed snapshot fails the build**.
+- Snapshots are never written automatically in CI — they must be committed by the author.
+
+### Updating snapshots intentionally
+
+When you change an API response schema on purpose (adding, renaming, or removing a field), update the snapshots in the same PR:
+
+1. Run the tests with the update flag:
+   ```bash
+   pnpm --filter web vitest -u
+   # or, from the repo root:
+   pnpm test -u
+   ```
+2. **Review the snapshot diff carefully.** Every changed line should be an intentional consequence of your schema change — if a field disappears or changes type unexpectedly, investigate before committing.
+3. Commit the updated snapshots together with the schema change in the same commit/PR, and mention the schema change in the PR description.
+
+> **Never** run `-u` blindly to make a failing test pass. A snapshot diff is a signal that the API contract changed — confirm it is the change you intended.
+
+---
+
 ## Regression Tests
 
 Every closed bug issue must have a corresponding regression test to prevent the bug from being silently reintroduced.
