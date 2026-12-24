@@ -40,7 +40,7 @@ fn setup_governance() -> (Env, CommunityGovernanceClient<'static>) {
     let id = env.register(CommunityGovernance, ());
     let client = CommunityGovernanceClient::new(&env, &id);
     let admin = Address::generate(&env);
-    client.initialize(&admin, &100_u32, &100_u32);
+    client.initialize(&admin, &100_u32, &100_u32, &0_u64);
     (env, client)
 }
 

@@ -49,7 +49,7 @@
   │  └─────────────────────┘ │   │                   minted, tx hashes)     │
   │  ┌─────────────────────┐ │   │  • certificates  (id, kwh, retired,      │
   │  │   audit_registry    │ │   │                   anchor_tx, mint_tx,    │
-  │  │   immutable anchors │ │   │                   ew_token_id)            │
+  │  │   immutable anchors │ │   │                   erc1888_token_id)      │
   │  └─────────────────────┘ │   │  • cooperative_goals (id, cooperative_id,│
   │  ┌─────────────────────┐ │   │                   period, target_kwh)    │
   │  │community_governance │ │   │                                          │
@@ -62,11 +62,11 @@
   ┌─────────────────────────────────────────────────────────────────────────┐
   │              Energy Web Origin Bridge (Node.js + ethers.js)             │
   │                                                                         │
-  │  1. Receive new certificate (id, kwh, anchor_tx)                        │
+  │  1. Receive new certificate via Supabase realtime (id, kwh, anchor_tx)  │
   │  2. Issue ERC-1888 EAC token on Energy Web Chain                        │
   │     metadata: { solarproofCertId, solarproofAnchorTx, kwh }             │
-  │  3. Store ERC-1888 token ID on certificate (ew_token_id)                │
-  │  4. Retry with backoff on failure; idempotent per certificate           │
+  │  3. Store ERC-1888 token ID on certificate (erc1888_token_id)           │
+  │  4. Best-effort: retry with backoff, never blocks certificate minting   │
   └─────────────────────────────────────────────────────────────────────────┘
         │
         │  ERC-1888 mint
@@ -206,13 +206,15 @@ locale catalog contains all translation keys.
 | Monitoring | Sentry | Runtime error tracking (client + server + edge) |
 | Analytics | Vercel Analytics + Speed Insights | Frontend performance and usage |
 
-### Energy Web Origin Bridge (`services/ew-origin-bridge/`)
+### Energy Web Origin Bridge (`apps/bridge/`)
 
 A standalone Node.js microservice (ethers.js) that mirrors each new SolarProof
-certificate as an ERC-1888 EAC token on Energy Web Chain. It consumes certificate
-creation events, embeds the SolarProof Stellar anchor tx hash in the token
-metadata, and writes the resulting ERC-1888 token ID back onto the certificate
-record. Failures are retried with backoff; issuance is idempotent per certificate.
+certificate as an ERC-1888 EAC token on Energy Web Chain. It subscribes to Supabase
+realtime events on `certificates`, embeds the SolarProof Stellar anchor tx hash in
+the token metadata, and writes the resulting ERC-1888 token ID back onto the
+certificate record (`erc1888_token_id`). Issuance is best-effort: failures are
+retried with backoff and recorded on the certificate, and never affect minting on
+Stellar. A certificate is never issued twice.
 
 See [ADR-008: Energy Web Origin Bridge](./adr/008-energy-web-origin-bridge.md)
 and [IREC / Energy Web Interop](./IREC_ENERGYWEB_INTEROP.md) for details.
@@ -231,8 +233,8 @@ and [IREC / Energy Web Interop](./IREC_ENERGYWEB_INTEROP.md) for details.
 7. API calls energy_token.mint(recipient, kwh_stroops) → mint_tx_hash
 8. API inserts certificate row in Supabase
 9. Energy Web Origin bridge issues ERC-1888 EAC token on Energy Web Chain,
-   embedding anchor_tx_hash in token metadata → ew_token_id
-10. Bridge stores ew_token_id on the certificate row
+   embedding anchor_tx_hash in token metadata → erc1888_token_id
+10. Bridge stores erc1888_token_id on the certificate row
 11. Operator views certificate on /certificates (web) or mobile reading history
 12. Auditor verifies full chain on /verify or via an embedded widget
 ```

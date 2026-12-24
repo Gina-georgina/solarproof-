@@ -15,14 +15,13 @@ export const API_SUNSET_DATE = '2026-12-31'
 /** Apply legacy-path deprecation headers to a response for an unversioned /api/ route. */
 function applyDeprecationHeaders(
   res: NextResponse,
-  req: NextRequest,
   canonicalUrl: URL,
+  correlationId: string,
 ): void {
   res.headers.set('Deprecation', 'true')
   res.headers.set('Sunset', API_SUNSET_DATE)
   res.headers.set('Link', `<${canonicalUrl.toString()}>; rel="successor-version"`)
   res.headers.set('API-Version', 'v1')
-  const correlationId = req.headers.get('x-correlation-id') ?? crypto.randomUUID()
   res.headers.set('x-correlation-id', correlationId)
 }
 
@@ -43,6 +42,7 @@ function isCsrfExempt(pathname: string): boolean {
 const PUBLIC_PATHS = [
   '/explore',            // Public certificate explorer — no auth required
   '/verify',             // Public certificate verifier
+  '/invite',             // Cooperative invitation acceptance (token is the credential)
 ]
 
 function isPublicPath(pathname: string): boolean {
@@ -126,6 +126,12 @@ export function middleware(req: NextRequest) {
   const origin = req.headers.get('origin')
   const corsHeaders = getCorsHeaders(origin)
 
+  // ── Correlation ID ────────────────────────────────────────────────────────
+  // Extract the caller-supplied correlation ID or generate a fresh UUID once
+  // per request. Every response path below reuses this single value so the
+  // header round-trips consistently and downstream handlers see the same ID.
+  const correlationId = req.headers.get('x-correlation-id') ?? crypto.randomUUID()
+
   // ── HTTPS redirect ────────────────────────────────────────────────────────
   // In production, redirect plain HTTP to HTTPS with a 301 permanent redirect.
   // Vercel/CDN handles this at the edge, but the middleware acts as a safety net.
@@ -135,23 +141,28 @@ export function middleware(req: NextRequest) {
   ) {
     const httpsUrl = req.nextUrl.clone()
     httpsUrl.protocol = 'https:'
-    return NextResponse.redirect(httpsUrl, { status: 301 })
+    const httpsRedirect = NextResponse.redirect(httpsUrl, { status: 301 })
+    httpsRedirect.headers.set('x-correlation-id', correlationId)
+    return httpsRedirect
   }
 
   // ── CORS preflight ────────────────────────────────────────────────────────
   if (req.method === 'OPTIONS') {
     if (corsHeaders) {
-      return new NextResponse(null, { status: 204, headers: corsHeaders })
+      const preflight = new NextResponse(null, { status: 204, headers: corsHeaders })
+      preflight.headers.set('x-correlation-id', correlationId)
+      return preflight
     }
     // Origin not allowed — return 403
-    return new NextResponse(null, { status: 403 })
+    const forbiddenPreflight = new NextResponse(null, { status: 403 })
+    forbiddenPreflight.headers.set('x-correlation-id', correlationId)
+    return forbiddenPreflight
   }
 
   // ── Public routes ─────────────────────────────────────────────────────────
   // Public pages (e.g. /explore, /verify) require no authentication and are
   // never redirected to login. They are also excluded from CSRF/auth gating.
   if (isPublicPath(pathname)) {
-    const correlationId = req.headers.get('x-correlation-id') ?? crypto.randomUUID()
     const res = NextResponse.next({
       request: {
         headers: new Headers({
@@ -180,12 +191,11 @@ export function middleware(req: NextRequest) {
     JSON_BODY_METHODS.includes(req.method) &&
     !hasAcceptableContentType(req)
   ) {
-    const corr = req.headers.get('x-correlation-id') ?? crypto.randomUUID()
     const unsupported = NextResponse.json(
       { error: 'Unsupported Media Type', message: 'Content-Type must be application/json' },
       { status: 415 },
     )
-    unsupported.headers.set('x-correlation-id', corr)
+    unsupported.headers.set('x-correlation-id', correlationId)
     if (corsHeaders) {
       for (const [k, v] of Object.entries(corsHeaders)) {
         unsupported.headers.set(k, v)
@@ -201,8 +211,7 @@ export function middleware(req: NextRequest) {
     const csrfError = checkCsrf(req)
     if (csrfError) {
       // Attach correlation ID to CSRF error responses too
-      const corr = req.headers.get('x-correlation-id') ?? crypto.randomUUID()
-      csrfError.headers.set('x-correlation-id', corr)
+      csrfError.headers.set('x-correlation-id', correlationId)
       return csrfError
     }
   }
@@ -214,7 +223,7 @@ export function middleware(req: NextRequest) {
     const url = req.nextUrl.clone()
     url.pathname = `/api/v1/${unversioned[1]}`
     const redirect = NextResponse.redirect(url, { status: 301 })
-    applyDeprecationHeaders(redirect, req, url)
+    applyDeprecationHeaders(redirect, url, correlationId)
     if (corsHeaders) {
       for (const [k, v] of Object.entries(corsHeaders)) {
         redirect.headers.set(k, v)
@@ -230,7 +239,14 @@ export function middleware(req: NextRequest) {
   // directly with the appropriate framing and caching headers.
   const isEmbedPath = /^\/embed\/certificate\/[^/]+$/.test(pathname)
   if (isEmbedPath) {
-    const embedRes = NextResponse.next()
+    const embedRes = NextResponse.next({
+      request: {
+        headers: new Headers({
+          ...Object.fromEntries(req.headers),
+          'x-correlation-id': correlationId,
+        }),
+      },
+    })
     // Allow embedding in third-party iframes (overrides any global DENY).
     embedRes.headers.set('X-Frame-Options', 'ALLOWALL')
     embedRes.headers.set(
@@ -245,9 +261,7 @@ export function middleware(req: NextRequest) {
     embedRes.headers.set('X-Content-Type-Options', 'nosniff')
     embedRes.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin')
     embedRes.headers.set('API-Version', 'v1')
-    const embedCorrelationId =
-      req.headers.get('x-correlation-id') ?? crypto.randomUUID()
-    embedRes.headers.set('x-correlation-id', embedCorrelationId)
+    embedRes.headers.set('x-correlation-id', correlationId)
     return embedRes
   }
 
@@ -256,7 +270,6 @@ export function middleware(req: NextRequest) {
   // /api/v1/verify and /api/v1/verify/[id].
   const isVerifyPath = /^\/api\/(v1\/)?verify(\/|$)/.test(pathname)
   if (isVerifyPath) {
-    const correlationId = req.headers.get('x-correlation-id') ?? crypto.randomUUID()
     const clientIp = getClientIp(req)
 
     // Optional bot detection (Cloudflare Turnstile / hCaptcha) for high-volume use.
@@ -301,9 +314,6 @@ export function middleware(req: NextRequest) {
     }
   }
 
-  // ── Correlation ID injection ──────────────────────────────────────────────
-  const correlationId = req.headers.get('x-correlation-id') ?? crypto.randomUUID()
-
   // ── CSP nonce ─────────────────────────────────────────────────────────────
   // Generate a fresh nonce per request so inline scripts (Next.js hydration,
   // Sentry bootstrap) can be allow-listed without 'unsafe-inline'.
@@ -337,7 +347,7 @@ export function middleware(req: NextRequest) {
   if (pathname.startsWith('/api/') && !/^\/api\/v\d+\//.test(pathname)) {
     const canonicalUrl = req.nextUrl.clone()
     canonicalUrl.pathname = `/api/v1/${pathname.slice('/api/'.length)}`
-    applyDeprecationHeaders(res, req, canonicalUrl)
+    applyDeprecationHeaders(res, canonicalUrl, correlationId)
   }
 
   // ── Attach CORS headers ───────────────────────────────────────────────────

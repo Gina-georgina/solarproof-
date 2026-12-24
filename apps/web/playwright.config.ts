@@ -22,26 +22,39 @@ export default defineConfig({
     actionTimeout: 10000,
   },
   projects: [
+    // Accessibility (axe-core) — runs the @a11y-tagged specs in a single browser
+    // so critical/serious violations are reported clearly and fail CI.
+    {
+      name: 'a11y',
+      testMatch: /.*a11y.*\.spec\.ts/,
+      grep: /@a11y/,
+      use: { ...devices['Desktop Chrome'] },
+    },
     // Desktop browsers
     {
       name: 'chromium',
+      grepInvert: /@a11y/,
       use: { ...devices['Desktop Chrome'] },
     },
     {
       name: 'firefox',
+      grepInvert: /@a11y/,
       use: { ...devices['Desktop Firefox'] },
     },
     {
       name: 'webkit',
+      grepInvert: /@a11y/,
       use: { ...devices['Desktop Safari'] },
     },
     // Mobile browsers
     {
       name: 'mobile-chrome',
+      grepInvert: /@a11y/,
       use: { ...devices['Pixel 5'] },
     },
     {
       name: 'mobile-safari',
+      grepInvert: /@a11y/,
       use: { ...devices['iPhone 13'] },
     },
   ],

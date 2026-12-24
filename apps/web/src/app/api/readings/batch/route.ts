@@ -8,12 +8,14 @@ import { kwhToStroops } from '@solarproof/stellar'
 import { invalidateCert } from '@/lib/cache'
 import { getIdempotentResponse, storeIdempotentResponse } from '@/lib/idempotency'
 import { isApiKeyExpired } from '@/lib/meter-api-keys'
+import { ReadingMetadataSchema } from '@/lib/reading-metadata'
 
 const ReadingSchema = z.object({
   meter_id: z.string().uuid(),
   kwh: z.number().positive(),
   timestamp: z.number().int().positive(),
   signature_hex: z.string().trim().length(128),
+  metadata: ReadingMetadataSchema.optional(),
 })
 
 const BatchSchema = z.array(ReadingSchema).min(1).max(100)
@@ -78,7 +80,7 @@ type MeterRow = { id: string; pubkey_hex: string; cooperative_id: string; api_ke
 
   const results = await Promise.all(
     readings.map(async (reading, index): Promise<ReadingResult> => {
-      const { meter_id, kwh, timestamp, signature_hex } = reading
+      const { meter_id, kwh, timestamp, signature_hex, metadata } = reading
 
       const meter = meterMap.get(meter_id)
       if (!meter) return { index, status: 'error', error: 'Meter not found or inactive', code: 404 }
@@ -108,6 +110,7 @@ type MeterRow = { id: string; pubkey_hex: string; cooperative_id: string; api_ke
           signature_hex,
           anchored: false,
           minted: false,
+          metadata: metadata ?? null,
         })
         .select()
         .single()

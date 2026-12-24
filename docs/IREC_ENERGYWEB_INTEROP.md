@@ -19,7 +19,7 @@ This document covers the technical requirements for interoperability, the bridge
 
 ### 2.1 System overview
 
-The bridge microservice (`apps/bridge`) watches for new SolarProof certificates on Stellar and issues corresponding ERC-1888 EAC tokens on Energy Web Chain (EW-Chain). It runs as a standalone Node.js process alongside the main web application.
+The bridge microservice (`apps/bridge`) listens to **Supabase realtime** events on the `certificates` table and, for every new certificate, issues a corresponding ERC-1888 EAC token on Energy Web Chain (EW-Chain) through Energy Web Origin. It runs as a standalone Node.js process alongside the main web application. Issuance is **best-effort**: the bridge can fail, lag or be switched off without affecting certificate minting on Stellar.
 
 ```mermaid
 flowchart LR
@@ -35,11 +35,10 @@ flowchart LR
     end
 
     subgraph Bridge["Bridge Microservice\n(apps/bridge)"]
-        PL[Stellar event\npoller]
-        MAP[Mapper\nStellar → EW]
+        PL[Supabase realtime\nlistener + reconcile]
+        MAP[Mapper\ncertificate → ERC-1888]
         EWC[EW-Chain\nsigner]
-        ST[(Bridge state\nPostgres)]
-    end
+            end
 
     subgraph EnergyWeb["Energy Web Chain (EVM)"]
         ERC[ERC-1888\nIssuanceService]
@@ -50,36 +49,50 @@ flowchart LR
     API --> AR
     API --> ET
     API --> DB
-    DB -->|new certificate\nrow| PL
+    DB -->|realtime INSERT/UPDATE\n(status = pending)| PL
     PL --> MAP
     MAP --> EWC
     EWC -->|IssuanceService.issue| ERC
     ERC --> TOK
-    EWC --> ST
-    ST -->|last_processed_at\npending_count| PL
+    EWC -->|token id, tx hash| DB
 ```
 
 ### 2.2 Bridge microservice internals
 
-The bridge is an event-driven polling loop. On each tick it:
+Source layout (`apps/bridge/src`): `config.ts` (env validation), `realtime.ts` (subscription), `bridge.ts` (wiring + reconcile), `processor.ts` (issuance with retries), `mapper.ts`, `issuer.ts` (ethers), `store.ts` (Supabase writes).
 
-1. Queries Supabase for `certificates` rows where `ew_token_id IS NULL AND created_at > last_processed_at`.
-2. Maps each SolarProof certificate to an `EACIssuanceRequest`.
-3. Calls `IssuanceService.issue()` on EW-Chain via ethers.js.
-4. On success, writes the returned ERC-1888 token ID back to `certificates.ew_token_id` and advances `last_processed_at`.
-5. On failure, increments a `bridge_retry_count` column and logs the error; the row is retried on the next tick up to `MAX_RETRIES` (default 5).
+Flow for each certificate:
 
-Key environment variables:
+1. The web app's mint job inserts the certificate with `erc1888_issuance_status = 'pending'`. Supabase realtime delivers an `INSERT` (and, for operator re-queues, an `UPDATE` back to `pending`) on `public.certificates`; the migration `20260703000003_erc1888_bridge_realtime.sql` adds the table to the `supabase_realtime` publication.
+2. The processor re-reads the row (the event payload may be stale) and skips it if it already has `erc1888_token_id` or is not `pending`.
+3. The mapper builds the `issue()` call: `value` = kWh × 1000 (Wh), `topic` = `EW_CERTIFICATE_TOPIC`, `to` = `EW_BENEFICIARY_ADDRESS` (default: the issuer wallet), and `data` = JSON containing the certificate id, reading hash and the Stellar anchor/mint transaction hashes.
+4. `issuer.ts` calls the ERC-1888 `issue(address,bytes,uint256,uint256,bytes)` on `EW_ISSUANCE_CONTRACT`, waits for `EW_CONFIRMATIONS` confirmations and reads the new token id from the `IssuanceSingle` event.
+5. On success it writes `erc1888_token_id`, `erc1888_tx_hash`, `erc1888_issued_at` and `erc1888_issuance_status = 'issued'` back to the certificate (guarded by `erc1888_token_id IS NULL`, so a recorded token is never overwritten).
+6. On failure it retries with exponential backoff (`BRIDGE_MAX_RETRIES`, `BRIDGE_RETRY_BASE_MS`); when retries are exhausted it sets `erc1888_issuance_status = 'failed'` and stores `erc1888_last_error` / `erc1888_attempts`.
+
+**Best-effort guarantees**
+
+- The processor never throws. A chain outage, bad certificate or database error is logged and recorded on the row; the Stellar certificate is unaffected and the next certificate is still processed.
+- Issuance is serialised through one queue (single issuer wallet, no nonce clashes) and de-duplicated per certificate id.
+- If a token was minted on chain but its id could not be saved, the bridge keeps it in memory and only retries the database write, so a certificate is not issued twice. This case is logged at `error` level as `bridge.token_issued_but_not_persisted` with the token id and transaction hash; if the bridge restarts before the write succeeds, reconcile it manually (see 5.6).
+- Realtime is the fast path. A reconcile pass runs at startup and every `BRIDGE_RECONCILE_INTERVAL_MS` to pick up `pending` certificates whose event was missed.
+
+Environment variables (see `apps/bridge/.env.example`):
 
 | Variable | Description |
 |---|---|
+| `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` | Supabase project URL and service-role key (the bridge has no user session) |
 | `EW_RPC_URL` | EW-Chain JSON-RPC endpoint |
-| `EW_ISSUER_PRIVATE_KEY` | Issuer key authorised in EW Origin (store in Vault / GitHub Secret) |
-| `EW_DEVICE_REGISTRY_CONTRACT` | On-chain address of the EW Origin Device Registry |
-| `EW_ISSUANCE_CONTRACT` | On-chain address of `IssuanceService` |
-| `BRIDGE_POLL_INTERVAL_MS` | Polling interval (default `15000` ms) |
-| `BRIDGE_MAX_RETRIES` | Max retry attempts per certificate (default `5`) |
-| `DATABASE_URL` | Supabase connection string (same as web app) |
+| `EW_ISSUER_PRIVATE_KEY` | Issuer key authorised on the registry (store in Vault / GitHub Secret; never logged) |
+| `EW_ISSUANCE_CONTRACT` | Address of the ERC-1888 certificate registry / issuance contract |
+| `EW_CERTIFICATE_TOPIC` | ERC-1888 topic id to issue under (default `1`) |
+| `EW_BENEFICIARY_ADDRESS` | Recipient of issued tokens (default: issuer address) |
+| `EW_CONFIRMATIONS` | Confirmations to wait for (default `1`) |
+| `BRIDGE_MAX_RETRIES` | Issuance / persistence attempts per certificate (default `3`) |
+| `BRIDGE_RETRY_BASE_MS` | Backoff base in ms, doubled per attempt (default `1000`) |
+| `BRIDGE_RECONCILE_INTERVAL_MS` | Reconcile interval (default `60000`) |
+
+Run with `pnpm bridge:dev` / `pnpm bridge:start`; tests with `pnpm bridge:test`. Startup fails fast and lists every missing or malformed variable.
 
 ---
 
@@ -88,7 +101,7 @@ Key environment variables:
 | Step | Typical duration |
 |---|---|
 | Meter reading → SolarProof certificate issued | < 30 s (Stellar finality ~5–10 s + mint job) |
-| Certificate row visible to bridge poller | ≤ `BRIDGE_POLL_INTERVAL_MS` (default 15 s) |
+| Certificate row delivered to the bridge | Near-instant via Supabase realtime (reconcile fallback ≤ `BRIDGE_RECONCILE_INTERVAL_MS`, default 60 s) |
 | EW-Chain transaction confirmation | 15–60 s (EW-Chain PoA block time ~5 s, 3 confirmations) |
 | **Total: SolarProof certificate → ERC-1888 token** | **< 2 minutes under normal conditions** |
 
@@ -96,39 +109,45 @@ Latency above 5 minutes for a single certificate should be treated as anomalous 
 
 ---
 
-## 4. Monitoring Metrics
+## 4. Monitoring
 
-The bridge exposes the following observable signals. Collect them via your metrics pipeline (e.g., Prometheus scrape, Datadog agent, or CloudWatch).
+The bridge writes structured JSON logs (pino) and records state on each certificate, so issuance health can be monitored with logs and SQL.
 
-| Metric | Type | Description |
+| Signal | Source | Meaning |
 |---|---|---|
-| `bridge_pending_events` | Gauge | Certificates in Supabase with `ew_token_id IS NULL` and `bridge_retry_count < MAX_RETRIES` |
-| `bridge_last_processed_at` | Gauge (Unix ms) | Timestamp of the most recently successfully bridged certificate |
-| `bridge_issues_total` | Counter | Total ERC-1888 tokens successfully issued |
-| `bridge_errors_total` | Counter | Total issuance failures (by error type label) |
-| `bridge_retry_queue_depth` | Gauge | Certificates currently in retry backoff |
+| `bridge.issued` | log (info) | A token was issued (`certificate_id`, `token_id`, `tx_hash`) |
+| `bridge.issue_failed` | log (error) | Retries exhausted; certificate set to `failed` |
+| `bridge.token_issued_but_not_persisted` | log (error) | Token minted but id not saved — needs manual reconcile |
+| `bridge.realtime_unavailable` | log (warn) | Realtime channel dropped; reconcile pass covers the gap |
+| `erc1888_issuance_status` counts | SQL | `pending` backlog, `failed` certificates |
 
 **Alert thresholds (suggested):**
 
-- `bridge_pending_events > 10` for more than 5 minutes → P3 alert.
-- `bridge_last_processed_at` older than 10 minutes → P2 alert (bridge may be stalled).
-- `bridge_errors_total` rate > 1/min over 5 minutes → P3 alert.
+- Any `bridge.token_issued_but_not_persisted` log → P2 (possible duplicate on replay).
+- `pending` certificates older than 10 minutes → P2 alert (bridge may be stalled or down).
+- `failed` count increasing > 1/min over 5 minutes → P3 alert.
 
 Check bridge health from the command line:
 
 ```bash
-# Count certificates not yet bridged
+# Backlog and failures
 psql $DATABASE_URL -c "
-  SELECT count(*) AS pending
+  SELECT erc1888_issuance_status, count(*), min(issued_at) AS oldest
   FROM certificates
-  WHERE ew_token_id IS NULL
-    AND bridge_retry_count < 5;"
+  GROUP BY erc1888_issuance_status;"
 
 # Most recently bridged certificate
 psql $DATABASE_URL -c "
-  SELECT max(ew_bridged_at) AS last_processed_at
+  SELECT max(erc1888_issued_at) AS last_processed_at
   FROM certificates
-  WHERE ew_token_id IS NOT NULL;"
+  WHERE erc1888_token_id IS NOT NULL;"
+
+# Recent failures with reasons
+psql $DATABASE_URL -c "
+  SELECT id, erc1888_attempts, erc1888_last_error
+  FROM certificates
+  WHERE erc1888_issuance_status = 'failed'
+  ORDER BY issued_at DESC LIMIT 20;"
 ```
 
 ---
@@ -159,9 +178,10 @@ SolarProof certificate issuance on Stellar is **not affected** — the web app c
 ```bash
 psql $DATABASE_URL -c "
   SELECT count(*) AS stuck,
-         min(created_at) AS oldest
+         min(issued_at) AS oldest
   FROM certificates
-  WHERE ew_token_id IS NULL;"
+  WHERE erc1888_token_id IS NULL
+    AND erc1888_issuance_status IN ('pending', 'failed');"
 ```
 
 ### 5.3 Wait for EW-Chain recovery
@@ -172,14 +192,16 @@ Monitor EW-Chain status:
 
 ### 5.4 Reset retry counters before resuming
 
-After EW-Chain recovers, reset any certificates that exhausted their retry budget so the bridge will process them on the next tick:
+After EW-Chain recovers, re-queue certificates that exhausted their retry budget. Setting them back to `pending` triggers a realtime `UPDATE`, and the reconcile pass also picks them up:
 
 ```bash
 psql $DATABASE_URL -c "
   UPDATE certificates
-  SET bridge_retry_count = 0
-  WHERE ew_token_id IS NULL
-    AND bridge_retry_count >= 5;"
+  SET erc1888_issuance_status = 'pending',
+      erc1888_attempts = 0,
+      erc1888_last_error = NULL
+  WHERE erc1888_token_id IS NULL
+    AND erc1888_issuance_status = 'failed';"
 ```
 
 ### 5.5 Resume the bridge
@@ -194,14 +216,14 @@ Watch the logs to confirm processing resumes:
 
 ```bash
 docker compose logs -f bridge
-# Expected: INFO  Bridging certificate <id> → EW token <token_id>
+# Expected: bridge.issued  certificate_id=<id> token_id=<token_id>
 ```
 
 Confirm the queue drains:
 
 ```bash
 watch -n 10 'psql $DATABASE_URL -tAc "
-  SELECT count(*) FROM certificates WHERE ew_token_id IS NULL;"'
+  SELECT count(*) FROM certificates WHERE erc1888_token_id IS NULL AND erc1888_issuance_status = 'pending';"'
 ```
 
 ### 5.6 Replay a specific certificate manually
@@ -209,13 +231,21 @@ watch -n 10 'psql $DATABASE_URL -tAc "
 If a single certificate is stuck and you need to force-replay it immediately:
 
 ```bash
-# Reset just that certificate's retry count
+# Re-queue just that certificate
 psql $DATABASE_URL -c "
   UPDATE certificates
-  SET bridge_retry_count = 0
-  WHERE id = '<certificate-uuid>';"
+  SET erc1888_issuance_status = 'pending', erc1888_attempts = 0, erc1888_last_error = NULL
+  WHERE id = '<certificate-uuid>' AND erc1888_token_id IS NULL;"
 
-# The bridge will pick it up on the next poll tick.
+# The bridge picks it up from the realtime UPDATE (or the next reconcile pass).
+
+# If the log shows bridge.token_issued_but_not_persisted for this certificate the token
+# already exists on chain: record it instead of re-queueing, to avoid a duplicate issuance.
+psql $DATABASE_URL -c "
+  UPDATE certificates
+  SET erc1888_token_id = '<token-id>', erc1888_tx_hash = '<tx-hash>',
+      erc1888_issuance_status = 'issued', erc1888_issued_at = now(), erc1888_last_error = NULL
+  WHERE id = '<certificate-uuid>' AND erc1888_token_id IS NULL;"
 ```
 
 ---
@@ -318,7 +348,7 @@ SolarProof is Stellar-native. Energy Web Origin is EVM-native (EW-Chain). The br
 
 ### Phase 2: Energy Web bridge (Priority: Medium)
 
-Deploy the `apps/bridge` microservice (see Section 2). Follow the failover procedure in Section 5 for operational continuity.
+Deploy the `apps/bridge` microservice (implemented: realtime listener, best-effort ERC-1888 issuance, token id persisted on the certificate; see Section 2). Follow the failover procedure in Section 5 for operational continuity.
 
 ### Phase 3: Cryptographic proof as differentiator (Future)
 

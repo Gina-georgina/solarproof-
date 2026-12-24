@@ -27,6 +27,7 @@
  */
 
 import * as Sentry from '@sentry/nextjs'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { NextRequest } from 'next/server'
 
 type Level = 'debug' | 'info' | 'warn' | 'error'
@@ -102,6 +103,40 @@ interface LogEntry {
   [key: string]: unknown
 }
 
+// ── Ambient request context (AsyncLocalStorage) ───────────────────────────────
+
+interface RequestContext {
+  correlationId: string
+  route?: string
+  method?: string
+}
+
+const requestContext = new AsyncLocalStorage<RequestContext>()
+
+/**
+ * Run `fn` within an async context bound to the given correlation ID.
+ * Any `logger.*` call made inside `fn` (or its async descendants) will
+ * automatically include the correlation ID, even without an explicit
+ * `withCorrelationId()` wrapper.
+ */
+export function runWithCorrelationId<T>(
+  correlationId: string,
+  fn: () => T,
+  extra?: { route?: string; method?: string },
+): T {
+  return requestContext.run({ correlationId, ...extra }, fn)
+}
+
+/** Return the correlation ID of the currently active request context, if any. */
+export function getCorrelationId(): string | undefined {
+  return requestContext.getStore()?.correlationId
+}
+
+/** Return the full active request context, if any. */
+export function getRequestContext(): RequestContext | undefined {
+  return requestContext.getStore()
+}
+
 async function ship(entry: LogEntry) {
   const token = process.env.LOGTAIL_SOURCE_TOKEN
   if (!token) return // local dev — stdout only
@@ -128,6 +163,13 @@ function log(
 ) {
   if (LEVELS[level] < LEVELS[configuredLevel()]) return
 
+  // Fall back to the ambient request context when no explicit ID was passed,
+  // so plain logger.* calls inside a request lifecycle are still correlated.
+  const ctx = requestContext.getStore()
+  const effectiveCorrelationId = correlationId ?? ctx?.correlationId
+  const effectiveRoute = route ?? ctx?.route
+  const effectiveMethod = method ?? ctx?.method
+
   // Centralized redaction — applied here so call sites cannot leak sensitive fields.
   const safeMeta = redact(meta)
 
@@ -135,9 +177,9 @@ function log(
     level,
     event,
     timestamp: new Date().toISOString(),
-    ...(correlationId ? { correlationId } : {}),
-    ...(route ? { route } : {}),
-    ...(method ? { method } : {}),
+    ...(effectiveCorrelationId ? { correlationId: effectiveCorrelationId } : {}),
+    ...(effectiveRoute ? { route: effectiveRoute } : {}),
+    ...(effectiveMethod ? { method: effectiveMethod } : {}),
     ...safeMeta,
   }
   // Always write to stdout (captured by Vercel function logs too)
@@ -145,12 +187,17 @@ function log(
   // Ship to Logtail asynchronously — do not await
   void ship(entry)
   // Add Sentry breadcrumb for observability correlation
-  if (correlationId) {
+  if (effectiveCorrelationId) {
     Sentry.addBreadcrumb({
       category: 'log',
       message: event,
       level: level === 'warn' ? 'warning' : level,
-      data: { correlationId, route, method, ...safeMeta },
+      data: {
+        correlationId: effectiveCorrelationId,
+        route: effectiveRoute,
+        method: effectiveMethod,
+        ...safeMeta,
+      },
     })
   }
 }
@@ -197,8 +244,15 @@ export function redactPii(meta: Record<string, unknown>): Record<string, unknown
 }
 
 export interface RequestLogger extends Omit<Logger, 'withCorrelationId'> {
+  /** Correlation ID for this request (from `x-correlation-id` header or generated). */
+  correlationId: string
   /** Emit a `request.complete` log entry with status code and elapsed duration. */
   end: (status: number, meta?: Record<string, unknown>) => void
+  /**
+   * Run the request handler inside the AsyncLocalStorage context so that any
+   * plain `logger.*` call made during the request inherits the correlation ID.
+   */
+  run: <T>(fn: () => T) => T
 }
 
 /**
@@ -217,7 +271,8 @@ export interface RequestLogger extends Omit<Logger, 'withCorrelationId'> {
  *   }
  */
 export function createRequestLogger(req: NextRequest): RequestLogger {
-  const correlationId = req.headers.get('x-correlation-id') ?? crypto.randomUUID()
+  const incoming = req.headers.get('x-correlation-id')?.trim()
+  const correlationId = incoming && incoming.length > 0 ? incoming : crypto.randomUUID()
   const method = req.method.toUpperCase()
   const route = req.nextUrl.pathname
   const startMs = Date.now()
@@ -227,7 +282,8 @@ export function createRequestLogger(req: NextRequest): RequestLogger {
   Sentry.getCurrentScope().setExtra('route', route)
   Sentry.getCurrentScope().setExtra('method', method)
 
-  const scoped = {
+  const scoped: RequestLogger = {
+    correlationId,
     debug: (event: string, meta?: Record<string, unknown>) =>
       log('debug', event, meta ?? {}, correlationId, route, method),
     info: (event: string, meta?: Record<string, unknown>) =>
@@ -241,6 +297,8 @@ export function createRequestLogger(req: NextRequest): RequestLogger {
       const level: Level = status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info'
       log(level, 'request.complete', { status, duration_ms: duration, ...(meta ?? {}) }, correlationId, route, method)
     },
+    run: <T>(fn: () => T) =>
+      runWithCorrelationId(correlationId, fn, { route, method }),
   }
 
   return scoped

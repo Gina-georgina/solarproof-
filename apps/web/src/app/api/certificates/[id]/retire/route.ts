@@ -6,6 +6,8 @@ import { fireWebhook } from '@/lib/webhooks'
 import { triggerIRecRetirement } from '@/lib/irec-bridge'
 import { sendRetiredEmail } from '@/lib/email'
 import { emitCertificateEvent } from '@/lib/notifications'
+import { requireAuth, isAuthError } from '@/lib/auth'
+import { requireRole } from '@/lib/cooperative-rbac'
 
 const RetireSchema = z.object({ wallet_address: z.string().trim().min(1) })
 const ParamsSchema = z.object({ id: z.string().uuid() })
@@ -16,6 +18,10 @@ const ParamsSchema = z.object({ id: z.string().uuid() })
  * Retires a certificate by calling the energy_token burn function on Soroban,
  * records the retirement in Supabase, and emits a retirement_events audit record.
  *
+ * Requires an operator session with the `admin` role in the certificate's
+ * cooperative: viewers get 403, and certificates of other cooperatives read as
+ * 404 (#801).
+ *
  * Body: { wallet_address }
  * Returns 409 if certificate already retired.
  */
@@ -23,6 +29,12 @@ export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAuth(req)
+  if (isAuthError(auth)) return auth
+
+  const forbidden = await requireRole(auth, ['admin'])
+  if (forbidden) return forbidden
+
   const parsedParams = ParamsSchema.safeParse(await params)
   if (!parsedParams.success) {
     return NextResponse.json({ error: parsedParams.error.flatten() }, { status: 400 })
@@ -39,7 +51,8 @@ export async function POST(
   const db = createServiceClient()
 
   const { data: cert } = await db.from('certificates').select('*').eq('id', id).single()
-  if (!cert) {
+  // Cross-cooperative access is reported as "not found" to avoid leaking ids.
+  if (!cert || cert.cooperative_id !== auth.cooperativeId) {
     return NextResponse.json({ error: 'Certificate not found' }, { status: 404 })
   }
 
@@ -67,7 +80,10 @@ export async function POST(
 
   const retiredAt = new Date().toISOString()
 
-  // Update certificate with retirement details and tx hash
+  // Update certificate with retirement details and tx hash.
+  // This UPDATE is broadcast via Supabase Realtime (certificates publication)
+  // to the matching cooperative_id channel; cooperative_id is included in the
+  // returned row so subscribers can route the event.
   const { data: updated, error: updateErr } = await db
     .from('certificates')
     .update({
@@ -77,7 +93,7 @@ export async function POST(
       retire_tx_hash: retireTxHash,
     })
     .eq('id', id)
-    .select()
+    .select('id, cooperative_id, retired, retired_at, retired_by, retire_tx_hash')
     .single()
 
   if (updateErr || !updated) {
