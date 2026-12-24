@@ -30,12 +30,12 @@ export function TransferModal({ certificateId, kwh, onConfirm, onClose }: Props)
   const [touched, setTouched] = useState(false)
   const dialogRef = useRef<HTMLDivElement>(null)
 
-  // Trap focus inside the dialog, move initial focus to the heading, close on
-  // Escape (unless submitting), and restore focus to the trigger on unmount.
+  // Trap Tab/Shift+Tab focus inside the dialog, move initial focus to the
+  // first focusable element, close on Escape (unless submitting), and restore
+  // focus to the triggering element on unmount.
   useFocusTrap(dialogRef, {
     onEscape: onClose,
     escapeEnabled: !submitting,
-    initialFocus: 'heading',
   })
 
   function handleAddressChange(value: string) {
@@ -87,8 +87,7 @@ export function TransferModal({ certificateId, kwh, onConfirm, onClose }: Props)
             <ArrowRightLeft className="h-5 w-5 text-blue-500" aria-hidden="true" />
             <h2
               id="transfer-title"
-              tabIndex={-1}
-              className="text-base font-semibold text-gray-900 outline-none dark:text-gray-100"
+              className="text-base font-semibold text-gray-900 dark:text-gray-100"
             >
               Transfer certificate
             </h2>

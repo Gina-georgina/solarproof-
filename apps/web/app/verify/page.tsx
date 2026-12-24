@@ -1,8 +1,20 @@
 'use client';
 
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 const MAX_IDS = 500;
+const READING_HASH_RE = /^[0-9a-fA-F]{64}$/;
+
+interface ReadingVerification {
+  readingHash: string;
+  meterName?: string;
+  kwh?: number | string;
+  timestamp?: string;
+  anchorLedger?: number | string | null;
+  certificateId?: string | null;
+  anchored: boolean;
+  error?: string;
+}
 
 interface BatchResult {
   id: string;
@@ -37,6 +49,11 @@ export default function VerifyPage() {
   const [singleId, setSingleId] = useState('');
   const [singleResult, setSingleResult] = useState<BatchResult | null>(null);
   const [singleLoading, setSingleLoading] = useState(false);
+
+  const [readingHash, setReadingHash] = useState('');
+  const [readingResult, setReadingResult] = useState<ReadingVerification | null>(null);
+  const [readingLoading, setReadingLoading] = useState(false);
+  const [readingError, setReadingError] = useState<string | null>(null);
 
   const [batchResults, setBatchResults] = useState<BatchResult[]>([]);
   const [batchRunning, setBatchRunning] = useState(false);
@@ -80,6 +97,55 @@ export default function VerifyPage() {
     setSingleResult(result);
     setSingleLoading(false);
   }, [singleId, verifyOne]);
+
+  const verifyReading = useCallback(async (hash: string) => {
+    setReadingLoading(true);
+    setReadingError(null);
+    setReadingResult(null);
+    try {
+      const res = await fetch(`/api/v1/verify/reading/${encodeURIComponent(hash)}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setReadingError(data?.error || data?.message || `Request failed (${res.status})`);
+        return;
+      }
+      const anchorLedger = data?.anchorLedger ?? data?.anchor_ledger ?? null;
+      const certificateId = data?.certificateId ?? data?.certificate_id ?? null;
+      setReadingResult({
+        readingHash: hash,
+        meterName: data?.meterName ?? data?.meter_name,
+        kwh: data?.kwh ?? data?.energy_kwh,
+        timestamp: data?.timestamp ?? data?.reading_timestamp,
+        anchorLedger,
+        certificateId,
+        anchored: Boolean(data?.anchored ?? anchorLedger ?? certificateId),
+      });
+    } catch (err) {
+      setReadingError(err instanceof Error ? err.message : 'Network error');
+    } finally {
+      setReadingLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const reading = params.get('reading');
+    if (reading) {
+      setReadingHash(reading);
+      if (!READING_HASH_RE.test(reading)) {
+        setReadingError('Reading hash must be a 64-character hexadecimal string.');
+        return;
+      }
+      void verifyReading(reading);
+      return;
+    }
+    const tx = params.get('tx');
+    if (tx) {
+      setSingleId(tx);
+      void verifyOne(tx).then(setSingleResult);
+    }
+  }, [verifyOne, verifyReading]);
 
   const handleFile = useCallback(
     async (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -149,6 +215,63 @@ export default function VerifyPage() {
       <p className="mt-2 text-sm text-gray-600">
         Verify a single certificate ID or upload a CSV to verify up to {MAX_IDS} IDs at once.
       </p>
+
+      {(readingHash || readingResult || readingError || readingLoading) && (
+        <section className="mt-8">
+          <h2 className="text-lg font-medium">Reading verification</h2>
+          {readingHash && (
+            <p className="mt-1 break-all font-mono text-xs text-gray-600">{readingHash}</p>
+          )}
+          {readingLoading && <p className="mt-3 text-sm text-gray-600">Verifying reading…</p>}
+          {readingError && (
+            <p className="mt-3 rounded border border-red-300 bg-red-50 p-2 text-sm text-red-700">
+              {readingError}
+            </p>
+          )}
+          {readingResult && (
+            <div className="mt-3 rounded border border-gray-200 p-3 text-sm">
+              {readingResult.anchored ? (
+                <div className="font-medium text-green-700">Anchored</div>
+              ) : (
+                <div className="font-medium text-amber-700">Not yet anchored</div>
+              )}
+              <dl className="mt-2 space-y-1">
+                <div>
+                  <dt className="inline font-medium">Meter:</dt>{' '}
+                  <dd className="inline">{readingResult.meterName || '—'}</dd>
+                </div>
+                <div>
+                  <dt className="inline font-medium">Energy:</dt>{' '}
+                  <dd className="inline">
+                    {readingResult.kwh !== undefined && readingResult.kwh !== null
+                      ? `${readingResult.kwh} kWh`
+                      : '—'}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="inline font-medium">Timestamp:</dt>{' '}
+                  <dd className="inline">{readingResult.timestamp || '—'}</dd>
+                </div>
+                <div>
+                  <dt className="inline font-medium">Anchor ledger:</dt>{' '}
+                  <dd className="inline">
+                    {readingResult.anchorLedger !== null &&
+                    readingResult.anchorLedger !== undefined
+                      ? String(readingResult.anchorLedger)
+                      : '—'}
+                  </dd>
+                </div>
+                {readingResult.certificateId && (
+                  <div>
+                    <dt className="inline font-medium">Certificate ID:</dt>{' '}
+                    <dd className="inline font-mono">{readingResult.certificateId}</dd>
+                  </div>
+                )}
+              </dl>
+            </div>
+          )}
+        </section>
+      )}
 
       <section className="mt-8">
         <h2 className="text-lg font-medium">Single verification</h2>

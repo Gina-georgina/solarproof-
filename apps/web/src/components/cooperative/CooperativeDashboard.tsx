@@ -1,268 +1,135 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 
-export interface SustainabilityReportSummary {
-  period: string;
-  totalKwhProduced: number;
-  co2AvoidedKg: number;
-  co2ConversionFactor: number;
-  certificatesIssued: number;
-  certificatesRetired: number;
+export interface Cooperative {
+  id: string;
+  name: string;
+  slug?: string;
 }
 
 export interface CooperativeDashboardProps {
-  cooperativeId: string;
-  apiBaseUrl?: string;
-  fetchImpl?: typeof fetch;
-  initialPeriod?: string;
-  onError?: (error: Error) => void;
+  /** Cooperatives the authenticated user belongs to. */
+  cooperatives: Cooperative[];
+  /** Currently active cooperative id (from the authenticated session). */
+  activeCooperativeId?: string;
+  /** Optional callback invoked after a successful switch. */
+  onCooperativeSwitched?: (cooperative: Cooperative) => void;
+  /** Endpoint used to switch the active cooperative. Defaults to /api/session/cooperative. */
+  switchEndpoint?: string;
+  /** Optional fetch implementation (useful for testing). */
+  fetcher?: typeof fetch;
+  /** Render prop / children receiving the active cooperative. */
+  children?: (active: Cooperative | undefined) => React.ReactNode;
 }
 
-type ReportFormat = 'pdf' | 'csv';
-
-const DEFAULT_API_BASE_URL = '/api';
-
-function formatNumber(value: number, maximumFractionDigits = 2): string {
-  if (!Number.isFinite(value)) {
-    return '—';
-  }
-  return value.toLocaleString(undefined, {
-    minimumFractionDigits: 0,
-    maximumFractionDigits,
-  });
+interface SwitchCooperativeResponse {
+  cooperativeId?: string;
+  activeCooperativeId?: string;
 }
 
-function getDefaultPeriod(): string {
-  const now = new Date();
-  const year = now.getUTCFullYear();
-  const month = String(now.getUTCMonth() + 1).padStart(2, '0');
-  return `${year}-${month}`;
-}
+const DEFAULT_SWITCH_ENDPOINT = '/api/session/cooperative';
 
-function getFilenameFromDisposition(
-  disposition: string | null,
-  fallback: string,
-): string {
-  if (!disposition) {
-    return fallback;
-  }
-  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
-  if (utf8Match && utf8Match[1]) {
-    try {
-      return decodeURIComponent(utf8Match[1]);
-    } catch {
-      return fallback;
-    }
-  }
-  const plainMatch = /filename="?([^";]+)"?/i.exec(disposition);
-  if (plainMatch && plainMatch[1]) {
-    return plainMatch[1];
-  }
-  return fallback;
-}
-
-export const CooperativeDashboard: React.FC<CooperativeDashboardProps> = ({
-  cooperativeId,
-  apiBaseUrl = DEFAULT_API_BASE_URL,
-  fetchImpl,
-  initialPeriod,
-  onError,
-}) => {
-  const [period, setPeriod] = useState<string>(initialPeriod ?? getDefaultPeriod());
-  const [summary, setSummary] = useState<SustainabilityReportSummary | null>(null);
-  const [loading, setLoading] = useState<boolean>(false);
+export function CooperativeDashboard({
+  cooperatives,
+  activeCooperativeId,
+  onCooperativeSwitched,
+  switchEndpoint = DEFAULT_SWITCH_ENDPOINT,
+  fetcher,
+  children,
+}: CooperativeDashboardProps) {
+  const [selectedId, setSelectedId] = useState<string | undefined>(
+    activeCooperativeId ?? cooperatives[0]?.id,
+  );
+  const [isSwitching, setIsSwitching] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [downloadingFormat, setDownloadingFormat] = useState<ReportFormat | null>(null);
-
-  const requestFetch = useMemo<typeof fetch>(() => {
-    if (fetchImpl) {
-      return fetchImpl;
-    }
-    return (...args: Parameters<typeof fetch>) => fetch(...args);
-  }, [fetchImpl]);
-
-  const reportEndpoint = useMemo(
-    () =>
-      `${apiBaseUrl.replace(/\/$/, '')}/cooperatives/${encodeURIComponent(
-        cooperativeId,
-      )}/sustainability-report`,
-    [apiBaseUrl, cooperativeId],
-  );
-
-  const handleError = useCallback(
-    (err: unknown) => {
-      const normalized = err instanceof Error ? err : new Error(String(err));
-      setError(normalized.message);
-      if (onError) {
-        onError(normalized);
-      }
-    },
-    [onError],
-  );
-
-  const loadSummary = useCallback(async () => {
-    if (!cooperativeId || !period) {
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    try {
-      const params = new URLSearchParams({ period });
-      const response = await requestFetch(`${reportEndpoint}?${params.toString()}`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      });
-      if (!response.ok) {
-        throw new Error(`Failed to load sustainability report (${response.status})`);
-      }
-      const data = (await response.json()) as SustainabilityReportSummary;
-      setSummary(data);
-    } catch (err) {
-      setSummary(null);
-      handleError(err);
-    } finally {
-      setLoading(false);
-    }
-  }, [cooperativeId, period, reportEndpoint, requestFetch, handleError]);
 
   useEffect(() => {
-    void loadSummary();
-  }, [loadSummary]);
+    if (activeCooperativeId) {
+      setSelectedId(activeCooperativeId);
+    }
+  }, [activeCooperativeId]);
 
-  const handleDownload = useCallback(
-    async (format: ReportFormat) => {
-      if (!cooperativeId || !period) {
-        return;
-      }
-      setDownloadingFormat(format);
-      setError(null);
-      try {
-        const params = new URLSearchParams({ period, format });
-        const response = await requestFetch(
-          `${reportEndpoint}/export?${params.toString()}`,
-          {
-            method: 'GET',
-            headers: {
-              Accept:
-                format === 'pdf'
-                  ? 'application/pdf'
-                  : 'text/csv, application/octet-stream',
-            },
-          },
-        );
-        if (!response.ok) {
-          throw new Error(`Failed to export sustainability report (${response.status})`);
-        }
-        const blob = await response.blob();
-        const fallbackName = `sustainability-report-${cooperativeId}-${period}.${format}`;
-        const filename = getFilenameFromDisposition(
-          response.headers.get('Content-Disposition'),
-          fallbackName,
-        );
-        const url = URL.createObjectURL(blob);
-        try {
-          const link = document.createElement('a');
-          link.href = url;
-          link.download = filename;
-          link.rel = 'noopener';
-          document.body.appendChild(link);
-          link.click();
-          document.body.removeChild(link);
-        } finally {
-          URL.revokeObjectURL(url);
-        }
-      } catch (err) {
-        handleError(err);
-      } finally {
-        setDownloadingFormat(null);
-      }
-    },
-    [cooperativeId, period, reportEndpoint, requestFetch, handleError],
+  const selectedCooperative = useMemo(
+    () => cooperatives.find((c) => c.id === selectedId),
+    [cooperatives, selectedId],
   );
 
-  const co2Factor = summary?.co2ConversionFactor ?? 0.233;
+  const handleChange = useCallback(
+    async (event: React.ChangeEvent<HTMLSelectElement>) => {
+      const nextId = event.target.value;
+      const nextCooperative = cooperatives.find((c) => c.id === nextId);
+      if (!nextCooperative || nextId === selectedId) {
+        return;
+      }
+
+      const previousId = selectedId;
+      setSelectedId(nextId);
+      setError(null);
+      setIsSwitching(true);
+
+      try {
+        const doFetch = fetcher ?? fetch;
+        const response = await doFetch(switchEndpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ cooperativeId: nextId }),
+        });
+
+        if (!response.ok) {
+          throw new Error(`Failed to switch cooperative (${response.status})`);
+        }
+
+        const data = (await response.json().catch(() => ({}))) as SwitchCooperativeResponse;
+        const confirmedId = data.cooperativeId ?? data.activeCooperativeId ?? nextId;
+        const confirmed =
+          cooperatives.find((c) => c.id === confirmedId) ?? nextCooperative;
+
+        setSelectedId(confirmed.id);
+        onCooperativeSwitched?.(confirmed);
+      } catch (err) {
+        setSelectedId(previousId);
+        setError(
+          err instanceof Error ? err.message : 'Failed to switch cooperative',
+        );
+      } finally {
+        setIsSwitching(false);
+      }
+    },
+    [cooperatives, onCooperativeSwitched, selectedId, switchEndpoint, fetcher],
+  );
+
+  const showSelector = cooperatives.length > 1;
 
   return (
-    <section
-      className="cooperative-dashboard"
-      aria-labelledby="sustainability-report-heading"
-    >
-      <header className="cooperative-dashboard__header">
-        <h2 id="sustainability-report-heading">Sustainability Report</h2>
-        <div className="cooperative-dashboard__controls">
-          <label htmlFor="sustainability-report-period">Period</label>
-          <input
-            id="sustainability-report-period"
-            type="month"
-            value={period}
-            onChange={(event) => setPeriod(event.target.value)}
-            aria-label="Report period"
-          />
-          <button
-            type="button"
-            onClick={() => void loadSummary()}
-            disabled={loading}
+    <div className="cooperative-dashboard">
+      {showSelector && (
+        <div className="cooperative-selector" role="group" aria-label="Cooperative selector">
+          <label htmlFor="cooperative-selector-select">Cooperative</label>
+          <select
+            id="cooperative-selector-select"
+            value={selectedId ?? ''}
+            onChange={handleChange}
+            disabled={isSwitching}
+            aria-busy={isSwitching}
           >
-            {loading ? 'Refreshing…' : 'Refresh'}
-          </button>
-        </div>
-      </header>
-
-      {error && (
-        <div className="cooperative-dashboard__error" role="alert">
-          {error}
+            {cooperatives.map((cooperative) => (
+              <option key={cooperative.id} value={cooperative.id}>
+                {cooperative.name}
+              </option>
+            ))}
+          </select>
+          {isSwitching && <span className="cooperative-selector__status">Switching…</span>}
+          {error && (
+            <span className="cooperative-selector__error" role="alert">
+              {error}
+            </span>
+          )}
         </div>
       )}
 
-      <div className="cooperative-dashboard__summary" aria-live="polite">
-        {loading && !summary ? (
-          <p>Loading sustainability report…</p>
-        ) : summary ? (
-          <dl className="sustainability-summary">
-            <div className="sustainability-summary__item">
-              <dt>Total kWh produced</dt>
-              <dd>{formatNumber(summary.totalKwhProduced)} kWh</dd>
-            </div>
-            <div className="sustainability-summary__item">
-              <dt>Estimated CO₂ avoided</dt>
-              <dd>
-                {formatNumber(summary.co2AvoidedKg)} kg
-                <small> ({formatNumber(co2Factor, 3)} kg/kWh)</small>
-              </dd>
-            </div>
-            <div className="sustainability-summary__item">
-              <dt>Certificates issued</dt>
-              <dd>{formatNumber(summary.certificatesIssued, 0)}</dd>
-            </div>
-            <div className="sustainability-summary__item">
-              <dt>Certificates retired</dt>
-              <dd>{formatNumber(summary.certificatesRetired, 0)}</dd>
-            </div>
-          </dl>
-        ) : (
-          <p>No sustainability data available for the selected period.</p>
-        )}
-      </div>
-
-      <footer className="cooperative-dashboard__actions">
-        <button
-          type="button"
-          onClick={() => void handleDownload('pdf')}
-          disabled={downloadingFormat !== null}
-          aria-label="Download sustainability report as PDF"
-        >
-          {downloadingFormat === 'pdf' ? 'Preparing PDF…' : 'Download PDF'}
-        </button>
-        <button
-          type="button"
-          onClick={() => void handleDownload('csv')}
-          disabled={downloadingFormat !== null}
-          aria-label="Download sustainability report as CSV"
-        >
-          {downloadingFormat === 'csv' ? 'Preparing CSV…' : 'Download CSV'}
-        </button>
-      </footer>
-    </section>
+      {children ? children(selectedCooperative) : null}
+    </div>
   );
-};
+}
 
 export default CooperativeDashboard;

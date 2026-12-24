@@ -39,10 +39,26 @@ interface CertificatesResponse {
   total: number
 }
 
+interface MeterOption {
+  id: string
+  serial_number: string | null
+  label?: string | null
+}
+
 async function fetchCertificates(params: URLSearchParams): Promise<CertificatesResponse> {
   const res = await fetch(`/api/certificates?${params.toString()}`)
   if (!res.ok) throw new Error('Failed to load certificates')
   return res.json()
+}
+
+async function fetchMeters(address: string): Promise<MeterOption[]> {
+  const res = await fetch(`/api/meters?wallet_address=${encodeURIComponent(address)}`)
+  if (!res.ok) throw new Error('Failed to load meters')
+  const json = await res.json().catch(() => ({}))
+  const list: MeterOption[] = Array.isArray(json) ? json : (json?.data ?? json?.meters ?? [])
+  return list
+    .filter((m): m is MeterOption => Boolean(m && typeof m.id === 'string'))
+    .map((m) => ({ ...m, serial_number: m.serial_number ?? null }))
 }
 
 // ── Loading skeleton ──────────────────────────────────────────────────────────
@@ -226,6 +242,13 @@ export default function CertificatesPage() {
     setDraft(q)
   }, [q])
 
+  // Registered meters for the connected operator, used to populate the meter dropdown
+  const { data: meters = [] } = useQuery({
+    queryKey: ['meters', address],
+    queryFn: () => fetchMeters(address as string),
+    enabled: Boolean(address),
+  })
+
   // Mirror persisted filters into the URL so links stay shareable
   useEffect(() => {
     if (!isHydrated) return
@@ -243,6 +266,26 @@ export default function CertificatesPage() {
       router.replace(next ? `${pathname}?${next}` : pathname, { scroll: false })
     }
   }, [isHydrated, q, status, dateFrom, dateTo, meterId, minKwh, maxKwh, pathname, router, searchParams])
+
+  // Restore filters from URL query params on mount / browser back-forward navigation
+  useEffect(() => {
+    if (!isHydrated) return
+    const urlQ = searchParams.get('q') ?? ''
+    const urlStatus = searchParams.get('status') ?? ''
+    const urlDateFrom = searchParams.get('date_from') ?? ''
+    const urlDateTo = searchParams.get('date_to') ?? ''
+    const urlMeterId = searchParams.get('meter_id') ?? ''
+    const urlMinKwh = searchParams.get('min_kwh') ?? ''
+    const urlMaxKwh = searchParams.get('max_kwh') ?? ''
+    if (urlQ !== q) setFilter('q', urlQ)
+    if (urlStatus !== status) setFilter('status', urlStatus)
+    if (urlDateFrom !== dateFrom) setFilter('date_from', urlDateFrom)
+    if (urlDateTo !== dateTo) setFilter('date_to', urlDateTo)
+    if (urlMeterId !== meterId) setFilter('meter_id', urlMeterId)
+    if (urlMinKwh !== minKwh) setFilter('min_kwh', urlMinKwh)
+    if (urlMaxKwh !== maxKwh) setFilter('max_kwh', urlMaxKwh)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isHydrated, searchParams])
 
   function pushParams(updates: Record<string, string>) {
     for (const [k, v] of Object.entries(updates)) {
@@ -345,7 +388,7 @@ export default function CertificatesPage() {
       const txHash: string | null = json?.tx_hash ?? json?.retire_tx_hash ?? null
       // Commit the confirmed state into the cache, then reconcile with the server.
       qc.setQueryData<CertificatesResponse | undefined>(
-        ['certificates', q, status, dateFrom, dateTo, meterId],
+        ['certificates', q, status, dateFrom, dateTo, meterId, minKwh, maxKwh],
         (prev) => {
           if (!prev) return prev
           return {
@@ -473,20 +516,28 @@ export default function CertificatesPage() {
             </select>
           </div>
 
-          {/* Meter filter */}
+          {/* Meter serial-number filter */}
           <div className="flex items-center gap-1.5">
             <label htmlFor="meter-filter" className="text-xs text-gray-500 dark:text-gray-400">
               Meter
             </label>
-            <input
+            <select
               id="meter-filter"
-              type="text"
               value={meterId}
               onChange={(e) => pushParams({ meter_id: e.target.value })}
-              placeholder="Meter ID…"
-              aria-label="Filter by meter ID"
-              className="w-36 rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-900 placeholder-gray-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-yellow-400 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
-            />
+              aria-label="Filter by meter serial number"
+              className="w-44 rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-yellow-400 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
+            >
+              <option value="">All meters</option>
+              {meters.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.serial_number || m.label || `${m.id.slice(0, 8)}…`}
+                </option>
+              ))}
+              {meterId && !meters.some((m) => m.id === meterId) && (
+                <option value={meterId}>{meterId.slice(0, 8)}…</option>
+              )}
+            </select>
           </div>
 
           {/* kWh range */}
@@ -523,8 +574,12 @@ export default function CertificatesPage() {
             />
           </div>
 
-          {/* Date range */}
-          <div className="flex items-center gap-1.5">
+          {/* Date range picker (from/to) */}
+          <div
+            className="flex items-center gap-1.5"
+            role="group"
+            aria-label="Filter by issue date range"
+          >
             <label htmlFor="date-from" className="text-xs text-gray-500 dark:text-gray-400">
               From
             </label>
@@ -532,12 +587,11 @@ export default function CertificatesPage() {
               id="date-from"
               type="date"
               value={dateFrom}
+              max={dateTo || undefined}
               onChange={(e) => pushParams({ date_from: e.target.value })}
               aria-label="Filter from date"
               className="rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-yellow-400 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
             />
-          </div>
-          <div className="flex items-center gap-1.5">
             <label htmlFor="date-to" className="text-xs text-gray-500 dark:text-gray-400">
               To
             </label>
@@ -545,6 +599,7 @@ export default function CertificatesPage() {
               id="date-to"
               type="date"
               value={dateTo}
+              min={dateFrom || undefined}
               onChange={(e) => pushParams({ date_to: e.target.value })}
               aria-label="Filter to date"
               className="rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-yellow-400 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"

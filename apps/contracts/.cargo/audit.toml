@@ -4,9 +4,6 @@
 # reviewed and tracked via the linked GitHub issue.
 
 [advisories]
-# Warn when an ignored advisory is no longer present (helps keep this list tidy)
-warn_unused_ignores = true
-
 ignore = [
     # RUSTSEC-2026-0387: crypto-bigint 0.5.5 — multiple timing variability
     # issues in operations intended to be constant-time.

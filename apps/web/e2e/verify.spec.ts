@@ -122,6 +122,61 @@ test('shows a clear not-found message for an unknown tx hash', async ({ page }) 
   await expect(page.locator('div[role="alert"]', { hasText: 'Certificate not found' })).toBeVisible()
 })
 
+test('downloads the audit trail CSV for a verified certificate', async ({ page }) => {
+  const csvBody = [
+    'timestamp,event,actor,details',
+    '2026-01-01T00:00:00.000Z,issued,meter-123,42 kWh',
+    '2026-06-30T00:00:00.000Z,verified,auditor,chain of custody confirmed',
+  ].join('\n')
+
+  await page.route('**/api/audit-log/export**', async (route) => {
+    const parsedUrl = new URL(route.request().url())
+    const certificateId = parsedUrl.searchParams.get('certificate_id')
+    if (certificateId !== 'valid-certificate-id') {
+      await route.fulfill({
+        status: 404,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Certificate not found' }),
+      })
+      return
+    }
+
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/csv',
+      headers: {
+        'Content-Disposition':
+          'attachment; filename="audit-trail-valid-certificate-id-2026-01-01-2026-06-30.csv"',
+      },
+      body: csvBody,
+    })
+  })
+
+  await page.goto('/verify?id=valid-certificate-id')
+  await expect(page.locator('text=Certificate verified successfully.')).toBeVisible()
+
+  const downloadButton = page.getByRole('button', { name: /download audit trail/i })
+  await expect(downloadButton).toBeVisible()
+  await expect(downloadButton).toBeEnabled()
+
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    downloadButton.click(),
+  ])
+
+  expect(download.suggestedFilename()).toContain('valid-certificate-id')
+  expect(download.suggestedFilename()).toMatch(/audit-trail-valid-certificate-id-\d{4}-\d{2}-\d{2}-\d{4}-\d{2}-\d{2}\.csv/)
+
+  const stream = await download.createReadStream()
+  const chunks: Buffer[] = []
+  for await (const chunk of stream) {
+    chunks.push(Buffer.from(chunk))
+  }
+  const downloadedCsv = Buffer.concat(chunks).toString('utf8')
+  expect(downloadedCsv).toContain('timestamp,event,actor,details')
+  expect(downloadedCsv).toContain('42 kWh')
+})
+
 test.describe('kiosk mode', () => {
   test('activates kiosk layout with full-screen container and enlarged touch targets', async ({ page }) => {
     await page.goto('/verify?kiosk=1')
