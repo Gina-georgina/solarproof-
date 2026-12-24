@@ -189,7 +189,7 @@ jobs:
         working-directory: apps/contracts
       - name: Run cargo audit
         id: cargo_audit
-        # Rely on the default audit.toml location (apps/contracts/audit.toml) for
+        # Rely on the default config location (apps/contracts/.cargo/audit.toml) for
         # allowed warnings/ignores. cargo-audit exits non-zero only for real
         # vulnerabilities (unmaintained/yanked crates are warnings unless denied).
         run: cargo audit 2>&1 | tee /tmp/cargo-audit.txt; exit ${PIPESTATUS[0]}
@@ -227,6 +227,6 @@ jobs:
         if: steps.cargo_audit.outcome == 'failure'
         run: |
           echo "::error::cargo audit detected vulnerabilities (see /tmp/cargo-audit.txt)."
-          echo "Allowed warnings are configured in apps/contracts/audit.toml; only real"
+          echo "Allowed warnings are configured in apps/contracts/.cargo/audit.toml; only real"
           echo "vulnerabilities should fail this job."
           exit 1
