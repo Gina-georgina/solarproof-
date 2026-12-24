@@ -29,7 +29,7 @@ fuzz_target!(|data: &[u8]| {
     let client = CommunityGovernanceClient::new(&env, &id);
     let admin = Address::generate(&env);
     // quorum=1 (any votes pass quorum check), small voting period
-    client.initialize(&admin, &1_u32, &voting_period);
+    client.initialize(&admin, &1_u32, &voting_period, &0_u64);
 
     // ── propose ──────────────────────────────────────────────────────────────
     let proposer = Address::generate(&env);
@@ -64,13 +64,15 @@ fuzz_target!(|data: &[u8]| {
 
     // ── finalize ─────────────────────────────────────────────────────────────
     env.ledger().with_mut(|l| l.sequence_number += voting_period + 1);
+    env.ledger().with_mut(|l| l.timestamp += u64::from(voting_period) * 10 + 10);
     client.finalize(&pid);
 
     let finalized = client.get_proposal(&pid).expect("proposal must exist after finalize");
     assert!(
         matches!(
             finalized.status,
-            ProposalStatus::Passed | ProposalStatus::Rejected | ProposalStatus::Expired
+            ProposalStatus::Passed | ProposalStatus::Rejected
+                | ProposalStatus::Expired | ProposalStatus::Cancelled
         ),
         "finalize must produce a terminal status"
     );

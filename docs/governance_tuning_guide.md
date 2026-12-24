@@ -19,9 +19,23 @@ The length of time (in ledgers) that a proposal remains open for voting.
 - **Role**: Balances the need for quick decisions with giving voters enough time to review and cast their votes.
 - **Scale**: In Soroban (10s ledger time), 1 day ≈ 8,640 ledgers.
 
-### 4. Execution Timelock (`ExecuteTimelock`)
-The cooldown period between a proposal passing and when it can actually be executed.
-- **Role**: Provides a safety window for the community to react (or exit) if a malicious or controversial proposal passes.
+### 4. Execution Timelock (`TimelockSeconds`, issue #831)
+
+The delay, configured in **seconds**, between a proposal being finalized as
+`Passed` and `execute()` becoming callable.
+
+- **Parameter**: `timelock_seconds` argument of `initialize()`; retunable at
+  runtime via `set_timelock_seconds(admin, seconds)`.
+- **Enforcement**: `execute()` returns `ContractError::TimelockActive` while
+  `ledger_timestamp < proposal.passed_at + timelock_seconds`. `passed_at` is the
+  ledger timestamp recorded when `finalize()` marked the proposal `Passed`.
+- **Default**: `172_800` seconds (48 h) when the value is absent from instance
+  storage; `0` restores the historical immediate-execution behaviour.
+- **Role**: Provides a safety window for the community to review a passed
+  proposal and exit (or trigger an emergency pause) before it takes effect.
+- **Scale**: seconds map directly to wall-clock time — 24 h = `86_400`,
+  48 h = `172_800`, 7 days = `604_800`. The contract caps the value at 30 days
+  (`2_592_000` s).
 
 ### 5. Minimum Balance (Proposer Requirement)
 *Note: Currently enforced socially or through custom front-ends/wrappers in SolarProof.*
@@ -56,11 +70,15 @@ High degree of voter apathy and diverse interests.
 
 ## Example Configurations
 
-| Size | Quorum (BPS) | Threshold (BPS) | Voting Period | Timelock |
+| Size | Quorum (BPS) | Threshold (BPS) | Voting Period | Timelock (`timelock_seconds`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Small** | 2500 (25%) | 5100 (51%) | 25,920 ledgers (~3 days) | 8,640 ledgers (~24h) |
-| **Medium** | 1000 (10%) | 5100 (51%) | 60,480 ledgers (~7 days) | 17,280 ledgers (~48h) |
-| **Large** | 300 (3%) | 6000 (60%) | 120,960 ledgers (~14 days) | 60,480 ledgers (~7 days) |
+| **Small** | 2500 (25%) | 5100 (51%) | 25,920 ledgers (~3 days) | 86,400 s (~24h) |
+| **Medium** | 1000 (10%) | 5100 (51%) | 60,480 ledgers (~7 days) | 172,800 s (~48h) |
+| **Large** | 300 (3%) | 6000 (60%) | 120,960 ledgers (~14 days) | 604,800 s (~7 days) |
+
+Passing `0` as `timelock_seconds` to `initialize()` disables the delay and
+keeps the pre-#831 immediate-execution behaviour — useful for local
+development and test harnesses, not for production deployments.
 
 ---
 
@@ -76,6 +94,26 @@ time (`env.ledger().sequence() + VotingPeriod`). Once the current ledger passes
 - `execute()` will reject execution even if the proposal previously passed.
 - Any member may call `close_expired_proposal(proposal_id)` to move the status
   to `Expired`, freeing storage and making the state explicit.
+
+### Finalization Expiry Enforcement (issue #890)
+
+`finalize()` now explicitly enforces the voting deadline. Each proposal records
+an `ends_at: u64` ledger timestamp derived from the voting period at creation
+time. When `finalize()` is called:
+
+- If `env.ledger().timestamp() < proposal.ends_at`, the call is rejected with
+  `ContractError::VotingPeriodActive`. A proposal can no longer be finalized
+  mid-vote, even by the minter.
+- Once the ledger timestamp reaches or passes `proposal.ends_at`, `finalize()`
+  proceeds as before (status check, quorum and threshold evaluation).
+
+This closes the gap where a minter could finalize a proposal before all votes
+were cast. It also means the voting period is a hard lower bound on how quickly
+a proposal can be decided: choose `VotingPeriod` long enough that the community
+has time to participate, because finalization is impossible until `ends_at` is
+reached. Conversely, a proposal that has already expired can still be
+finalized (or closed via `close_expired_proposal`) — expiry does not block
+finalization, it only blocks new votes.
 
 ### Choosing a Voting Period (TTL)
 
@@ -93,7 +131,7 @@ to react.
 - **Shorter Durations**: Better for operational tweaks or emergency responses.
 
 ### Timelocks as a Safety Valve
-Always use a timelock for protocol upgrades or large fund movements. A 48-72 hour window is generally considered the "goldilocks" zone for medium-sized DAOs, allowing enough time for an "emergency pause" or for users to withdraw their stake if they disagree with the outcome.
+Always use a time-lock for protocol upgrades or large fund movements. A 48-72 hour window is generally considered the "goldilocks" zone for medium-sized DAOs, allowing enough time for an "emergency pause" or for users to withdraw their stake if they disagree with the outcome. Since #831 the delay is expressed in seconds (`timelock_seconds` at `initialize()`, retunable via `set_timelock_seconds`) and is enforced against the ledger timestamp: `execute()` fails with `ContractError::TimelockActive` until `passed_at + timelock_seconds` has been reached, so a passed proposal can never take effect inside the review window.
 
 ---
 
@@ -165,3 +203,80 @@ soroban contract invoke --id $GOV_CONTRACT_ID \
 Set `TokenContract` to an invalid address or simply do not call
 `set_token_contract`.  The contract will use unit weight (1 per vote)
 automatically.
+
+---
+
+## 7. Vote Delegation (issue #888)
+
+Cooperative members who cannot participate in every vote can delegate their
+voting weight to a trusted representative.  Delegation keeps quorum reachable
+in low-turnout cooperatives without lowering the quorum threshold itself.
+
+### How it works
+
+1. A member calls `delegate(delegator, delegatee)` to point their voting
+   weight at a representative.
+2. The delegator's own weight is **added to** the delegatee's effective weight
+   when the delegatee votes.  The delegator does not vote separately while the
+   delegation is active.
+3. Delegation is **revocable at any time** by the delegator (see below).
+4. Delegations are validated at call time — self-delegation and delegation
+   cycles are rejected immediately.
+
+### Effective weight aggregation
+
+A voter's effective weight is the sum of:
+
+* their own snapshot balance (clamped to `VoteWeightCap`, as in §6), **plus**
+* the snapshot balances of every delegator currently pointing at them.
+
+The aggregated weight is what gets accumulated into `yes_weight` /
+`no_weight` when the delegatee calls `vote()`.  Because the per-voter cap is
+applied to the voter's *own* balance, a representative who gathers many
+delegators can legitimately exceed `VoteWeightCap` in total weight.  Plan your
+cap and quorum with that in mind: delegation concentrates influence, so the
+cap is a guard on individual holdings, not on delegated blocs.
+
+### Revocation
+
+A delegator can revoke at any time by calling `delegate(delegator, delegator)`
+or the dedicated revoke entry point, depending on the contract version.  Once
+revoked:
+
+* the delegator's weight is no longer counted toward the former delegatee;
+* the delegator may vote directly again, or re-delegate to someone else.
+
+Revocation takes effect for votes cast **after** the revocation.  Votes
+already recorded on a proposal are not retroactively recalculated.
+
+### Rejected delegations
+
+The contract rejects the following at call time:
+
+| Case | Behaviour |
+|---|---|
+| `delegator == delegatee` (self-delegation) | Rejected |
+| Delegation that would close a cycle (A → B → … → A) | Rejected |
+| Delegator not registered / unknown address | Rejected |
+
+Cycle detection walks the existing delegation chain from the proposed
+delegatee; if it reaches the delegator, the call fails.  This guarantees the
+delegation graph is always a forest of chains rooted at non-delegating
+voters, so effective-weight aggregation always terminates.
+
+### Recommended operational practices
+
+* **Delegate to active, accountable representatives.** Delegation is a trust
+  relationship; publish delegate profiles and voting records off-chain so
+  members can choose informedly.
+* **Keep delegations short-lived for high-stakes votes.** Ask members to
+  revoke and vote directly on protocol upgrades or large fund movements.
+* **Watch concentration.** If a handful of delegates hold most of the
+  delegated weight, consider lowering `VoteWeightCap` or raising
+  `ThresholdBps` so a single bloc cannot unilaterally pass proposals.
+* **Re-check quorum assumptions.** Delegation raises effective turnout per
+  voter but not the head count used for `QuorumBps` (§6).  If your quorum is
+  head-count based, delegation alone will not satisfy it — members still need
+  to show up or delegate to someone who does.
+* **Audit the delegation graph periodically.** Off-chain tooling can read the
+  delegation map to spot stale delegations to inactive representatives.

@@ -53,6 +53,19 @@ Soroban fee model stabilises.
 
 ---
 
+### Storage durability — balances are permanent ledger entries (issue #832)
+
+**Current behaviour**: Per-address balances are stored in Soroban *permanent*
+storage (`env.storage().permanent()`), while allowances and the retired-address
+flag remain *persistent* entries covered by the daily TTL-extension job.
+
+**Justification**: A holder's balance *is* the certificate; it must never be
+garbage-collected by a missed TTL extension. Permanent entries carry no TTL,
+so balance expiry is structurally impossible. See
+`docs/adr/011-permanent-balance-storage.md`.
+
+---
+
 ### ‡ `mint` — minter-role gated (not open)
 
 **SEP-41 spec**: No opinion on who may mint.

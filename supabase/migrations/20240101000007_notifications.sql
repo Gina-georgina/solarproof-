@@ -11,12 +11,24 @@ create table if not exists public.notification_preferences (
   webhook_enabled boolean not null default false,
   email_address text,
   webhook_url text,
+  -- Deprecated: plaintext webhook secret. Never write to this column; it is
+  -- retained only so the Vault migration can encrypt and clear legacy rows.
+  -- All reads/writes must go through webhook_secret_id (see docs/SECRETS.md).
   webhook_secret text,
+  -- Reference to the encrypted secret stored in Supabase Vault (pgsodium).
+  -- The API layer decrypts on read via vault.decrypted_secrets.
+  webhook_secret_id uuid references vault.secrets (id) on delete set null,
   updated_at timestamptz not null default now()
 );
 
 comment on table public.notification_preferences is
   'Per-cooperative notification channel configuration.';
+
+comment on column public.notification_preferences.webhook_secret is
+  'DEPRECATED: plaintext webhook secret. Do not write; use webhook_secret_id.';
+
+comment on column public.notification_preferences.webhook_secret_id is
+  'Vault secret id holding the encrypted webhook secret (see docs/SECRETS.md).';
 
 -- ---------------------------------------------------------------------------
 -- notifications

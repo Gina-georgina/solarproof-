@@ -19,6 +19,45 @@ vi.mock('@/lib/cache', () => ({
   setCachedRevocation: vi.fn(),
 }))
 
+// In-memory Redis stand-in that honours TTLs so we can assert on key expiry
+const redisStore = new Map<string, { value: string; expiresAt: number }>()
+const mockRedisSet = vi.fn(
+  (key: string, value: string, ...args: Array<string | number>) => {
+    let ttlSeconds: number | undefined
+    for (let i = 0; i < args.length; i++) {
+      const arg = String(args[i]).toUpperCase()
+      if (arg === 'EX') ttlSeconds = Number(args[i + 1])
+      if (arg === 'PX') ttlSeconds = Number(args[i + 1]) / 1000
+    }
+    redisStore.set(key, {
+      value,
+      expiresAt: ttlSeconds === undefined ? Infinity : Date.now() + ttlSeconds * 1000,
+    })
+    return Promise.resolve('OK')
+  }
+)
+const mockRedisGet = vi.fn((key: string) => {
+  const entry = redisStore.get(key)
+  if (!entry) return Promise.resolve(null)
+  if (entry.expiresAt <= Date.now()) {
+    redisStore.delete(key)
+    return Promise.resolve(null)
+  }
+  return Promise.resolve(entry.value)
+})
+const mockRedisDel = vi.fn((key: string) => {
+  redisStore.delete(key)
+  return Promise.resolve(1)
+})
+
+vi.mock('@/lib/redis', () => ({
+  redis: {
+    set: mockRedisSet,
+    get: mockRedisGet,
+    del: mockRedisDel,
+  },
+}))
+
 vi.mock('@/lib/audit', () => ({
   auditLog: vi.fn(),
 }))
@@ -34,6 +73,7 @@ import {
 } from '@/lib/auth'
 import { getCachedRevocation, setCachedRevocation } from '@/lib/cache'
 import { auditLog } from '@/lib/audit'
+import { redis } from '@/lib/redis'
 
 const mockGetUser = vi.fn()
 const mockCreateClient = vi.mocked(createClient)
@@ -174,6 +214,10 @@ describe('requireAuth revocation', () => {
 })
 
 describe('revokeToken', () => {
+  beforeEach(() => {
+    redisStore.clear()
+  })
+
   it('inserts into revoked_tokens and primes the cache', async () => {
     await revokeToken('jti-1', 'user-1')
 
@@ -182,6 +226,78 @@ describe('revokeToken', () => {
       expect.objectContaining({ jti: 'jti-1' })
     )
     expect(mockSetCachedRevocation).toHaveBeenCalledWith('jti-1', true)
+  })
+
+  it('sets the Redis key with a TTL equal to the token expiry', async () => {
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000)
+    await revokeToken('jti-ttl', 'user-1', expiresAt)
+
+    const setCall = vi
+      .mocked(redis.set)
+      .mock.calls.find(([key]) => key === 'revoked_tokens:jti-ttl')
+    expect(setCall).toBeDefined()
+
+    const args = setCall!.slice(2).map((a) => String(a).toUpperCase())
+    const exIndex = args.indexOf('EX')
+    const pxIndex = args.indexOf('PX')
+    expect(exIndex !== -1 || pxIndex !== -1).toBe(true)
+
+    const ttlSeconds =
+      exIndex !== -1
+        ? Number(setCall![2 + exIndex + 1])
+        : Number(setCall![2 + pxIndex + 1]) / 1000
+    const expectedSeconds = Math.round((expiresAt.getTime() - Date.now()) / 1000)
+    expect(ttlSeconds).toBeGreaterThan(0)
+    expect(Math.abs(ttlSeconds - expectedSeconds)).toBeLessThanOrEqual(2)
+  })
+
+  it('removes the Redis key once its TTL elapses', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2025-01-01T00:00:00Z'))
+      const expiresAt = new Date(Date.now() + 60 * 1000)
+      await revokeToken('jti-expiring', 'user-1', expiresAt)
+
+      expect(await redis.get('revoked_tokens:jti-expiring')).not.toBeNull()
+
+      vi.advanceTimersByTime(61 * 1000)
+      expect(await redis.get('revoked_tokens:jti-expiring')).toBeNull()
+      expect(redisStore.has('revoked_tokens:jti-expiring')).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the Redis key count bounded over a simulated 7-day soak', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2025-01-01T00:00:00Z'))
+      const tokenLifetimeMs = 15 * 60 * 1000
+      const revocationsPerMinute = 20
+      const soakMinutes = 7 * 24 * 60
+      // Documented ceiling: tokens issued within one token lifetime can be revoked
+      // concurrently, so the key count never exceeds revocationsPerMinute * lifetime.
+      const documentedCeiling = revocationsPerMinute * (tokenLifetimeMs / 60_000)
+
+      let maxKeys = 0
+      for (let minute = 0; minute < soakMinutes; minute++) {
+        for (let i = 0; i < revocationsPerMinute; i++) {
+          const jti = `soak-${minute}-${i}`
+          await revokeToken(jti, 'user-1', new Date(Date.now() + tokenLifetimeMs))
+        }
+        // Prune expired entries the way Redis would
+        for (const [key, entry] of redisStore) {
+          if (entry.expiresAt <= Date.now()) redisStore.delete(key)
+        }
+        maxKeys = Math.max(maxKeys, redisStore.size)
+        vi.advanceTimersByTime(60 * 1000)
+      }
+
+      expect(maxKeys).toBeLessThanOrEqual(documentedCeiling)
+      expect(redisStore.size).toBeLessThanOrEqual(documentedCeiling)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

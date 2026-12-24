@@ -101,6 +101,19 @@ Submit a signed meter reading. The server verifies the Ed25519 signature, anchor
 | `kwh` | `number` | Energy generated (positive, kWh) |
 | `timestamp` | `number` | Unix timestamp in seconds (integer) |
 | `signature_hex` | `string` (128 hex chars) | Ed25519 signature of the canonical reading hash, hex-encoded (64 bytes) |
+| `metadata` | `object` (optional) | Device metadata stored in `readings.metadata`; see below |
+
+**`metadata` fields** (all optional; unknown fields are rejected; not part of the signed hash)
+
+| Field | Type | Constraint |
+|---|---|---|
+| `firmware_version` | `string` | 1–64 characters |
+| `hardware_model` | `string` | 1–128 characters |
+| `manufacturer` | `string` | 1–128 characters |
+| `location_lat` | `number` | -90 to 90; must be sent together with `location_lon` |
+| `location_lon` | `number` | -180 to 180; must be sent together with `location_lat` |
+
+An invalid `metadata` value returns `400` with the offending field under `details.fieldErrors.metadata`.
 
 **Canonical reading hash**
 
@@ -449,6 +462,44 @@ Liveness check used by uptime monitoring.
 
 ---
 
+### Cooperative invitations and roles
+
+Cooperatives can have several operators. Each member has a role stored in `cooperative_members`:
+
+| Role | Can do |
+|---|---|
+| `admin` | Everything: register meters, retire certificates, manage invitations |
+| `viewer` | Read-only. `POST /api/meters` and certificate retirement return `403 FORBIDDEN` |
+
+Operators created before invitations existed have no membership row and are treated as `admin`.
+
+#### POST /api/cooperative/invite
+
+Admin only. Body: `{ "email": "teammate@example.com", "role": "viewer" | "admin" }` (`role` defaults to `viewer`).
+Creates a single-use invitation that **expires after 48 hours** and emails it (best-effort). Returns
+`201 { id, email, role, expires_at, invite_url }`; `409` if a pending invitation for that email exists.
+
+#### POST /api/cooperative/invite/accept
+
+Public (the token is the credential). Body: `{ "token": "<from the link>", "password": "<min 8 chars>" }`.
+Without a session this registers a new account for the invited email and links it to the cooperative;
+with a session (e.g. an existing account using the invited email) the account is linked and `password` is not needed.
+Returns `200 { cooperative_id, email, role, created_account }`. Errors: `404` unknown token, `409` already used,
+`410` revoked or expired, `403` signed in with a different email.
+
+#### GET /api/cooperative/invitations
+
+Admin only. Returns `{ invitations: [{ id, email, role, status, expires_at, … }] }` where `status` is
+`pending`, `accepted`, `revoked` or `expired`. Token hashes are never returned.
+
+#### DELETE /api/cooperative/invitations/:id
+
+Admin only. Revokes a pending invitation (`200 { id, status: "revoked" }`); `409` if it was already accepted.
+
+The Settings page (`/settings`) provides a **Team access** section for sending, listing and revoking invitations.
+
+---
+
 ## Rate Limits
 
 Rate limits are enforced per client and per scope. Every limited response includes the standard `X-RateLimit-*` headers, and rejected requests additionally include `Retry-After`.
@@ -492,6 +543,38 @@ Retry-After: 42
 ```
 
 Clients should **back off until `Retry-After` seconds have elapsed** before retrying, and should honour `X-RateLimit-Remaining` to avoid hitting the limit again. Retrying earlier will continue to receive `429` responses.
+
+---
+
+## Status page, changelog, and deprecation policy
+
+Integrators can track API changes and service health without watching the GitHub releases page.
+
+### Status page
+
+| Resource | URL |
+|---|---|
+| Status page | [`https://status.solarproof.app`](https://status.solarproof.app) |
+| Uptime & incident history | [`https://status.solarproof.app/history`](https://status.solarproof.app/history) |
+
+The status page shows current uptime for the API and the bridge service, plus the full incident history (outages, degraded performance, and post-incident notes). Subscribe to it for notifications when an incident is opened or resolved.
+
+### Changelog
+
+| Resource | URL |
+|---|---|
+| Changelog | [`https://docs.solarproof.app`](https://docs.solarproof.app) |
+| RSS feed | [`https://docs.solarproof.app/changelog.xml`](https://docs.solarproof.app/changelog.xml) |
+
+The changelog is **auto-generated from [`CHANGELOG.md`](../CHANGELOG.md)** on every release, so the published page and the RSS feed always match the repository. Add an RSS reader pointed at the feed URL above to receive changelog updates.
+
+### API deprecation notices
+
+API deprecations are announced **at least 90 days in advance**:
+
+- Every deprecation is posted to the changelog (and therefore the RSS feed) with the affected endpoint, the replacement, and the planned removal date.
+- Deprecated endpoints return a `Deprecation` header (RFC 8594) with the announcement date and a `Sunset` header (RFC 8594) with the planned removal date, plus a `Link` header pointing at the changelog entry.
+- Deprecated endpoints continue to behave as documented until the sunset date; breaking changes are never introduced without a 90-day notice.
 
 ---
 
@@ -702,7 +785,7 @@ Authorization: Bearer <jwt>
 
 Register a new meter for the authenticated cooperative.
 
-**Auth:** Bearer JWT required.
+**Auth:** Bearer JWT required, **admin** role (viewers receive `403 FORBIDDEN`).
 
 **Request body**
 
@@ -915,7 +998,7 @@ GET /api/v1/certificates?limit=10&status=active&date_from=2026-01-01
 
 Permanently retire (burn) a certificate.
 
-**Auth:** Bearer JWT required.
+**Auth:** Bearer JWT required, **admin** role (viewers receive `403`; certificates of other cooperatives return `404`).
 
 **Path parameter:** `id` — certificate UUID.
 
@@ -933,6 +1016,7 @@ Authorization: Bearer <jwt>
 | `200 OK` | `{ "success": true, "retired_at": "<iso-timestamp>" }` |
 | `400 Bad Request` | `{ "error": "Certificate already retired" }` or `{ "error": "Certificate expired on <iso-timestamp> and cannot be retired" }` |
 | `401 Unauthorized` | `{ "error": "Unauthorized" }` |
+| `403 Forbidden` | `{ "error": "Insufficient permissions…", "code": "FORBIDDEN" }` (viewer role) |
 | `404 Not Found` | `{ "error": "Certificate not found" }` |
 | `500 Internal Server Error` | `{ "error": "<message>" }` |
 

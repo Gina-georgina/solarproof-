@@ -50,7 +50,7 @@ construction** at the ledger level.
 | `DataKey::Paused` | instance | `bool` | Global pause flag |
 | `DataKey::Allowance(Address, Address)` | persistent | `i128` | Spender allowances |
 | `DataKey::Retired(Address)` | persistent | `bool` | Retired address flag |
-| `(symbol_short!("balance"), Address)` | persistent | `i128` | Per-address token balance |
+| `(symbol_short!("balance"), Address)` | permanent | `i128` | Per-address token balance (issue #832 — never expires) |
 
 #### `community_governance`
 
@@ -68,7 +68,7 @@ construction** at the ledger level.
 | `DataKey::ThresholdBps` | instance | `u32` | Approval threshold (basis points) |
 | `DataKey::PendingUpgrade` | instance | `UpgradeProposal` | Queued WASM upgrade |
 | `DataKey::Version` | instance | `String` | Contract version string |
-| `DataKey::ExecuteTimelock` | instance | `u32` | Execution cooldown in ledgers |
+| `DataKey::TimelockSeconds` | instance | `u64` | Execution time-lock in seconds (issue #831) |
 | `(symbol_short!("bitmap"), u32, u32)` | persistent | `u128` | Voter bitmap words |
 
 ### Key Design Follows Soroban Best Practices
