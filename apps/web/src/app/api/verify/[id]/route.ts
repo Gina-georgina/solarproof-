@@ -123,7 +123,7 @@ export async function GET(
   if (cached) {
     return NextResponse.json(cached, {
       headers: {
-        'Cache-Control': 'public, max-age=60, stale-while-revalidate=30',
+        'Cache-Control': 'public, s-maxage=60, stale-while-revalidate=30',
         'X-Cache': 'HIT',
       },
     })
@@ -144,7 +144,7 @@ export async function GET(
           ? 'No certificate found for this transaction hash'
           : 'Certificate not found',
       },
-      { status: 404 }
+      { status: 404, headers: { 'Cache-Control': 'no-store' } }
     )
   }
 
@@ -186,7 +186,7 @@ export async function GET(
 
   return NextResponse.json(chain, {
     headers: {
-      'Cache-Control': 'public, max-age=60, stale-while-revalidate=30',
+      'Cache-Control': 'public, s-maxage=60, stale-while-revalidate=30',
       'X-Cache': 'MISS',
     },
   })

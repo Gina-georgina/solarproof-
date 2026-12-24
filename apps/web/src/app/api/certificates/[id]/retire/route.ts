@@ -6,6 +6,8 @@ import { fireWebhook } from '@/lib/webhooks'
 import { triggerIRecRetirement } from '@/lib/irec-bridge'
 import { sendRetiredEmail } from '@/lib/email'
 import { emitCertificateEvent } from '@/lib/notifications'
+import { invalidateCertificateCache, invalidateCertificateListCache } from '@/lib/cache'
+import { purgeVerifyCache } from '@/lib/cdn-cache'
 import { requireAuth, isAuthError } from '@/lib/auth'
 import { requireRole } from '@/lib/cooperative-rbac'
 
@@ -99,6 +101,14 @@ export async function POST(
   if (updateErr || !updated) {
     return NextResponse.json({ error: 'Failed to update certificate status' }, { status: 500 })
   }
+
+  // Invalidate Redis caches so neither the public /verify endpoint nor the
+  // cooperative certificate list serves stale retired=false data.
+  await Promise.allSettled([
+    invalidateCertificateCache(updated.id, cert.cert_hash ?? updated.cert_hash),
+    invalidateCertificateListCache(updated.cooperative_id),
+    purgeVerifyCache(updated.id, cert.cert_hash ?? updated.cert_hash),
+  ])
 
   void emitCertificateEvent(updated.cooperative_id, updated.id, 'retired', {
     retired_by: updated.retired_by ?? wallet_address,

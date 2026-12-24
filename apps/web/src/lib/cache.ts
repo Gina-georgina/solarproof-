@@ -115,6 +115,92 @@ export async function invalidateCert(...ids: string[]): Promise<void> {
   await Promise.all(ids.map((id) => redisDel(certCacheKey(id))))
 }
 
+// ── Certificate list caching ─────────────────────────────────────────────────
+
+const CERT_LIST_TTL = 30 // seconds
+
+/**
+ * Build the Redis key for a certificate list cache entry.
+ * Keyed by cooperative id plus the normalised query params so different
+ * filters/pagination never collide.
+ *
+ * @param cooperativeId - Cooperative UUID.
+ * @param params - Query params (e.g. `page`, `limit`, `status`).
+ * @returns Redis key string in the form `cert:list:<cooperativeId>:<params>`.
+ */
+export function certListCacheKey(
+  cooperativeId: string,
+  params: Record<string, string | number | boolean | undefined | null> = {},
+) {
+  const normalised = Object.keys(params)
+    .filter((k) => params[k] !== undefined && params[k] !== null && params[k] !== '')
+    .sort()
+    .map((k) => `${k}=${String(params[k])}`)
+    .join('&')
+  return `cert:list:${cooperativeId}:${normalised}`
+}
+
+/**
+ * Retrieve a cached certificate list from Redis.
+ * Falls back to `null` (cache miss) when Redis is unavailable.
+ *
+ * @param cooperativeId - Cooperative UUID.
+ * @param params - Query params used to build the cache key.
+ * @returns The cached list payload, or `null` on a cache miss.
+ */
+export async function getCachedCertList<T>(
+  cooperativeId: string,
+  params: Record<string, string | number | boolean | undefined | null> = {},
+): Promise<T | null> {
+  if (!UPSTASH_REDIS_REST_URL) return null
+  try {
+    return await redisGet<T>(certListCacheKey(cooperativeId, params))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Store a certificate list in Redis with a 30-second TTL.
+ * No-op when Redis is unavailable.
+ *
+ * @param cooperativeId - Cooperative UUID.
+ * @param params - Query params used to build the cache key.
+ * @param value - Serialisable list payload to cache.
+ */
+export async function setCachedCertList(
+  cooperativeId: string,
+  params: Record<string, string | number | boolean | undefined | null>,
+  value: unknown,
+): Promise<void> {
+  if (!UPSTASH_REDIS_REST_URL) return
+  try {
+    await redisSet(certListCacheKey(cooperativeId, params), value, CERT_LIST_TTL)
+  } catch {
+    // The database remains authoritative when Redis is unavailable.
+  }
+}
+
+/**
+ * Invalidate all cached certificate list entries for a cooperative.
+ * Called after a certificate mint or retirement so the next read repopulates
+ * from Supabase.
+ *
+ * @param cooperativeId - Cooperative UUID whose list cache should be cleared.
+ */
+export async function invalidateCertList(cooperativeId: string): Promise<void> {
+  if (!UPSTASH_REDIS_REST_URL) return
+  try {
+    const pattern = `cert:list:${cooperativeId}:*`
+    const json = await redisFetch(`/keys/${encodeURIComponent(pattern)}`)
+    const keys = (json.result as string[] | null) ?? []
+    if (keys.length === 0) return
+    await Promise.all(keys.map((key) => redisDel(key)))
+  } catch {
+    // A short TTL bounds stale list state if invalidation is unavailable.
+  }
+}
+
 // ── Token revocation ─────────────────────────────────────────────────────────
 
 const REVOCATION_TTL = 30 // seconds

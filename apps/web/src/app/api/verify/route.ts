@@ -60,6 +60,7 @@ export async function GET(req: NextRequest) {
           headers: {
             ...correlationHeaders,
             'Retry-After': String(Math.ceil(rate.resetMs / 1000)),
+            'Cache-Control': 'no-store',
           },
         },
       )
@@ -75,7 +76,7 @@ export async function GET(req: NextRequest) {
       logger.warn('verify bot verification failed', { ip })
       return NextResponse.json(
         { error: 'Bot verification failed' },
-        { status: 403, headers: correlationHeaders },
+        { status: 403, headers: { ...correlationHeaders, 'Cache-Control': 'no-store' } },
       )
     }
   }
@@ -168,7 +169,7 @@ export async function GET(req: NextRequest) {
     logger.warn('verify invalid query', { errors: parsed.error.flatten() })
     return NextResponse.json(
       { error: parsed.error.flatten() },
-      { status: 400, headers: correlationHeaders },
+      { status: 400, headers: { ...correlationHeaders, 'Cache-Control': 'no-store' } },
     )
   }
   const { id } = parsed.data
@@ -199,7 +200,7 @@ export async function GET(req: NextRequest) {
     logger.info('verify certificate not found', { id })
     return NextResponse.json(
       { error: 'Certificate not found', message: `No certificate found for "${id}".` },
-      { status: 404, headers: correlationHeaders },
+      { status: 404, headers: { ...correlationHeaders, 'Cache-Control': 'no-store' } },
     )
   }
 
