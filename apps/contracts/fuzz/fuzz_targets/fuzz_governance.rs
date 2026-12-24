@@ -70,7 +70,8 @@ fuzz_target!(|data: &[u8]| {
     assert!(
         matches!(
             finalized.status,
-            ProposalStatus::Passed | ProposalStatus::Rejected | ProposalStatus::Expired
+            ProposalStatus::Passed | ProposalStatus::Rejected
+                | ProposalStatus::Expired | ProposalStatus::Cancelled
         ),
         "finalize must produce a terminal status"
     );

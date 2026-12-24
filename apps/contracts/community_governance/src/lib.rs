@@ -89,6 +89,22 @@ pub enum ContractError {
     /// proposal from being finalized mid-vote.  Error code `2` is permanently
     /// reserved for this variant — never renumber it.
     VotingPeriodActive = 2,
+    /// `cancel()` was called by an address other than the original proposer.
+    ///
+    /// Only the address stored in `Proposal.proposer` may cancel a proposal
+    /// (issue #830).  Error code `3` is permanently reserved for this variant.
+    NotProposer = 3,
+    /// `cancel()` was called after the proposal's voting window had already
+    /// closed (`ledger.timestamp() >= proposal.ends_at`).
+    ///
+    /// A proposal may only be cancelled while it is still `Active` and its
+    /// voting deadline has not passed (issue #830).  Error code `4` is
+    /// permanently reserved for this variant.
+    CancelWindowClosed = 4,
+    /// A lifecycle transition was attempted on a proposal that is not in the
+    /// required source status (e.g. cancelling an already-finalized or already
+    /// cancelled proposal).  Error code `5` is permanently reserved.
+    ProposalNotActive = 5,
 }
 
 // ---------------------------------------------------------------------------
@@ -107,6 +123,8 @@ pub enum ProposalStatus {
     Rejected,
     /// Voting closed; no votes cast.
     Expired,
+    /// Withdrawn by the original proposer before the voting deadline (issue #830).
+    Cancelled,
     /// Passed proposal has been executed after the timelock.
     Executed,
 }
@@ -630,6 +648,65 @@ impl CommunityGovernance {
             .set(&DataKey::Proposals, &proposals);
         env.events()
             .publish((symbol_short!("final"),), (proposal_id, p.status));
+        Ok(())
+    }
+
+    /// Cancel an `Active` proposal before its voting deadline (issue #830).
+    ///
+    /// Lets the original proposer withdraw a proposal — e.g. after spotting a
+    /// mistake in its title/description — without waiting for the voting period
+    /// to run out.  Cancellation is final: a cancelled proposal can no longer
+    /// receive votes, be finalized, or be executed.
+    ///
+    /// # Arguments
+    /// * `proposer`    — address attempting the cancellation (must authorise).
+    /// * `proposal_id` — ID of the proposal to cancel.
+    ///
+    /// # Authorization
+    /// Requires `proposer` authorisation, and `proposer` must equal the address
+    /// that originally submitted the proposal.
+    ///
+    /// # Errors
+    /// * `ContractError::NotProposer` if the caller is not the original proposer.
+    /// * `ContractError::ProposalNotActive` if the proposal has already been
+    ///   finalized, cancelled or executed.
+    /// * `ContractError::CancelWindowClosed` if `ledger.timestamp()` has already
+    ///   reached `proposal.ends_at` — once voting has closed, the regular
+    ///   finalize path decides the outcome instead.
+    ///
+    /// # Panics
+    /// * `"proposal not found"` if `proposal_id` does not exist.
+    ///
+    /// # Events
+    /// Emits `ProposalCancelled` — topic `symbol_short!("cancel")`, data
+    /// `(proposal_id, proposer)`.
+    pub fn cancel(env: Env, proposer: Address, proposal_id: u32) -> Result<(), ContractError> {
+        proposer.require_auth();
+
+        let mut proposals: Map<u32, Proposal> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Proposals)
+            .expect("not initialized");
+        let mut p = proposals.get(proposal_id).expect("proposal not found");
+
+        if p.proposer != proposer {
+            return Err(ContractError::NotProposer);
+        }
+        if p.status != ProposalStatus::Active {
+            return Err(ContractError::ProposalNotActive);
+        }
+        if env.ledger().timestamp() >= p.ends_at {
+            return Err(ContractError::CancelWindowClosed);
+        }
+
+        p.status = ProposalStatus::Cancelled;
+        proposals.set(proposal_id, p);
+        env.storage()
+            .instance()
+            .set(&DataKey::Proposals, &proposals);
+        env.events()
+            .publish((symbol_short!("cancel"),), (proposal_id, proposer));
         Ok(())
     }
 
@@ -1545,6 +1622,188 @@ mod tests {
         env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         client.finalize(&id); // second call must panic
+    }
+
+    // ── proposal cancellation tests (issue #830) ──────────────────────────────
+
+    /// Valid cancellation: the original proposer cancels an Active proposal
+    /// before its voting deadline; status becomes Cancelled and the
+    /// ProposalCancelled event is emitted.
+    #[test]
+    fn test_cancel_by_proposer_sets_cancelled_and_emits_event() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "Wrong title"),
+            &String::from_str(&env, "Submitted by mistake"),
+        );
+
+        client.cancel(&proposer, &id);
+
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Cancelled
+        );
+
+        let events = env.events().all();
+        let cancel_event = events.iter().find(|(_, topics, _)| {
+            topics == &soroban_sdk::vec![&env, soroban_sdk::IntoVal::<Env, soroban_sdk::Val>::into_val(&symbol_short!("cancel"), &env)]
+        });
+        let (_, _, data) = cancel_event.expect("ProposalCancelled event not emitted");
+        let (cancelled_id, canceller): (u32, Address) =
+            soroban_sdk::FromVal::from_val(&env, &data);
+        assert_eq!(cancelled_id, id);
+        assert_eq!(canceller, proposer);
+    }
+
+    /// Invalid cancellation: an address other than the original proposer
+    /// receives ContractError::NotProposer and the proposal stays Active.
+    #[test]
+    fn test_cancel_by_non_proposer_returns_not_proposer() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        let rogue = Address::generate(&env);
+
+        assert_eq!(
+            client.try_cancel(&rogue, &id).unwrap_err().unwrap(),
+            ContractError::NotProposer,
+            "only the original proposer may cancel a proposal"
+        );
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Active
+        );
+    }
+
+    /// Invalid cancellation: once the voting deadline (`ends_at`) has passed the
+    /// cancel window is closed and ContractError::CancelWindowClosed is
+    /// returned — finalize() decides the outcome instead.
+    #[test]
+    fn test_cancel_after_voting_deadline_returns_cancel_window_closed() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        let ends_at = client.get_proposal(&id).unwrap().ends_at;
+        env.ledger().with_mut(|l| {
+            l.sequence_number += 101;
+            l.timestamp = ends_at;
+        });
+
+        assert_eq!(
+            client.try_cancel(&proposer, &id).unwrap_err().unwrap(),
+            ContractError::CancelWindowClosed,
+            "cancel() must be rejected once ends_at has been reached"
+        );
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Active
+        );
+    }
+
+    /// Invalid cancellation: a proposal that has already been finalized is no
+    /// longer Active, so cancelling it returns ProposalNotActive.
+    #[test]
+    fn test_cancel_after_finalize_returns_proposal_not_active() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
+        client.finalize(&id); // Expired (no votes)
+
+        assert_eq!(
+            client.try_cancel(&proposer, &id).unwrap_err().unwrap(),
+            ContractError::ProposalNotActive,
+            "finalized proposals cannot be cancelled"
+        );
+    }
+
+    /// Double cancellation is rejected: the proposal is no longer Active.
+    #[test]
+    fn test_cancel_twice_returns_proposal_not_active() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        client.cancel(&proposer, &id);
+
+        assert_eq!(
+            client.try_cancel(&proposer, &id).unwrap_err().unwrap(),
+            ContractError::ProposalNotActive,
+            "a cancelled proposal cannot be cancelled again"
+        );
+    }
+
+    /// A cancelled proposal is terminal: voting, finalizing and executing on it
+    /// are all rejected.
+    #[test]
+    #[should_panic(expected = "proposal not active")]
+    fn test_cancelled_proposal_rejects_vote() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        client.cancel(&proposer, &id);
+        client.vote(&Address::generate(&env), &id, &true);
+    }
+
+    #[test]
+    #[should_panic(expected = "already finalized")]
+    fn test_cancelled_proposal_rejects_finalize() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        client.cancel(&proposer, &id);
+        env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
+        client.finalize(&id);
+    }
+
+    #[test]
+    #[should_panic(expected = "proposal not passed")]
+    fn test_cancelled_proposal_rejects_execute() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        client.cancel(&proposer, &id);
+        client.execute(&id);
+    }
+
+    /// Cancelling a non-existent proposal panics with "proposal not found".
+    #[test]
+    #[should_panic(expected = "proposal not found")]
+    fn test_cancel_nonexistent_proposal_panics() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        client.cancel(&proposer, &99_u32);
     }
 
     /// proposal_count increments correctly across multiple proposals.

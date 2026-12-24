@@ -31,6 +31,7 @@ For best practices on configuring these parameters, see the [Governance Paramete
 | `Passed` | Yes votes met quorum after period ended |
 | `Rejected` | Yes votes did not meet quorum |
 | `Expired` | No votes were cast before period ended |
+| `Cancelled` | Withdrawn by the original proposer before the voting deadline |
 
 ---
 
@@ -153,6 +154,27 @@ Emits event: `("final", (proposal_id, status))`
 
 ---
 
+### `cancel(env, proposer, proposal_id)`
+
+Cancels an `Active` proposal before its voting deadline (issue #830). Requires
+`proposer` auth, and `proposer` must be the address that originally submitted
+the proposal.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `proposer` | `Address` | Original proposer performing the cancellation |
+| `proposal_id` | `u32` | Proposal to cancel |
+
+Sets status to `Cancelled`. Cancellation is terminal: the proposal can no
+longer be voted on, finalized, or executed.  
+Returns `ContractError::NotProposer` when the caller is not the original
+proposer, `ContractError::ProposalNotActive` when the proposal has already been
+finalized or cancelled, and `ContractError::CancelWindowClosed` once
+`ledger.timestamp() >= ends_at`.  
+Emits event: `("cancel", (proposal_id, proposer))`
+
+---
+
 ### `get_proposal(env, proposal_id) → Option<Proposal>`
 
 Returns the full `Proposal` struct, or `None` if the ID doesn't exist.
@@ -195,6 +217,17 @@ stellar contract invoke --id <CONTRACT_ID> -- active_proposals
 | `"already finalized"` | `finalize` called on a non-`Active` proposal |
 | `"voting still open"` | `finalize` called before `end_ledger` has passed |
 | `"cap must be >= 1"` | `set_vote_weight_cap` called with a cap below `1` |
+| `"proposal not found"` | `cancel` called with an unknown `proposal_id` |
+
+Typed errors (`ContractError`, returned as `u32` codes instead of panics):
+
+| Code | Variant | Cause |
+|---|---|---|
+| `1` | `AlreadyVoted` | `vote` cast twice by the same address |
+| `2` | `VotingPeriodActive` | `finalize` called before `ends_at` |
+| `3` | `NotProposer` | `cancel` called by an address other than the original proposer |
+| `4` | `CancelWindowClosed` | `cancel` called after `ends_at` had already passed |
+| `5` | `ProposalNotActive` | `cancel` called on a non-`Active` proposal |
 
 ---
 
@@ -205,6 +238,7 @@ Governance events are emitted into the Soroban ledger and can be consumed by off
 | `"propose"` | `proposal_id: u32` | `propose` |
 | `"vote"` | `(proposal_id: u32, voter: Address, approve: bool)` | `vote` |
 | `"final"` | `(proposal_id: u32, status: ProposalStatus)` | `finalize` |
+| `"cancel"` | `(proposal_id: u32, proposer: Address)` | `cancel` |
 | `"upg_prop"` | `(new_wasm_hash: BytesN<32>, unlock_ledger: u32)` | `propose_upgrade` |
 | `"upg_cncl"` | `()` | `cancel_upgrade` |
 | `"upg_exec"` | `new_wasm_hash: BytesN<32>` | `execute_upgrade` |

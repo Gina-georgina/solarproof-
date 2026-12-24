@@ -223,7 +223,7 @@ Cooperative governance contract for proposal creation, voting, and proposal fina
 
 ### Public types
 
-- `ProposalStatus`: `Active`, `Passed`, `Rejected`, `Expired`
+- `ProposalStatus`: `Active`, `Passed`, `Rejected`, `Expired`, `Cancelled`
 - `VoteChoice`: `For`, `Against`, `Abstain`
 
 ### Public functions
@@ -258,6 +258,16 @@ Cooperative governance contract for proposal creation, voting, and proposal fina
   - Logic: evaluates quorum on total votes and sets final status
   - Emits: `final` event `(proposal_id, status)`
 
+- `cancel(proposer: Address, proposal_id: u32)`
+  - `proposer`: original proposer performing the cancellation
+  - `proposal_id`: target proposal
+  - Returns: `()`
+  - Authorization: requires `proposer` signature; must equal the stored proposer
+  - Errors: `NotProposer` (3), `ProposalNotActive` (5), `CancelWindowClosed` (4)
+  - Logic: sets status to `Cancelled` while the proposal is `Active` and
+    `ledger.timestamp() < ends_at`; cancellation is terminal
+  - Emits: `cancelled` event `(proposal_id, proposer)`
+
 - `get_proposal(proposal_id: u32) -> Option<Proposal>`
   - Returns stored proposal or `None`
 
@@ -276,6 +286,9 @@ Cooperative governance contract for proposal creation, voting, and proposal fina
 - `final`: published on successful `finalize`
   - Topics: `(Symbol("final"),)`
   - Data: `(proposal_id: u32, status: ProposalStatus)`
+- `cancelled`: published on successful `cancel`
+  - Topics: `(Symbol("cancel"),)`
+  - Data: `(proposal_id: u32, proposer: Address)`
 - `admin_rotated`: published on successful `rotate_admin`
   - Topics: `(Symbol("admin_rotated"),)`
   - Data: `(old_admin: Address, new_admin: Address)`
