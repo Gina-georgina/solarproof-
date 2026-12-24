@@ -10,6 +10,15 @@
 //! | `admin` | Set at initialisation; can rotate the `minter` address. |
 //! | `minter` | The only address authorised to call `mint()`. Should be the SolarProof API keypair. |
 //!
+//! ## Storage durability (issue #832)
+//! Per-address **balances** are stored in *permanent* ledger entries
+//! (`env.storage().permanent()`), so a holder's certificate balance can never
+//! expire — token balances must outlive any TTL/rent-extension window.
+//! Allowances and the retired-address flag remain *persistent* entries, which
+//! is acceptable because both are revocable operator state rather than
+//! holder-owned value; the daily TTL-extension job keeps them alive.
+//! The decision is recorded in `docs/adr/011-permanent-balance-storage.md`.
+//!
 //! ## Invariants
 //! 1. `total_supply() == total_minted - total_burned` at all times.
 //! 2. No address can hold a negative balance.
@@ -119,8 +128,9 @@ impl EnergyToken {
     /// ```
     #[must_use]
     pub fn balance(env: Env, account: Address) -> i128 {
+        // Permanent storage: balances must never expire (issue #832).
         env.storage()
-            .persistent()
+            .permanent()
             .get(&(symbol_short!("balance"), account))
             .unwrap_or(0)
     }
@@ -323,9 +333,10 @@ impl EnergyToken {
         Self::require_not_paused(&env);
 
         let key = (symbol_short!("balance"), to.clone());
-        let bal: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        // Permanent storage: balances must never expire (issue #832).
+        let bal: i128 = env.storage().permanent().get(&key).unwrap_or(0);
         let new_bal = bal.checked_add(amount).ok_or(ContractError::Overflow)?;
-        env.storage().persistent().set(&key, &new_bal);
+        env.storage().permanent().set(&key, &new_bal);
 
         let total: i128 = env
             .storage()
@@ -552,12 +563,13 @@ impl EnergyToken {
             "already retired"
         );
         let key = (symbol_short!("balance"), account.clone());
-        let bal: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        // Permanent storage: balances must never expire (issue #832).
+        let bal: i128 = env.storage().permanent().get(&key).unwrap_or(0);
         assert!(bal >= amount, "insufficient balance");
         assert!(amount > 0, "amount must be positive");
 
         let new_bal = bal.checked_sub(amount).unwrap_or(0);
-        env.storage().persistent().set(&key, &new_bal);
+        env.storage().permanent().set(&key, &new_bal);
 
         if bal == amount {
             env.storage()
@@ -574,11 +586,12 @@ impl EnergyToken {
 
     fn mint_internal(env: &Env, to: &Address, amount: i128) {
         let key = (symbol_short!("balance"), to.clone());
-        let bal: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        // Permanent storage: balances must never expire (issue #832).
+        let bal: i128 = env.storage().permanent().get(&key).unwrap_or(0);
         let new_bal = bal
             .checked_add(amount)
             .unwrap_or_else(|| panic!("overflow: balance"));
-        env.storage().persistent().set(&key, &new_bal);
+        env.storage().permanent().set(&key, &new_bal);
 
         let total: i128 = env
             .storage()
@@ -625,23 +638,25 @@ impl EnergyToken {
         }
         #[allow(clippy::similar_names)] // `fb`/`tb` are from/to balances.
         let fk = (symbol_short!("balance"), from.clone());
-        let fb: i128 = env.storage().persistent().get(&fk).expect("no balance");
+        // Permanent storage for both balance entries (issue #832).
+        let fb: i128 = env.storage().permanent().get(&fk).expect("no balance");
         assert!(fb >= amount, "insufficient balance");
         let tk = (symbol_short!("balance"), to.clone());
-        let tb: i128 = env.storage().persistent().get(&tk).unwrap_or(0);
+        let tb: i128 = env.storage().permanent().get(&tk).unwrap_or(0);
         let new_fb = fb.checked_sub(amount).ok_or(ContractError::Overflow)?;
         let new_tb = tb.checked_add(amount).ok_or(ContractError::Overflow)?;
-        env.storage().persistent().set(&fk, &new_fb);
-        env.storage().persistent().set(&tk, &new_tb);
+        env.storage().permanent().set(&fk, &new_fb);
+        env.storage().permanent().set(&tk, &new_tb);
         Ok(())
     }
 
     fn deduct_balance(env: &Env, from: &Address, amount: i128) -> Result<(), ContractError> {
         let key = (symbol_short!("balance"), from.clone());
-        let bal: i128 = env.storage().persistent().get(&key).expect("no balance");
+        // Permanent storage: balances must never expire (issue #832).
+        let bal: i128 = env.storage().permanent().get(&key).expect("no balance");
         assert!(bal >= amount, "insufficient balance");
         let new_bal = bal.checked_sub(amount).ok_or(ContractError::Overflow)?;
-        env.storage().persistent().set(&key, &new_bal);
+        env.storage().permanent().set(&key, &new_bal);
         Ok(())
     }
 
@@ -1907,6 +1922,71 @@ mod tests {
         client.retire(&holder, &5_000_i128, &String::from_str(&env, "REC compliance"));
         assert_eq!(client.balance(&holder), 0);
         assert_eq!(client.total_supply(), 0);
+    }
+
+    // ── permanent balance storage tests (issue #832) ─────────────────────────
+
+    /// A minted balance lives in *permanent* storage, not persistent storage,
+    /// so it can never be garbage-collected by ledger-entry TTL expiry.
+    #[test]
+    fn test_balance_entry_lives_in_permanent_storage() {
+        use soroban_sdk::testutils::storage::{Permanent, Persistent};
+
+        let (env, client) = setup();
+        let holder = Address::generate(&env);
+        client.mint(&holder, &1_000_000_i128);
+
+        let key = (symbol_short!("balance"), holder.clone());
+        let contract_id = client.address.clone();
+
+        let permanent: Option<i128> = env.as_contract(&contract_id, || {
+            env.storage().permanent().get(&key)
+        });
+        assert_eq!(
+            permanent,
+            Some(1_000_000_i128),
+            "balance entry must be present in permanent storage"
+        );
+
+        let persistent: Option<i128> = env.as_contract(&contract_id, || {
+            env.storage().persistent().get(&key)
+        });
+        assert!(
+            persistent.is_none(),
+            "balance entry must not be written to (expirable) persistent storage"
+        );
+    }
+
+    /// Integration-style TTL survival check: the balance remains readable after
+    /// the ledger advances far beyond the persistent-entry extension window
+    /// (30 days ≈ 518 400 ledgers at 5 s close time, plus margin).
+    #[test]
+    fn test_balance_survives_ttl_window() {
+        use soroban_sdk::testutils::Ledger;
+
+        let (env, client) = setup();
+        let holder = Address::generate(&env);
+        client.mint(&holder, &12_500_000_i128); // 1.25 kWh
+
+        // Advance well past the 30-day extension target used by the
+        // ttl-extend cron (EXTEND_TO_LEDGERS ≈ 518 400 ledgers).
+        env.ledger()
+            .with_mut(|l| l.sequence_number += 600_000);
+        env.ledger()
+            .with_mut(|l| l.timestamp += 3_000_000);
+
+        assert_eq!(
+            client.balance(&holder),
+            12_500_000_i128,
+            "permanent balance must survive the TTL extension window without any cron bump"
+        );
+        assert_eq!(client.total_supply(), 12_500_000_i128);
+
+        // Transfers still work against the survived entry.
+        let recipient = Address::generate(&env);
+        client.transfer(&holder, &recipient, &2_500_000_i128);
+        assert_eq!(client.balance(&holder), 10_000_000_i128);
+        assert_eq!(client.balance(&recipient), 2_500_000_i128);
     }
 }
 

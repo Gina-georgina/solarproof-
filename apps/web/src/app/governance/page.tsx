@@ -17,7 +17,7 @@ type PageSize = typeof PAGE_SIZES[number]
 // ── Types ──────────────────────────────────────────────────────────────────────
 
 type VoteChoice = 'for' | 'against' | 'abstain'
-type ProposalStatus = 'active' | 'passed' | 'rejected' | 'pending' | 'expired'
+type ProposalStatus = 'active' | 'passed' | 'rejected' | 'pending' | 'expired' | 'cancelled'
 
 interface Tally { for: number; against: number; abstain: number }
 
@@ -111,6 +111,7 @@ const STATUS_BADGE: Record<ProposalStatus, string> = {
   rejected: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300',
   pending: 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400',
   expired: 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400',
+  cancelled: 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400',
 }
 
 // ── Sub-components ─────────────────────────────────────────────────────────────

@@ -1,7 +1,7 @@
 //! Storage cost estimation tests for `energy_token` (issue #564).
 //!
 //! These tests exercise each contract method and print a summary of which
-//! Soroban storage tiers (instance / persistent / temporary) are read and
+//! Soroban storage tiers (instance / persistent / permanent / temporary) are read and
 //! written, along with the expected number of ledger-entry operations.
 //!
 //! They serve as living documentation — if a future refactor changes the
@@ -55,43 +55,43 @@ mod storage_cost_tests {
     // ── mint ─────────────────────────────────────────────────────────────────
 
     /// `mint` (first call for an address):
-    ///   reads  — Minter(instance), balance(persistent) [miss → 0], TotalMinted(instance)
-    ///   writes — balance(persistent) [new entry], TotalMinted(instance)
+    ///   reads  — Minter(instance), balance(permanent) [miss → 0], TotalMinted(instance)
+    ///   writes — balance(permanent) [new entry], TotalMinted(instance)
     ///
     /// `mint` (subsequent call to same address):
-    ///   reads  — Minter(instance), balance(persistent), TotalMinted(instance)
-    ///   writes — balance(persistent) [update], TotalMinted(instance)
+    ///   reads  — Minter(instance), balance(permanent), TotalMinted(instance)
+    ///   writes — balance(permanent) [update], TotalMinted(instance)
     ///
-    /// Ledger entry ops: 1 instance read/write + 1 persistent write (new) or rw (existing).
+    /// Ledger entry ops: 1 instance read/write + 1 permanent write (new) or rw (existing).
     #[test]
     fn estimate_mint_storage_ops() {
         let (env, client, _admin, _minter) = setup();
         let user = Address::generate(&env);
 
-        // First mint — creates new persistent balance entry
+        // First mint — creates permanent balance entry
         client.mint(&user, &1_000_i128);
         assert_eq!(client.balance(&user), 1_000_i128);
         assert_eq!(client.total_supply(), 1_000_i128);
 
-        // Second mint to same address — updates existing persistent entry
+        // Second mint to same address — updates existing permanent entry
         client.mint(&user, &500_i128);
         assert_eq!(client.balance(&user), 1_500_i128);
         assert_eq!(client.total_supply(), 1_500_i128);
 
         println!(
             "[storage_cost] mint: \
-            1st call → 1 instance rw + 1 persistent write; \
-            subsequent → 1 instance rw + 1 persistent rw"
+            1st call → 1 instance rw + 1 permanent write; \
+            subsequent → 1 instance rw + 1 permanent rw"
         );
     }
 
     // ── burn ─────────────────────────────────────────────────────────────────
 
     /// `burn`:
-    ///   reads  — balance(persistent), TotalBurned(instance)
-    ///   writes — balance(persistent), TotalBurned(instance)
+    ///   reads  — balance(permanent), TotalBurned(instance)
+    ///   writes — balance(permanent), TotalBurned(instance)
     ///
-    /// Ledger entry ops: 1 instance rw + 1 persistent rw.
+    /// Ledger entry ops: 1 instance rw + 1 permanent rw.
     #[test]
     fn estimate_burn_storage_ops() {
         let (env, client, _admin, _minter) = setup();
@@ -103,17 +103,17 @@ mod storage_cost_tests {
         assert_eq!(client.total_supply(), 3_000_i128);
 
         println!(
-            "[storage_cost] burn: 1 instance rw (TotalBurned) + 1 persistent rw (balance)"
+            "[storage_cost] burn: 1 instance rw (TotalBurned) + 1 permanent rw (balance)"
         );
     }
 
     // ── transfer ─────────────────────────────────────────────────────────────
 
     /// `transfer`:
-    ///   reads  — balance(from, persistent), balance(to, persistent)
-    ///   writes — balance(from, persistent), balance(to, persistent)
+    ///   reads  — balance(permanent), balance(to, permanent)
+    ///   writes — balance(permanent), balance(to, permanent)
     ///
-    /// Ledger entry ops: 2 persistent rw (from + to balances).
+    /// Ledger entry ops: 2 permanent rw (from + to balances).
     /// Note: no instance storage is touched.
     #[test]
     fn estimate_transfer_storage_ops() {
@@ -127,7 +127,7 @@ mod storage_cost_tests {
         assert_eq!(client.balance(&to), 1_000_i128);
 
         println!(
-            "[storage_cost] transfer: 2 persistent rw (from-balance + to-balance)"
+            "[storage_cost] transfer: 2 permanent rw (from-balance + to-balance)"
         );
     }
 
@@ -143,7 +143,7 @@ mod storage_cost_tests {
         assert_eq!(client.balance(&user), 1_000_i128); // unchanged
 
         println!(
-            "[storage_cost] transfer (self): early return — 0 persistent writes \
+            "[storage_cost] transfer (self): early return — 0 permanent writes \
             (only Paused/Retired instance reads)"
         );
     }
@@ -154,8 +154,8 @@ mod storage_cost_tests {
     ///   writes — Allowance(from, spender, persistent)
     ///
     /// `transfer_from`:
-    ///   reads  — Allowance(persistent), balance(from, persistent), balance(to, persistent)
-    ///   writes — Allowance(persistent), balance(from, persistent), balance(to, persistent)
+    ///   reads  — Allowance(persistent), balance(permanent), balance(to, permanent)
+    ///   writes — Allowance(persistent), balance(permanent), balance(to, permanent)
     ///
     /// Combined ledger entry ops: 1 persistent write (approve) + 3-4 persistent ops (transfer_from).
     #[test]
@@ -185,10 +185,10 @@ mod storage_cost_tests {
     // ── burn_from ─────────────────────────────────────────────────────────────
 
     /// `burn_from`:
-    ///   reads  — Allowance(persistent), balance(from, persistent), TotalBurned(instance)
-    ///   writes — Allowance(persistent), balance(from, persistent), TotalBurned(instance)
+    ///   reads  — Allowance(persistent), balance(permanent), TotalBurned(instance)
+    ///   writes — Allowance(persistent), balance(permanent), TotalBurned(instance)
     ///
-    /// Ledger entry ops: 2 persistent rw + 1 instance rw.
+    /// Ledger entry ops: 1 persistent rw (Allowance) + 2 permanent rw (balances).
     #[test]
     fn estimate_burn_from_storage_ops() {
         let (env, client, _admin, _minter) = setup();
@@ -235,7 +235,7 @@ mod storage_cost_tests {
     ///   reads — TotalMinted(instance), TotalBurned(instance)
     ///
     /// `balance`:
-    ///   reads — balance(persistent)
+    ///   reads — balance(permanent)
     ///
     /// Both are read-only; no writes.
     #[test]
@@ -246,21 +246,21 @@ mod storage_cost_tests {
         client.burn(&user, &200_i128);
 
         let _ = client.total_supply(); // 2 instance reads
-        let _ = client.balance(&user); // 1 persistent read
+        let _ = client.balance(&user); // 1 permanent read
 
         println!(
             "[storage_cost] total_supply: 2 instance reads (no writes); \
-            balance: 1 persistent read (no writes)"
+            balance: 1 permanent read (no writes)"
         );
     }
 
     // ── retire ────────────────────────────────────────────────────────────────
 
     /// `retire`:
-    ///   reads  — Retired(persistent), balance(persistent), TotalBurned(instance)
-    ///   writes — balance(persistent), Retired(persistent) [if full balance retired], TotalBurned(instance)
+    ///   reads  — Retired(persistent), balance(permanent), TotalBurned(instance)
+    ///   writes — balance(permanent), Retired(persistent) [if full balance retired], TotalBurned(instance)
     ///
-    /// Ledger entry ops: 2-3 persistent ops + 1 instance rw.
+    /// Ledger entry ops: 1 persistent rw (Retired) + 1 permanent rw (balance) + 1 instance rw.
     #[test]
     fn estimate_retire_storage_ops() {
         let (env, client, _admin, _minter) = setup();
@@ -274,7 +274,7 @@ mod storage_cost_tests {
 
         println!(
             "[storage_cost] retire (full balance): \
-            3 persistent ops (Retired read, balance rw, Retired write) \
+            3 ops (Retired read + write persistent, balance rw permanent) \
             + 1 instance rw (TotalBurned)"
         );
     }
@@ -290,7 +290,7 @@ mod storage_cost_tests {
             ╔══════════════════════════════════════════════════════════════════╗\n\
             ║         Storage Cost Summary — energy_token (issue #564)        ║\n\
             ╠══════════════════╦══════════════╦═════════════════════════════════╣\n\
-            ║ Method           ║ Instance ops ║ Persistent ops                  ║\n\
+            ║ Method           ║ Instance ops ║ Persistent/Permanent ops        ║\n\
             ╠══════════════════╬══════════════╬═════════════════════════════════╣\n\
             ║ initialize       ║ 5 writes     ║ —                               ║\n\
             ║ mint (new addr)  ║ 1 rw         ║ 1 write (new balance entry)     ║\n\
@@ -310,7 +310,7 @@ mod storage_cost_tests {
             \n\
             Legend: rw = read then write; r = read only; w = write only\n\
             Instance ops share ONE ledger entry (the contract instance blob).\n\
-            Each persistent op is a SEPARATE ledger entry."
+            Each persistent or permanent op is a SEPARATE ledger entry."
         );
     }
 }
