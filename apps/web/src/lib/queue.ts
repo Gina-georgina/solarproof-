@@ -117,6 +117,84 @@ export async function enqueue(
 }
 
 /**
+ * Re-enqueue a failed job by its Supabase `jobs` row ID.
+ *
+ * Loads the job row, validates that it is currently `'failed'`, resets its
+ * `attempts` counter to 0 and status to `'pending'`, then re-adds it to the
+ * appropriate BullMQ queue based on its type. Returns the updated job row.
+ *
+ * Throws an `AppError` with category `'NOT_FOUND'` if the job does not exist,
+ * or `'VALIDATION'` if the job is not in the `'failed'` state.
+ */
+export async function retryJob(jobId: string): Promise<{
+  id: string
+  type: JobType
+  status: JobStatus
+  attempts: number
+  payload: Record<string, unknown>
+  error: string | null
+}> {
+  const db = createServiceClient()
+
+  const { data: job, error } = await db
+    .from('jobs')
+    .select('id, type, status, attempts, payload, error')
+    .eq('id', jobId)
+    .maybeSingle()
+
+  if (error) throw new Error(`Failed to load job: ${error.message}`)
+  if (!job) throw new AppError(`Job ${jobId} not found`, 'NOT_FOUND')
+  if (job.status !== 'failed') {
+    throw new AppError(
+      `Job ${jobId} is not in a failed state (current status: ${String(job.status)})`,
+      'VALIDATION'
+    )
+  }
+
+  const payload = (job.payload ?? {}) as Record<string, unknown>
+  const correlationId =
+    typeof payload.correlationId === 'string' ? payload.correlationId : undefined
+  const log = correlationId ? logger.withCorrelationId(correlationId) : logger
+
+  const { data: updated, error: updateError } = await db
+    .from('jobs')
+    .update({ status: 'pending', attempts: 0, error: null })
+    .eq('id', jobId)
+    .select('id, type, status, attempts, payload, error')
+    .single()
+
+  if (updateError || !updated) {
+    throw new Error(`Failed to reset job ${jobId}: ${updateError?.message}`)
+  }
+
+  const type = updated.type as JobType
+
+  // Re-add to the appropriate BullMQ queue. Remove any stale failed entry
+  // first so BullMQ does not deduplicate against the old job ID.
+  if (type === 'anchor_and_mint' || type === 'notification_delivery') {
+    const queue = getQueue()
+    const existing = await queue.getJob(jobId)
+    if (existing) await existing.remove()
+    await queue.add(type, { ...payload, dbJobId: jobId }, { jobId })
+  } else {
+    // Unknown / non-BullMQ job types (e.g. processed by the Edge Function)
+    // only need the DB row reset; nothing to push to Redis.
+    log.warn('job.retry.no_queue', { dbJobId: jobId, type: String(type) })
+  }
+
+  log.info('job.retry.requeued', { dbJobId: jobId, type: String(type) })
+
+  return {
+    id: updated.id,
+    type,
+    status: updated.status as JobStatus,
+    attempts: updated.attempts ?? 0,
+    payload: (updated.payload ?? {}) as Record<string, unknown>,
+    error: updated.error ?? null,
+  }
+}
+
+/**
  * Enqueue an ERC-1888 bridge issuance job for a newly-inserted certificate.
  *
  * This is fire-and-forget: failures here must never block the mint flow, so

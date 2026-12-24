@@ -4,6 +4,13 @@
  * Usage in any Playwright test:
  *   import { checkA11y } from '../e2e/helpers/a11y'
  *   await checkA11y(page)
+ *
+ * Offline banner note (issue #870):
+ *   Playwright runs with the browser mocked as online, so the network-status
+ *   banner (role="alert", aria-live="assertive") must NOT be rendered and must
+ *   not be flagged by axe. Tests should not force `navigator.onLine = false`
+ *   unless they are explicitly exercising the offline state; use
+ *   `assertOfflineBannerAbsent(page)` below to verify the default state.
  */
 
 import { Page } from '@playwright/test'
@@ -24,6 +31,25 @@ export interface CheckA11yOptions {
    * level (used by the dashboard test to assert zero violations).
    */
   allImpacts?: boolean
+  /**
+   * Rule ids that are accepted for this run, mapped to a justification.
+   * These are merged with (and override) ACCEPTED_VIOLATIONS. Pass an empty
+   * object to ignore the global allowlist entirely.
+   */
+  acceptedViolations?: Record<string, string>
+}
+
+/**
+ * Known acceptable axe-core violations, mapped to the justification for
+ * accepting them. Any rule listed here is filtered out before the helper
+ * decides whether to fail the build.
+ *
+ * Keep this list as small as possible and always record *why* a violation is
+ * accepted so reviewers can re-evaluate it later.
+ */
+export const ACCEPTED_VIOLATIONS: Readonly<Record<string, string>> = {
+  // Example entry shape (kept empty until a real, justified exception exists):
+  // 'region': 'Third-party embed renders outside landmark regions; tracked in #000.',
 }
 
 /**
@@ -48,9 +74,16 @@ export async function checkA11y(
 
   const results = await builder.analyze()
 
-  const blocking = options.allImpacts
+  const accepted: Record<string, string> = {
+    ...ACCEPTED_VIOLATIONS,
+    ...(options.acceptedViolations ?? {}),
+  }
+
+  const candidates = options.allImpacts
     ? results.violations
     : results.violations.filter((v) => v.impact === 'critical' || v.impact === 'serious')
+
+  const blocking = candidates.filter((v) => !(v.id in accepted))
 
   if (blocking.length === 0) return
 
@@ -70,6 +103,26 @@ export async function checkA11y(
     .join('\n\n')
 
   throw new Error(
-    `${blocking.length} accessibility violation(s) found:\n\n${report}`
+    `${blocking.length} blocking accessibility violation(s) found ` +
+      `(critical/serious, excluding ${Object.keys(accepted).length} accepted rule(s)):\n\n${report}`
   )
+}
+
+/**
+ * Assert that the offline network-status banner is not rendered.
+ *
+ * Playwright tests run with the browser mocked as online, so the banner
+ * (issue #870) should be absent. Only call this in tests that are not
+ * explicitly simulating an offline state.
+ *
+ * @param page - Playwright Page object.
+ */
+export async function assertOfflineBannerAbsent(page: Page): Promise<void> {
+  const banner = page.locator('[data-testid="network-status-banner"]')
+  const count = await banner.count()
+  if (count > 0) {
+    throw new Error(
+      'Offline network-status banner should not be rendered while the browser is online'
+    )
+  }
 }

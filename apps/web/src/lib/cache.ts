@@ -36,25 +36,41 @@ async function redisFetch(path: string, options: RequestInit = {}) {
 }
 
 async function redisGet<T>(key: string): Promise<T | null> {
-  const json = await redisFetch(`/get/${encodeURIComponent(key)}`)
-  if (json.result == null) return null
-  console.log(`[cache] HIT ${key}`)
-  return JSON.parse(json.result) as T
+  if (!UPSTASH_REDIS_REST_URL) return null
+  try {
+    const json = await redisFetch(`/get/${encodeURIComponent(key)}`)
+    if (json.result == null) return null
+    console.log(`[cache] HIT ${key}`)
+    return JSON.parse(json.result) as T
+  } catch (err) {
+    console.warn(`[cache] GET failed for ${key}, falling back to DB:`, err)
+    return null
+  }
 }
 
 async function redisSet(key: string, value: unknown, ttl: number): Promise<void> {
-  await redisFetch(`/set/${encodeURIComponent(key)}`, {
-    method: 'POST',
-    body: JSON.stringify({ value: JSON.stringify(value), ex: ttl }),
-  })
-  console.log(`[cache] SET ${key} ttl=${ttl}s`)
+  if (!UPSTASH_REDIS_REST_URL) return
+  try {
+    await redisFetch(`/set/${encodeURIComponent(key)}`, {
+      method: 'POST',
+      body: JSON.stringify({ value: JSON.stringify(value), ex: ttl }),
+    })
+    console.log(`[cache] SET ${key} ttl=${ttl}s`)
+  } catch (err) {
+    console.warn(`[cache] SET failed for ${key}, continuing without cache:`, err)
+  }
 }
 
 async function redisDel(key: string): Promise<void> {
-  await redisFetch(`/del/${encodeURIComponent(key)}`, {
-    method: 'POST',
-  })
-  console.log(`[cache] DEL ${key}`)
+  if (!UPSTASH_REDIS_REST_URL) return
+  try {
+    await redisFetch(`/del/${encodeURIComponent(key)}`, {
+      method: 'POST',
+    })
+    console.log(`[cache] DEL ${key}`)
+  } catch (err) {
+    console.warn(`[cache] DEL failed for ${key}, continuing without cache:`, err)
+  }
 }
 
 /**
@@ -99,6 +115,92 @@ export async function invalidateCert(...ids: string[]): Promise<void> {
   await Promise.all(ids.map((id) => redisDel(certCacheKey(id))))
 }
 
+// ── Certificate list caching ─────────────────────────────────────────────────
+
+const CERT_LIST_TTL = 30 // seconds
+
+/**
+ * Build the Redis key for a certificate list cache entry.
+ * Keyed by cooperative id plus the normalised query params so different
+ * filters/pagination never collide.
+ *
+ * @param cooperativeId - Cooperative UUID.
+ * @param params - Query params (e.g. `page`, `limit`, `status`).
+ * @returns Redis key string in the form `cert:list:<cooperativeId>:<params>`.
+ */
+export function certListCacheKey(
+  cooperativeId: string,
+  params: Record<string, string | number | boolean | undefined | null> = {},
+) {
+  const normalised = Object.keys(params)
+    .filter((k) => params[k] !== undefined && params[k] !== null && params[k] !== '')
+    .sort()
+    .map((k) => `${k}=${String(params[k])}`)
+    .join('&')
+  return `cert:list:${cooperativeId}:${normalised}`
+}
+
+/**
+ * Retrieve a cached certificate list from Redis.
+ * Falls back to `null` (cache miss) when Redis is unavailable.
+ *
+ * @param cooperativeId - Cooperative UUID.
+ * @param params - Query params used to build the cache key.
+ * @returns The cached list payload, or `null` on a cache miss.
+ */
+export async function getCachedCertList<T>(
+  cooperativeId: string,
+  params: Record<string, string | number | boolean | undefined | null> = {},
+): Promise<T | null> {
+  if (!UPSTASH_REDIS_REST_URL) return null
+  try {
+    return await redisGet<T>(certListCacheKey(cooperativeId, params))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Store a certificate list in Redis with a 30-second TTL.
+ * No-op when Redis is unavailable.
+ *
+ * @param cooperativeId - Cooperative UUID.
+ * @param params - Query params used to build the cache key.
+ * @param value - Serialisable list payload to cache.
+ */
+export async function setCachedCertList(
+  cooperativeId: string,
+  params: Record<string, string | number | boolean | undefined | null>,
+  value: unknown,
+): Promise<void> {
+  if (!UPSTASH_REDIS_REST_URL) return
+  try {
+    await redisSet(certListCacheKey(cooperativeId, params), value, CERT_LIST_TTL)
+  } catch {
+    // The database remains authoritative when Redis is unavailable.
+  }
+}
+
+/**
+ * Invalidate all cached certificate list entries for a cooperative.
+ * Called after a certificate mint or retirement so the next read repopulates
+ * from Supabase.
+ *
+ * @param cooperativeId - Cooperative UUID whose list cache should be cleared.
+ */
+export async function invalidateCertList(cooperativeId: string): Promise<void> {
+  if (!UPSTASH_REDIS_REST_URL) return
+  try {
+    const pattern = `cert:list:${cooperativeId}:*`
+    const json = await redisFetch(`/keys/${encodeURIComponent(pattern)}`)
+    const keys = (json.result as string[] | null) ?? []
+    if (keys.length === 0) return
+    await Promise.all(keys.map((key) => redisDel(key)))
+  } catch {
+    // A short TTL bounds stale list state if invalidation is unavailable.
+  }
+}
+
 // ── Token revocation ─────────────────────────────────────────────────────────
 
 const REVOCATION_TTL = 30 // seconds
@@ -122,7 +224,11 @@ export function revocationCacheKey(jti: string) {
  */
 export async function getCachedRevocation(jti: string): Promise<boolean | null> {
   if (!UPSTASH_REDIS_REST_URL) return null
-  return redisGet<boolean>(revocationCacheKey(jti))
+  try {
+    return await redisGet<boolean>(revocationCacheKey(jti))
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -134,7 +240,11 @@ export async function getCachedRevocation(jti: string): Promise<boolean | null> 
  */
 export async function setCachedRevocation(jti: string, revoked: boolean): Promise<void> {
   if (!UPSTASH_REDIS_REST_URL) return
-  await redisSet(revocationCacheKey(jti), revoked, REVOCATION_TTL)
+  try {
+    await redisSet(revocationCacheKey(jti), revoked, REVOCATION_TTL)
+  } catch {
+    // The database remains authoritative when Redis is unavailable.
+  }
 }
 
 const METER_REVOCATION_TTL = 300 // seconds
@@ -195,21 +305,32 @@ export async function checkRateLimit(pubkeyHex: string): Promise<{ allowed: true
     ['EXPIRE', key, String(RATE_LIMIT_WINDOW * 2)],
   ]
 
-  const res = await fetch(redisUrl('/pipeline'), {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${UPSTASH_REDIS_REST_TOKEN}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(pipeline),
-    cache: 'no-store',
-  })
+  try {
+    const res = await fetch(redisUrl('/pipeline'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${UPSTASH_REDIS_REST_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(pipeline),
+      cache: 'no-store',
+    })
 
-  const results = await res.json() as Array<{ result: unknown }>
-  const count = results[2]?.result as number ?? 0
+    if (!res.ok) {
+      console.warn(`[cache] rate limit pipeline failed (status ${res.status}), failing open`)
+      return { allowed: true }
+    }
 
-  if (count > RATE_LIMIT_MAX) {
-    return { allowed: false, retryAfter: RATE_LIMIT_WINDOW }
+    const results = await res.json() as Array<{ result: unknown }>
+    const count = results[2]?.result as number ?? 0
+
+    if (count > RATE_LIMIT_MAX) {
+      return { allowed: false, retryAfter: RATE_LIMIT_WINDOW }
+    }
+    return { allowed: true }
+  } catch (err) {
+    // Fail open: never block all traffic because the rate-limit store is down.
+    console.warn('[cache] rate limit check failed, failing open:', err)
+    return { allowed: true }
   }
-  return { allowed: true }
 }

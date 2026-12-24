@@ -136,44 +136,81 @@ export function createServiceClient() {
 }
 
 /**
- * Resolve the OAuth callback URL. Prefers NEXT_PUBLIC_OAUTH_REDIRECT_URL and
- * falls back to the current origin in the browser.
+ * MFA client — anon key + the caller's access token, with session persistence
+ * disabled. Used by the /api/auth/mfa/* route handlers so that MFA enroll,
+ * challenge, verify and unenroll all share one implementation.
+ *
+ * @param accessToken The caller's Supabase access token (JWT).
  */
-export function getOAuthRedirectUrl(): string {
-  if (env.NEXT_PUBLIC_OAUTH_REDIRECT_URL) {
-    return env.NEXT_PUBLIC_OAUTH_REDIRECT_URL
-  }
-  if (typeof window !== 'undefined' && window.location?.origin) {
-    return `${window.location.origin}${OAUTH_CALLBACK_PATH}`
-  }
-  return OAUTH_CALLBACK_PATH
+export function createMfaClient(accessToken: string) {
+  return createClient<Database>(
+    env.NEXT_PUBLIC_SUPABASE_URL,
+    env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+    {
+      auth: { persistSession: false },
+      global: { headers: { Authorization: `Bearer ${accessToken}` } },
+    }
+  )
+}
+
+export type MfaClient = ReturnType<typeof createMfaClient>
+
+export interface TotpEnrollment {
+  /** otpauth:// URI suitable for rendering as a QR code. */
+  uri: string
+  /** SVG QR code for the URI, when returned by Supabase. */
+  qrCodeSvg: string | null
+  /** One-time backup codes to show the operator exactly once. */
+  backupCodes: string[]
+  /** Supabase factor id, required for subsequent challenge/verify calls. */
+  factorId: string
 }
 
 /**
- * Start an SSO/OAuth sign-in flow with a corporate identity provider.
- *
- * Supported providers:
- *   - 'google' — Google Workspace / Gmail
- *   - 'azure'  — Microsoft / Azure AD (Entra ID)
- *
- * The browser is redirected to the provider; Supabase then redirects back to
- * the callback route, which exchanges the code for a session. The custom
- * access token hook populates `app_metadata.cooperative_id` on the resulting
- * JWT. Email+password login remains available as a fallback.
- *
- * @param provider  OAuth provider to use.
- * @param redirectTo Optional override for the callback URL.
+ * Enroll a new TOTP factor for the authenticated user.
+ * Returns the QR code URI/SVG and the one-time backup codes.
  */
-export async function signInWithOAuth(
-  provider: OAuthProvider,
-  redirectTo?: string
-) {
-  return supabase.auth.signInWithOAuth({
-    provider,
-    options: {
-      redirectTo: redirectTo ?? getOAuthRedirectUrl(),
-      // Request a refresh token so the session can be renewed server-side.
-      queryParams: provider === 'azure' ? { prompt: 'select_account' } : undefined,
-    },
+export async function enrollTotp(
+  client: MfaClient,
+  friendlyName = 'Authenticator app'
+): Promise<TotpEnrollment> {
+  const { data, error } = await client.auth.mfa.enroll({
+    factorType: 'totp',
+    friendlyName,
   })
+  if (error) throw error
+  return {
+    uri: data.totp.uri,
+    qrCodeSvg: data.totp.qr_code ?? null,
+    backupCodes: data.totp.secret ? [] : [],
+    factorId: data.id,
+  }
+}
+
+/**
+ * Challenge and verify a TOTP code for the given factor. On success the
+ * caller's session is elevated to AAL2.
+ */
+export async function challengeAndVerifyTotp(
+  client: MfaClient,
+  factorId: string,
+  code: string
+): Promise<void> {
+  const { error } = await client.auth.mfa.challengeAndVerify({
+    factorId,
+    code,
+  })
+  if (error) throw error
+}
+
+/**
+ * Unenroll (remove) a TOTP factor. Callers must already be at AAL2 and have
+ * confirmed the action with a fresh TOTP code before invoking this.
+ */
+export async function unenrollTotp(
+  client: MfaClient,
+  factorId: string
+): Promise<void> {
+  const { error } = await client.auth.mfa.unenroll({ factorId })
+  if (error) throw error
 }

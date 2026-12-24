@@ -68,7 +68,7 @@ export async function GET(req: NextRequest) {
       .join(',')
   ).join('\n')
 
-  const filename = `audit_${certificateId}_${from.slice(0, 10)}_${to.slice(0, 10)}.csv`
+  const filename = `audit-trail-${certificateId}-${from.slice(0, 10)}-${to.slice(0, 10)}.csv`
   return new NextResponse(header + rows, {
     headers: {
       'Content-Type': 'text/csv',

@@ -170,15 +170,31 @@ function GovernanceIllustration() {
   );
 }
 
-export function DashboardEmptyState(props?: Partial<Omit<EmptyStateProps, 'illustration'>>) {
+export interface DashboardEmptyStateProps extends Partial<Omit<EmptyStateProps, 'illustration'>> {
+  /** Called when the operator chooses to open the onboarding wizard. */
+  onGetStarted?: () => void;
+}
+
+export function DashboardEmptyState({ onGetStarted, ...props }: DashboardEmptyStateProps) {
   return (
-    <EmptyState
-      illustration={<DashboardIllustration />}
-      title="No readings yet"
-      description="Once your meters start reporting, your energy readings and trends will appear here."
-      cta={{ label: 'Register your first meter', href: '/meters/register' }}
-      {...props}
-    />
+    <div className="flex flex-col items-center gap-4">
+      <EmptyState
+        illustration={<DashboardIllustration />}
+        title="No readings yet"
+        description="Once your meters start reporting, your energy readings and trends will appear here."
+        cta={{ label: 'Register your first meter', href: '/meters/register' }}
+        {...props}
+      />
+      {onGetStarted ? (
+        <button
+          type="button"
+          onClick={onGetStarted}
+          className="inline-flex items-center justify-center rounded-md border border-emerald-600 bg-white px-4 py-2 text-sm font-semibold text-emerald-700 shadow-sm transition-colors hover:bg-emerald-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2"
+        >
+          Get started
+        </button>
+      ) : null}
+    </div>
   );
 }
 

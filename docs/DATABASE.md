@@ -146,6 +146,123 @@ Legend: ✅ allowed · ❌ denied · `own` = rows belonging to the caller's coop
 
 ---
 
+## RLS Policy Inventory
+
+This inventory lists every table with Row Level Security enabled, the exact policy names defined in the migrations, the roles each policy applies to, and the `USING` / `WITH CHECK` expressions. Helper predicates referenced below are defined in `20240101000003_rls.sql` and `20260531000003_rls_policies.sql`:
+
+| Helper | Definition |
+|---|---|
+| `current_cooperative_id()` | `(auth.jwt() -> 'app_metadata' ->> 'cooperative_id')::uuid` |
+| `is_admin()` | `coalesce((auth.jwt() -> 'app_metadata' ->> 'role') = 'admin', false)` |
+| `is_member()` | `auth.role() = 'authenticated' and current_cooperative_id() is not null` |
+
+All policies are `PERMISSIVE` and scoped `TO authenticated` unless noted. `anon` is never granted a policy on any table, so every `anon` query returns zero rows (or is rejected outright when the table has no `anon` grant).
+
+### `cooperatives`
+
+| Policy | Command | Roles | USING | WITH CHECK |
+|---|---|---|---|---|
+| `cooperatives_select_own` | SELECT | authenticated | `id = current_cooperative_id()` | — |
+| `cooperatives_admin_all` | ALL | authenticated | `is_admin()` | `is_admin()` |
+
+### `meters`
+
+| Policy | Command | Roles | USING | WITH CHECK |
+|---|---|---|---|---|
+| `meters_select_own` | SELECT | authenticated | `cooperative_id = current_cooperative_id()` | — |
+| `meters_admin_all` | ALL | authenticated | `is_admin()` | `is_admin()` |
+
+### `readings`
+
+| Policy | Command | Roles | USING | WITH CHECK |
+|---|---|---|---|---|
+| `readings_select_own` | SELECT | authenticated | `exists (select 1 from meters m where m.id = readings.meter_id and m.cooperative_id = current_cooperative_id())` | — |
+| `readings_admin_all` | ALL | authenticated | `is_admin()` | `is_admin()` |
+
+**Confirmation (issue #904):** the `readings_select_own` policy scopes every SELECT to rows whose `meter_id` resolves to a `meters` row owned by the caller's cooperative (`meter_id → meters.cooperative_id = current_cooperative_id()`). There is no policy for `anon`, so an unauthenticated request using the anon key receives **zero rows** from `readings`, including rows belonging to other cooperatives. This is covered by the regression test in `supabase/tests/readings_rls.test.sql` (run with `supabase db test`).
+
+### `certificates`
+
+| Policy | Command | Roles | USING | WITH CHECK |
+|---|---|---|---|---|
+| `certificates_select_own` | SELECT | authenticated | `cooperative_id = current_cooperative_id()` | — |
+| `certificates_admin_all` | ALL | authenticated | `is_admin()` | `is_admin()` |
+
+### `marketplace_listings`
+
+| Policy | Command | Roles | USING | WITH CHECK |
+|---|---|---|---|---|
+| `marketplace_listings_select_active_or_own` | SELECT | authenticated | `status = 'active' or cooperative_id = current_cooperative_id()` | — |
+| `marketplace_listings_insert_own` | INSERT | authenticated | — | `cooperative_id = current_cooperative_id()` |
+| `marketplace_listings_update_own` | UPDATE | authenticated | `cooperative_id = current_cooperative_id()` | `cooperative_id = current_cooperative_id()` |
+| `marketplace_listings_delete_own` | DELETE | authenticated | `cooperative_id = current_cooperative_id()` | — |
+| `marketplace_listings_admin_all` | ALL | authenticated | `is_admin()` | `is_admin()` |
+
+### `audit_log`
+
+| Policy | Command | Roles | USING | WITH CHECK |
+|---|---|---|---|---|
+| `audit_log_admin_select` | SELECT | authenticated | `is_admin()` | — |
+| `audit_log_admin_insert` | INSERT | authenticated | — | `is_admin()` |
+
+No UPDATE or DELETE policy exists; the table is append-only and those commands are revoked from all non-service roles.
+
+### `audit_logs`
+
+| Policy | Command | Roles | USING | WITH CHECK |
+|---|---|---|---|---|
+| `audit_logs_admin_select` | SELECT | authenticated | `is_admin()` | — |
+| `audit_logs_admin_insert` | INSERT | authenticated | — | `is_admin()` |
+
+Append-only: UPDATE/DELETE are revoked; service role writes bypass RLS.
+
+### `operator_sessions`
+
+| Policy | Command | Roles | USING | WITH CHECK |
+|---|---|---|---|---|
+| `operator_sessions_deny_all` | ALL | authenticated, anon | `false` | `false` |
+
+Service role only; refresh token rotation is managed server-side.
+
+### `webhook_endpoints`
+
+| Policy | Command | Roles | USING | WITH CHECK |
+|---|---|---|---|---|
+| `webhook_endpoints_own_all` | ALL | authenticated | `cooperative_id = current_cooperative_id()` | `cooperative_id = current_cooperative_id()` |
+| `webhook_endpoints_admin_all` | ALL | authenticated | `is_admin()` | `is_admin()` |
+
+### `webhook_logs`
+
+| Policy | Command | Roles | USING | WITH CHECK |
+|---|---|---|---|---|
+| `webhook_logs_select_own` | SELECT | authenticated | `exists (select 1 from webhook_endpoints e where e.id = webhook_logs.endpoint_id and e.cooperative_id = current_cooperative_id())` | — |
+| `webhook_logs_admin_all` | ALL | authenticated | `is_admin()` | `is_admin()` |
+
+### `notification_preferences`
+
+| Policy | Command | Roles | USING | WITH CHECK |
+|---|---|---|---|---|
+| `notification_preferences_own_all` | ALL | authenticated | `exists (select 1 from cooperative_members cm where cm.cooperative_id = notification_preferences.cooperative_id and cm.user_id = auth.uid())` | same expression |
+
+### `notifications`
+
+| Policy | Command | Roles | USING | WITH CHECK |
+|---|---|---|---|---|
+| `notifications_own_all` | ALL | authenticated | `exists (select 1 from cooperative_members cm where cm.cooperative_id = notifications.cooperative_id and cm.user_id = auth.uid())` | same expression |
+
+### `notification_deliveries`
+
+| Policy | Command | Roles | USING | WITH CHECK |
+|---|---|---|---|---|
+| `notification_deliveries_own_all` | ALL | authenticated | `exists (select 1 from notifications n join cooperative_members cm on cm.cooperative_id = n.cooperative_id where n.id = notification_deliveries.notification_id and cm.user_id = auth.uid())` | same expression |
+
+### `idempotency_keys`, `jobs`, `retention_policy`, `revoked_tokens`
+
+These operational tables have RLS enabled with **no policies for `authenticated` or `anon`** (deny-by-default). Only the service role key can read or write them.
+=======
+
+---
+
 ## Migration Reference
 
 | Migration file | Purpose |
@@ -169,54 +286,74 @@ Legend: ✅ allowed · ❌ denied · `own` = rows belonging to the caller's coop
 | `20260601000009_multi_meter_support.sql` | Multi-meter per cooperative support |
 | `20260601000009_operator_suspended.sql` | Operator suspension flag |
 | `20260601000009_revoked_tokens.sql` | Revoked token tracking |
+| `20260601000010_pg_stat_statements.sql` | Enables `pg_stat_statements` for query performance monitoring |
 
 ---
 
-## Migration Drift Detection
+## Query Performance Monitoring
 
-Schema drift between the migration files in `supabase/migrations/` and the live Supabase database can go undetected until a production deploy breaks. To catch this early, `scripts/check-migration-drift.sh` is wired into CI via the `migration-drift.yml` workflow.
+Slow queries are invisible without `pg_stat_statements`. This section documents how the extension is enabled, how the slow query panel is configured, and how alerts and reviews are handled.
 
-### What the check compares
+### 1. Enable `pg_stat_statements`
 
-The script compares two sources of truth:
+The extension is enabled by migration `20260601000010_pg_stat_statements.sql`:
 
-1. **`supabase/migrations/`** — the migration SQL files checked into the repository.
-2. **`migration_registry`** — the table in the live Supabase database that records which migrations have been applied (filename, checksum, applied timestamp).
-
-It reports drift in three categories:
-
-| Drift type | Meaning |
-|---|---|
-| **Missing** | A migration file exists in `supabase/migrations/` but has no corresponding row in `migration_registry` (never applied to the live database). |
-| **Extra** | A row exists in `migration_registry` with no matching file in `supabase/migrations/` (applied out-of-band or the file was deleted/renamed). |
-| **Mismatched** | The file and the registry row exist, but the recorded checksum differs from the current file contents (the migration was edited after being applied). |
-
-### CI triggers
-
-The `migration-drift.yml` workflow runs the check:
-
-- **Nightly** — on a scheduled cron run, so drift introduced by manual database changes is caught within 24 hours.
-- **On pull requests** that touch `supabase/migrations/**`, `scripts/check-migration-drift.sh`, or the workflow file itself, so drift is caught before merge.
-
-The job requires the `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` secrets to be configured in the repository; it exits non-zero (failing the job) on any drift.
-
-### Reading the failure output
-
-When drift is detected the script prints a summary grouped by category, for example:
-
-```
-Migration drift detected:
-  MISSING:    20260602000000_add_tariff_table.sql (in repo, not in migration_registry)
-  EXTRA:      20260501000000_legacy_cleanup.sql (in migration_registry, no file in supabase/migrations/)
-  MISMATCHED: 20260601000009_revoked_tokens.sql (checksum differs from migration_registry)
+```sql
+create extension if not exists pg_stat_statements;
 ```
 
-Each line names the migration file and the reason it drifted. The job fails with a descriptive error message listing every drifted migration, so all issues can be fixed in one pass.
+In the Supabase Dashboard, confirm it is active under **Database → Extensions → `pg_stat_statements`** (or **Project Settings → Database → Extensions**). The extension must also be listed in `shared_preload_libraries`; on Supabase hosted projects this is configured automatically when the extension is enabled from the Dashboard. If the setting is missing, add it under **Project Settings → Database → Connection pooling / Postgres config** and restart the database.
 
-### Remediation
+Verify with:
 
-- **Missing migration** — the file has not been applied to the live database. Apply it through the normal deployment/migration pipeline (or `supabase db push`), then re-run the check. If the file is stale and should never be applied, remove it from `supabase/migrations/` in a PR.
-- **Extra migration** — a migration was applied to the database without a corresponding file in the repo. Either restore/add the missing migration file (matching what was applied) or, if it was applied by mistake, roll it back and remove the `migration_registry` row via a reviewed change.
-- **Mismatched migration** — an already-applied migration file was edited. Migrations are immutable once applied; revert the edit and put the change in a **new** migration file instead. If the live database already reflects the edited version, add a follow-up migration that reconciles the schema and update the registry checksum through the standard migration flow.
+```sql
+select extname, extversion from pg_extension where extname = 'pg_stat_statements';
+```
 
-> **Never** hand-edit `migration_registry` rows to silence the check without a corresponding schema change — that hides real drift and defeats the purpose of the check.
+### 2. Supabase Dashboard slow query panel
+
+Configure the panel under **Reports → Query Performance** (also reachable via **Database → Query Performance**):
+
+- **Time range:** last 24 hours by default; use 7 days for weekly reviews.
+- **Sort by:** `mean_exec_time` (descending) to surface the slowest queries.
+- **Filter:** exclude internal `pg_catalog` / `information_schema` queries.
+- **Threshold:** highlight queries with `mean_exec_time > 100 ms`.
+
+The same data is available directly via SQL:
+
+```sql
+select
+  queryid,
+  calls,
+  round(mean_exec_time::numeric, 2) as mean_ms,
+  round(percentile_cont(0.95) within group (order by total_exec_time / calls)::numeric, 2) as p95_ms,
+  round(total_exec_time::numeric, 2) as total_ms,
+  left(query, 120) as query_snippet
+from pg_stat_statements
+where query not ilike '%pg_stat_statements%'
+order by mean_exec_time desc
+limit 20;
+```
+
+### 3. Alerting: p95 > 100 ms
+
+An alert fires a **Sentry** event and a **Slack** notification whenever any query's p95 execution time exceeds **100 ms**.
+
+- **Source:** scheduled check (every 5 minutes) querying `pg_stat_statements` for queries with `p95_ms > 100` and `calls >= 10` (to ignore one-off statements).
+- **Sentry:** reported as a warning-level event tagged `component:database`, `check:slow_query_p95`, with the query fingerprint and p95 value in the extra payload.
+- **Slack:** posted to the `#alerts-db` channel with the query snippet, p95, call count, and a link to the Sentry event.
+- **Deduplication:** alerts are keyed by `queryid` and suppressed for 1 hour after firing to avoid noise.
+
+The alert rule is defined alongside the other monitoring configuration and must not be disabled without sign-off from the on-call lead.
+
+### 4. Weekly review of the top-5 slowest queries
+
+After the first week of monitoring (and weekly thereafter):
+
+1. Export the top-5 queries by `mean_exec_time` from the Dashboard panel (or the SQL above).
+2. For each query, run `explain (analyze, buffers)` against representative data.
+3. Identify missing or unused indexes; add indexes via a new migration (never ad-hoc in production).
+4. Re-check the query after the migration and record the before/after p95 in the PR description.
+5. Update this document and the Migration Reference table if a new index migration is added.
+
+Any query that remains above 100 ms p95 after indexing should be reviewed for query rewriting, pagination, or caching.

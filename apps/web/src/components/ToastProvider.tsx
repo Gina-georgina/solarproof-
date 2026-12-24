@@ -7,10 +7,16 @@ import { createClient } from '@/lib/supabase/client'
 
 export type ToastVariant = 'success' | 'error' | 'warning' | 'info'
 
+export interface ToastAction {
+  label: string
+  onClick: () => void
+}
+
 export interface ToastPayload {
   title: string
   description: string
   variant: ToastVariant
+  action?: ToastAction
 }
 
 interface ToastMessage extends ToastPayload {
@@ -43,6 +49,12 @@ export function ToastProvider({ children, cooperativeId }: ToastProviderProps) {
   const pushToast = useCallback((toast: ToastPayload) => {
     setToasts((current) => [...current, { ...toast, id: crypto.randomUUID() }])
   }, [])
+
+  // Stable reference for callbacks registered outside React (e.g. offline queue replay).
+  const pushToastRef = useRef(pushToast)
+  useEffect(() => {
+    pushToastRef.current = pushToast
+  }, [pushToast])
 
   const dismissToast = useCallback((id: string) => {
     setToasts((current) => current.filter((toast) => toast.id !== id))
@@ -125,6 +137,18 @@ export function ToastProvider({ children, cooperativeId }: ToastProviderProps) {
                   <div className="min-w-0 flex-1">
                     <p className="font-semibold">{toast.title}</p>
                     <p className="mt-1 text-sm text-current/80">{toast.description}</p>
+                    {toast.action ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          toast.action?.onClick()
+                          dismissToast(toast.id)
+                        }}
+                        className="mt-2 inline-flex items-center rounded-full border border-current/30 px-3 py-1 text-sm font-medium text-current transition hover:bg-current/10"
+                      >
+                        {toast.action.label}
+                      </button>
+                    ) : null}
                   </div>
                   <button
                     type="button"
