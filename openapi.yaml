@@ -86,6 +86,14 @@ info:
     - `Retry-After` — Seconds to wait before retrying (present on `429` responses).
 
     When a limit is exceeded, the response body is `{ "error": "Too Many Requests" }`.
+
+    ## Real-time certificate status (WebSocket)
+
+    In addition to the REST endpoints, certificate status changes are pushed to
+    subscribed clients over a WebSocket connection at `/api/ws/certificates`.
+    The connection, event types, payload schema, and reconnect replay behaviour
+    are described by the AsyncAPI extension in the `x-asyncapi` section of this
+    document (and summarised on the `/api/ws/certificates` path entry below).
   license:
     name: Apache 2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -127,6 +135,8 @@ tags:
     description: Cooperative-level reporting and summaries
   - name: health
     description: Service health check
+  - name: realtime
+    description: Real-time WebSocket streams (readings and certificate status)
 
 paths:
   # ---------------------------------------------------------------------------
@@ -1971,6 +1981,37 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /api/ws/certificates:
+    get:
+      operationId: streamCertificateStatus
+      tags: [realtime]
+      summary: Real-time certificate status stream (WebSocket upgrade)
+      description: |
+        Upgrades the connection to a WebSocket that pushes certificate status
+        change events (`issued`, `verified`, `failed`, `retired`) to subscribed
+        clients. On reconnect, the last 10 events are replayed to the client.
+
+        When no long-lived WebSocket server is configured in the deployment,
+        the route responds with `501 Not Implemented` and a clear error message.
+      security: []
+      responses:
+        '101':
+          description: Switching protocols — WebSocket connection established
+        '426':
+          description: Upgrade required — request did not include WebSocket upgrade headers
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '501':
+          description: WebSocket server not configured in this environment
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: WebSocket server not configured
+
   /api/docs:
     get:
       operationId: getOpenApiSpec
@@ -2967,3 +3008,65 @@ components:
                   type: array
                   items:
                     type: string
+
+    # ── Real-time ─────────────────────────────────────────────────────────────
+    CertificateStatusEvent:
+      type: object
+      description: |
+        Payload pushed over `/api/ws/certificates` when a certificate status
+        changes. Replayed (last 10) to clients on reconnect.
+      required: [id, event_type, certificate_id, message, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        event_type:
+          type: string
+          enum: [issued, verified, failed, retired]
+        certificate_id:
+          type: string
+          format: uuid
+        message:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+x-asyncapi: 3.0.0
+info:
+  title: SolarProof Real-time API
+  version: 1.0.0
+  description: |
+    AsyncAPI extension describing the WebSocket streams exposed by SolarProof.
+channels:
+  /api/ws/certificates:
+    description: |
+      Certificate status change stream. Clients receive `issued`, `verified`,
+      `failed`, and `retired` events. The server keeps a bounded ring buffer of
+      the last 10 events and replays them to a client on reconnect.
+    subscribe:
+      operationId: onCertificateStatusEvent
+      message:
+        name: CertificateStatusEvent
+        payload:
+          $ref: '#/components/schemas/CertificateStatusEvent'
+components:
+  schemas:
+    CertificateStatusEvent:
+      type: object
+      required: [id, event_type, certificate_id, message, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        event_type:
+          type: string
+          enum: [issued, verified, failed, retired]
+        certificate_id:
+          type: string
+          format: uuid
+        message:
+          type: string
+        created_at:
+          type: string
+          format: date-time
