@@ -63,6 +63,7 @@ Creates a new proposal. Requires `proposer` auth.
 | `description` | `String` | Full description |
 
 Returns: new proposal ID (`u32`)  
+Panics if the requested duration in days exceeds `max_proposal_days` set in `initialize`.  
 Emits event: `("propose", proposal_id)`
 
 **Example:**
@@ -217,6 +218,25 @@ Returns the full `Proposal` struct, or `None` if the ID doesn't exist.
 ### `proposal_count(env) → u32`
 
 Returns the total number of proposals created.
+
+---
+
+### `get_voter_count(env, proposal_id) → u32`
+
+Returns the number of unique voters that have participated in a proposal, counted as the set bits in the proposal's voter bitmap.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `proposal_id` | `u32` | Target proposal |
+
+- **Read-only:** no state is mutated.
+- **Bounded:** the bitmap scan is capped by the `MAX_BITMAP_WORDS` constant, so gas cost is bounded regardless of the number of voters.
+
+**Example:**
+```bash
+stellar contract invoke --id <CONTRACT_ID> -- get_voter_count \
+  --proposal_id 1
+```
 
 ---
 
