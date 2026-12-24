@@ -18,6 +18,7 @@ use soroban_sdk::{testutils::Address as _, Address, Env};
 
 mod energy_token_props;
 mod governance_weight_props;
+mod audit_registry_bucket_props;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -40,7 +41,7 @@ fn setup_governance() -> (Env, CommunityGovernanceClient<'static>) {
     let id = env.register(CommunityGovernance, ());
     let client = CommunityGovernanceClient::new(&env, &id);
     let admin = Address::generate(&env);
-    client.initialize(&admin, &100_u32, &100_u32);
+    client.initialize(&admin, &100_u32, &100_u32, &0_u64);
     (env, client)
 }
 
@@ -175,6 +176,112 @@ proptest! {
             final_p.yes_votes + final_p.no_votes,
             yes_votes + no_votes,
             "total vote count must equal number of votes cast"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P5: audit_registry bucket indexing invariants (issue #842)
+// ---------------------------------------------------------------------------
+
+/// Number of buckets used by the audit_registry bucket-based storage.
+pub const AUDIT_BUCKET_COUNT: u32 = 1024;
+
+/// Number of distinct reading hashes exercised by the bucket invariant test.
+pub const AUDIT_BUCKET_SAMPLE_SIZE: usize = 10_000;
+
+/// Deterministic bucket index for a reading hash.
+///
+/// Mirrors the contract's `hash % BUCKET_COUNT` bucketing so the property test
+/// can validate the algorithm without depending on contract internals.
+pub fn audit_bucket_index(reading_hash: u64) -> u32 {
+    (reading_hash % AUDIT_BUCKET_COUNT as u64) as u32
+}
+
+/// Distribution statistics collected while bucketing a set of reading hashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BucketStats {
+    pub total: usize,
+    pub used_buckets: usize,
+    pub max_bucket_load: usize,
+    pub min_bucket_load: usize,
+    pub empty_buckets: usize,
+}
+
+/// Bucket `reading_hashes` and verify the bucket indexing invariants.
+///
+/// Returns the collected distribution statistics. Panics (via `assert!`) if any
+/// hash maps outside `0..AUDIT_BUCKET_COUNT` or if two readings in the same
+/// bucket collide on the same key.
+pub fn check_audit_bucket_invariants(reading_hashes: &[u64]) -> BucketStats {
+    use std::collections::{HashMap, HashSet};
+
+    let mut buckets: HashMap<u32, HashSet<u64>> = HashMap::new();
+
+    for &hash in reading_hashes {
+        let bucket = audit_bucket_index(hash);
+        assert!(
+            bucket < AUDIT_BUCKET_COUNT,
+            "bucket index {bucket} out of range 0..{AUDIT_BUCKET_COUNT}"
+        );
+        let entries = buckets.entry(bucket).or_default();
+        assert!(
+            entries.insert(hash),
+            "duplicate reading hash {hash} collided in bucket {bucket}"
+        );
+    }
+
+    let used_buckets = buckets.len();
+    let max_bucket_load = buckets.values().map(|s| s.len()).max().unwrap_or(0);
+    let min_bucket_load = buckets.values().map(|s| s.len()).min().unwrap_or(0);
+    let empty_buckets = AUDIT_BUCKET_COUNT as usize - used_buckets;
+
+    BucketStats {
+        total: reading_hashes.len(),
+        used_buckets,
+        max_bucket_load,
+        min_bucket_load,
+        empty_buckets,
+    }
+}
+
+proptest! {
+    /// 10 000 distinct reading hashes must all map to valid bucket indices,
+    /// with no two readings in the same bucket colliding on the same key.
+    #[test]
+    fn prop_audit_registry_bucket_indexing(
+        seed in any::<u64>(),
+        stride in 1_u64..=u64::MAX,
+    ) {
+        // Generate 10 000 distinct reading hashes deterministically from the
+        // proptest inputs (odd stride guarantees distinct values mod 2^64).
+        let stride = stride | 1;
+        let mut reading_hashes = Vec::with_capacity(AUDIT_BUCKET_SAMPLE_SIZE);
+        let mut seen = std::collections::HashSet::with_capacity(AUDIT_BUCKET_SAMPLE_SIZE);
+        let mut candidate = seed;
+        while reading_hashes.len() < AUDIT_BUCKET_SAMPLE_SIZE {
+            if seen.insert(candidate) {
+                reading_hashes.push(candidate);
+            }
+            candidate = candidate.wrapping_add(stride);
+        }
+
+        prop_assert_eq!(reading_hashes.len(), AUDIT_BUCKET_SAMPLE_SIZE);
+
+        let stats = check_audit_bucket_invariants(&reading_hashes);
+
+        prop_assert_eq!(stats.total, AUDIT_BUCKET_SAMPLE_SIZE);
+        prop_assert!(stats.used_buckets <= AUDIT_BUCKET_COUNT as usize);
+        prop_assert!(stats.max_bucket_load >= 1);
+
+        // Log bucket distribution statistics for performance analysis.
+        println!(
+            "[audit_registry buckets] total={} used={} empty={} max_load={} min_load={}",
+            stats.total,
+            stats.used_buckets,
+            stats.empty_buckets,
+            stats.max_bucket_load,
+            stats.min_bucket_load,
         );
     }
 }

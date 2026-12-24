@@ -111,9 +111,95 @@ export async function enqueue(
 
   // Push to Redis queue; use the Supabase UUID as the BullMQ job name
   // so we can correlate them.
-  await getQueue().add(type, { ...payload, dbJobId }, { jobId: dbJobId })
+  try {
+    await getQueue().add(type, { ...payload, dbJobId }, { jobId: dbJobId })
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    logger.error('job.enqueue.redis_unavailable', { dbJobId, type, error: message })
+    throw new Error(
+      `Failed to enqueue job ${dbJobId} in Redis queue (${QUEUE_NAME}): ${message}`
+    )
+  }
 
   return dbJobId
+}
+
+/**
+ * Re-enqueue a failed job by its Supabase `jobs` row ID.
+ *
+ * Loads the job row, validates that it is currently `'failed'`, resets its
+ * `attempts` counter to 0 and status to `'pending'`, then re-adds it to the
+ * appropriate BullMQ queue based on its type. Returns the updated job row.
+ *
+ * Throws an `AppError` with category `'NOT_FOUND'` if the job does not exist,
+ * or `'VALIDATION'` if the job is not in the `'failed'` state.
+ */
+export async function retryJob(jobId: string): Promise<{
+  id: string
+  type: JobType
+  status: JobStatus
+  attempts: number
+  payload: Record<string, unknown>
+  error: string | null
+}> {
+  const db = createServiceClient()
+
+  const { data: job, error } = await db
+    .from('jobs')
+    .select('id, type, status, attempts, payload, error')
+    .eq('id', jobId)
+    .maybeSingle()
+
+  if (error) throw new Error(`Failed to load job: ${error.message}`)
+  if (!job) throw new AppError(`Job ${jobId} not found`, 'NOT_FOUND')
+  if (job.status !== 'failed') {
+    throw new AppError(
+      `Job ${jobId} is not in a failed state (current status: ${String(job.status)})`,
+      'VALIDATION'
+    )
+  }
+
+  const payload = (job.payload ?? {}) as Record<string, unknown>
+  const correlationId =
+    typeof payload.correlationId === 'string' ? payload.correlationId : undefined
+  const log = correlationId ? logger.withCorrelationId(correlationId) : logger
+
+  const { data: updated, error: updateError } = await db
+    .from('jobs')
+    .update({ status: 'pending', attempts: 0, error: null })
+    .eq('id', jobId)
+    .select('id, type, status, attempts, payload, error')
+    .single()
+
+  if (updateError || !updated) {
+    throw new Error(`Failed to reset job ${jobId}: ${updateError?.message}`)
+  }
+
+  const type = updated.type as JobType
+
+  // Re-add to the appropriate BullMQ queue. Remove any stale failed entry
+  // first so BullMQ does not deduplicate against the old job ID.
+  if (type === 'anchor_and_mint' || type === 'notification_delivery') {
+    const queue = getQueue()
+    const existing = await queue.getJob(jobId)
+    if (existing) await existing.remove()
+    await queue.add(type, { ...payload, dbJobId: jobId }, { jobId })
+  } else {
+    // Unknown / non-BullMQ job types (e.g. processed by the Edge Function)
+    // only need the DB row reset; nothing to push to Redis.
+    log.warn('job.retry.no_queue', { dbJobId: jobId, type: String(type) })
+  }
+
+  log.info('job.retry.requeued', { dbJobId: jobId, type: String(type) })
+
+  return {
+    id: updated.id,
+    type,
+    status: updated.status as JobStatus,
+    attempts: updated.attempts ?? 0,
+    payload: (updated.payload ?? {}) as Record<string, unknown>,
+    error: updated.error ?? null,
+  }
 }
 
 /**
@@ -159,6 +245,13 @@ export async function scheduleMonthlyRetirementReport(): Promise<void> {
       jobId: 'retirement-report-monthly',
     }
   )
+}
+
+/** Test-only helper: drop cached queue instances so mocks are re-applied. */
+export function __resetQueuesForTests(): void {
+  _queue = null
+  _reportQueue = null
+  _bridgeQueue = null
 }
 
 // ── Worker (runs in the same Node process for simplicity) ────────────────────
@@ -209,7 +302,7 @@ export function startWorker(): Worker {
 
 // ── Job handler ──────────────────────────────────────────────────────────────
 
-async function processJob(job: Job): Promise<void> {
+export async function processJob(job: Job): Promise<void> {
   const db = createServiceClient()
   const { dbJobId, ...payload } = job.data as Record<string, unknown> & { dbJobId: string }
 
@@ -234,7 +327,7 @@ async function processJob(job: Job): Promise<void> {
 
 // ── Job routing ──────────────────────────────────────────────────────────────
 
-async function runJob(type: JobType, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+export async function runJob(type: JobType, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
   switch (type) {
     case 'anchor_and_mint':
       // Handled by the Supabase Edge Function (pg_cron every 30 s), which
@@ -257,10 +350,41 @@ interface NotificationDeliveryPayload {
   deliveryId: string
 }
 
-async function runNotificationDelivery(payload: NotificationDeliveryPayload): Promise<Record<string, unknown>> {
+export async function runNotificationDelivery(payload: NotificationDeliveryPayload): Promise<Record<string, unknown>> {
   const { processDelivery } = await import('@/lib/notifications')
   const result = await processDelivery(payload.deliveryId)
   return { delivery_id: payload.deliveryId, status: result.status }
+}
+
+// ── ERC-1888 bridge issuance handler ─────────────────────────────────────────
+
+async function processErc1888IssuanceJob(job: Job): Promise<void> {
+  const { certificateId } = job.data as { certificateId: string }
+  const db = createServiceClient()
+  try {
+    const { issueCertificate } = await import('@/lib/erc1888')
+    await issueCertificate(certificateId)
+    await db
+      .from('certificates')
+      .update({ erc1888_issuance_status: 'issued' })
+      .eq('id', certificateId)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    logger.error('job.erc1888.failed', { certificate_id: certificateId, error: message })
+    await db
+      .from('certificates')
+      .update({ erc1888_issuance_status: 'failed' })
+      .eq('id', certificateId)
+    throw err
+  }
+}
+
+// ── Monthly retirement report handler ────────────────────────────────────────
+
+async function processRetirementReportJob(job: Job): Promise<void> {
+  const { generateMonthlyRetirementReport } = await import('@/lib/reports')
+  await generateMonthlyRetirementReport()
+  logger.info('job.retirement_report.done', { job_id: job.id })
 }
 
 // ── Anchor-and-mint handler ──────────────────────────────────────────────────
@@ -273,7 +397,7 @@ interface AnchorAndMintPayload {
   correlationId?: string
 }
 
-async function runAnchorAndMint(payload: AnchorAndMintPayload): Promise<Record<string, unknown>> {
+export async function runAnchorAndMint(payload: AnchorAndMintPayload): Promise<Record<string, unknown>> {
   const { anchorReading, mintCertificates } = await import('@/lib/stellar')
   const { createServiceClient: svc } = await import('@/lib/supabase')
   const { invalidateCert } = await import('@/lib/cache')
@@ -386,3 +510,5 @@ async function runAnchorAndMint(payload: AnchorAndMintPayload): Promise<Record<s
 
   return { anchor_tx_hash: anchorTxHash, mint_tx_hash: mintTxHash }
 }
+
+export type { AnchorAndMintPayload, NotificationDeliveryPayload }

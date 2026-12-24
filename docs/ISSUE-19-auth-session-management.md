@@ -1,10 +1,12 @@
 # Issue #19: Session Management and TOTP Design Blockers
 
-Status: implementation deferred pending agreement on the authentication design.
+Status: backend MFA work complete (#905). Session management work remains
+deferred pending agreement on the authentication design.
 
 The settings page cannot safely provide the requested session revocation and
 two-factor controls on its own. Those controls must be backed by changes to
-token issuance, refresh, and authentication enforcement.
+token issuance, refresh, and authentication enforcement. The TOTP backend
+flow is now in place, so the settings-page TOTP toggle can be enabled.
 
 ## Current implementation gaps
 
@@ -16,9 +18,10 @@ token issuance, refresh, and authentication enforcement.
 - Logout revokes only the current access-token JTI. There is no operation for
   listing or revoking another session, and no corresponding authorization
   policy for managing a user's sessions.
-- No Supabase MFA enroll, challenge, verify, or unenroll flow is currently
-  wired into the application. A settings toggle without login-time MFA
-  enforcement would not provide two-factor protection.
+- ~~No Supabase MFA enroll, challenge, verify, or unenroll flow is currently
+  wired into the application.~~ Resolved in #905: the MFA enroll, verify, and
+  unenroll endpoints are implemented and login enforces the required assurance
+  level (see "TOTP two-factor authentication" below).
 
 ## Work needed before the UI
 
@@ -28,12 +31,44 @@ token issuance, refresh, and authentication enforcement.
 2. Integrate session creation and rotation with login and refresh. Add
    authenticated endpoints that list only the caller's sessions and revoke a
    selected session, including invalidating its refresh and access tokens.
-3. Define the Supabase TOTP enrollment, challenge, verification, disable, and
+3. ~~Define the Supabase TOTP enrollment, challenge, verification, disable, and
    recovery process. Enforce the required assurance level during login and
-   sensitive operations before exposing an enable/disable control.
+   sensitive operations before exposing an enable/disable control.~~ Complete
+   in #905 (see below).
 4. Once those contracts exist, add the session list, per-session revoke
-   confirmation, and TOTP setup/disable UI with API and component tests.
+   confirmation, and TOTP setup/disable UI with API and component tests. The
+   TOTP setup/disable UI may now be built against the endpoints below; the
+   session list and per-session revoke UI remain blocked on item 1.
 
 This draft intentionally does not add a UI that would imply session revocation
-or MFA protection that the backend does not yet enforce. Please confirm the
-session model and MFA flow before implementing the acceptance criteria.
+that the backend does not yet enforce. Please confirm the session model before
+implementing the remaining acceptance criteria.
+
+## TOTP two-factor authentication (implemented in #905)
+
+The backend now enforces TOTP MFA at login time using Supabase Auth's MFA
+primitives.
+
+### Endpoints
+
+- `POST /api/auth/mfa/enroll` — starts TOTP enrollment for the authenticated
+  user. Returns the TOTP QR code URI (otpauth URI) and the one-time backup
+  codes. The factor is not active until it is verified.
+- `POST /api/auth/mfa/verify` — validates a TOTP code against the pending
+  factor and elevates the session assurance level to `aal2`.
+- `POST /api/auth/mfa/unenroll` — removes the user's TOTP factor. Requires an
+  `aal2` session and a valid TOTP confirmation code in the request body.
+
+### Login-time enforcement
+
+The login endpoint inspects the session assurance level. If the user has MFA
+enabled and the session is still `aal1`, login responds with HTTP `403` and an
+`mfa_required` error code instead of issuing a fully privileged session. The
+client must then complete `POST /api/auth/mfa/verify` to reach `aal2`.
+
+### Settings page
+
+Because enrollment, verification, unenrollment, and login-time enforcement are
+all backed by the API, the settings-page TOTP toggle can now be enabled.
+Session listing and per-session revocation remain deferred until the
+server-managed session model is agreed.

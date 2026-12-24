@@ -96,6 +96,11 @@ export const env = createEnv({
       .regex(/^0x[a-fA-F0-9]{40}$/, 'Must be a valid EVM address')
       .optional(),
     EVM_CHAIN_ID: z.string().optional(),
+    // Stripe billing (optional — billing routes are disabled when unset)
+    STRIPE_SECRET_KEY: z.string().min(1).optional(),
+    STRIPE_WEBHOOK_SECRET: z.string().min(1).optional(),
+    STRIPE_PRICE_MONTHLY: z.string().min(1).optional(),
+    STRIPE_PRICE_ANNUAL: z.string().min(1).optional(),
   },
   client: {
     NEXT_PUBLIC_SUPABASE_URL: z.string().url(),
@@ -105,6 +110,7 @@ export const env = createEnv({
     NEXT_PUBLIC_ENERGY_TOKEN_ID: z.string().min(1),
     NEXT_PUBLIC_AUDIT_REGISTRY_ID: z.string().min(1),
     NEXT_PUBLIC_COMMUNITY_GOVERNANCE_ID: z.string().min(1),
+    NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: z.string().min(1).optional(),
   },
   runtimeEnv: {
     SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
@@ -133,6 +139,11 @@ export const env = createEnv({
     EVM_PRIVATE_KEY: process.env.EVM_PRIVATE_KEY,
     EVM_CERTIFICATE_NFT_ADDRESS: process.env.EVM_CERTIFICATE_NFT_ADDRESS,
     EVM_CHAIN_ID: process.env.EVM_CHAIN_ID,
+    STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY,
+    STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET,
+    STRIPE_PRICE_MONTHLY: process.env.STRIPE_PRICE_MONTHLY,
+    STRIPE_PRICE_ANNUAL: process.env.STRIPE_PRICE_ANNUAL,
+    NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY,
   },
 })
 

@@ -55,6 +55,23 @@ describe('GET /api/certificates', () => {
     expect(res.status).toBe(200)
     const body = await res.json()
     expect(Array.isArray(body.data)).toBe(true)
+    expect(body).toMatchInlineSnapshot(`
+      {
+        "data": [
+          {
+            "id": "cert-1",
+            "issued_at": "2026-01-01T00:00:00Z",
+            "kwh": 10,
+            "meter_id": "meter-1",
+            "mint_tx_hash": "abc",
+            "retired": false,
+            "retired_at": null,
+            "retired_by": null,
+          },
+        ],
+        "next_cursor": null,
+      }
+    `)
   })
 
   it('returns 500 when DB errors', async () => {
@@ -63,6 +80,11 @@ describe('GET /api/certificates', () => {
     expect(res.status).toBe(500)
     const body = await res.json()
     expect(body.error).toBe('db error')
+    expect(body).toMatchInlineSnapshot(`
+      {
+        "error": "db error",
+      }
+    `)
   })
 
   it('respects limit param (max 100)', async () => {

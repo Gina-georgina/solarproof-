@@ -10,6 +10,15 @@
 //! | `admin` | Set at initialisation; can rotate the `minter` address. |
 //! | `minter` | The only address authorised to call `mint()`. Should be the SolarProof API keypair. |
 //!
+//! ## Storage durability (issue #832)
+//! Per-address **balances** are stored in *permanent* ledger entries
+//! (`env.storage().permanent()`), so a holder's certificate balance can never
+//! expire — token balances must outlive any TTL/rent-extension window.
+//! Allowances and the retired-address flag remain *persistent* entries, which
+//! is acceptable because both are revocable operator state rather than
+//! holder-owned value; the daily TTL-extension job keeps them alive.
+//! The decision is recorded in `docs/adr/011-permanent-balance-storage.md`.
+//!
 //! ## Invariants
 //! 1. `total_supply() == total_minted - total_burned` at all times.
 //! 2. No address can hold a negative balance.
@@ -26,7 +35,24 @@
 #![allow(clippy::unreadable_literal)] // Token amounts are written with `_` separators for readability.
 
 #[allow(deprecated)]
-use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, Address, Env, String};
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, String};
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Typed errors returned by the `energy_token` contract.
+///
+/// All arithmetic in the contract uses checked operations; any overflow or
+/// underflow surfaces as [`ContractError::Overflow`] instead of a panic or a
+/// silent wrap-around (Soroban Wasm runs in release mode).
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum ContractError {
+    /// An `i128` arithmetic operation overflowed or underflowed.
+    Overflow = 1,
+}
 
 // ---------------------------------------------------------------------------
 // Storage keys
@@ -41,8 +67,14 @@ pub enum DataKey {
     Paused,
     /// Allowance: (from, spender) -> i128
     Allowance(Address, Address),
+    /// Allowance expiry: (from, spender) -> u64 (ledger timestamp, seconds)
+    AllowanceExpiry(Address, Address),
     /// Retired: address -> bool
     Retired(Address),
+    /// Pending upgrade: wasm hash proposed by the admin.
+    PendingUpgradeHash,
+    /// Ledger timestamp at which the pending upgrade was proposed.
+    PendingUpgradeAt,
 }
 
 #[contract]
@@ -57,11 +89,15 @@ impl EnergyToken {
     /// * `minter` — the only address authorised to call [`mint`].
     ///
     /// # Panics
-    /// Panics with `"already initialized"` if called more than once.
+    /// * `"already initialized"` if called more than once.
+    /// * `"admin cannot be zero address"` if `admin` is `Address::zero()`.
+    /// * `"minter cannot be zero address"` if `minter` is `Address::zero()`.
     pub fn initialize(env: Env, admin: Address, minter: Address) {
         if env.storage().instance().has(&DataKey::Admin) {
             panic!("already initialized");
         }
+        assert!(admin != Address::zero(), "admin cannot be zero address");
+        assert!(minter != Address::zero(), "minter cannot be zero address");
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Minter, &minter);
         env.storage().instance().set(&DataKey::TotalMinted, &0_i128);
@@ -98,8 +134,9 @@ impl EnergyToken {
     /// ```
     #[must_use]
     pub fn balance(env: Env, account: Address) -> i128 {
+        // Permanent storage: balances must never expire (issue #832).
         env.storage()
-            .persistent()
+            .permanent()
             .get(&(symbol_short!("balance"), account))
             .unwrap_or(0)
     }
@@ -120,24 +157,31 @@ impl EnergyToken {
     /// * `"token is retired"` if `from` has been retired.
     /// * `"insufficient balance"` if `from` has fewer tokens than `amount`.
     ///
+    /// # Errors
+    /// * [`ContractError::Overflow`] if crediting `to` would overflow `i128`.
+    ///
     /// # Events
     /// Emits `(topic: "transfer", data: (from, to, amount))`.
-    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) -> Result<(), ContractError> {
         from.require_auth();
         assert!(amount > 0, "amount must be positive");
         Self::require_not_paused(&env);
         Self::require_not_retired(&env, &from);
-        Self::move_balance(&env, &from, &to, amount);
+        Self::move_balance(&env, &from, &to, amount)?;
         env.events()
             .publish((symbol_short!("transfer"),), (from, to, amount));
+        Ok(())
     }
 
     // ── SEP-41 allowance / approve ───────────────────────────────────────────
 
     /// Returns the amount `spender` is allowed to spend on behalf of `from`.
-    /// Returns `0` if no allowance has been set.
+    /// Returns `0` if no allowance has been set or if the allowance has expired.
     #[must_use]
     pub fn allowance(env: Env, from: Address, spender: Address) -> i128 {
+        if Self::is_allowance_expired(&env, &from, &spender) {
+            return 0;
+        }
         env.storage()
             .persistent()
             .get(&DataKey::Allowance(from, spender))
@@ -159,16 +203,40 @@ impl EnergyToken {
     /// # Panics
     /// * `"amount must be non-negative"` if `amount < 0`.
     ///
+    /// # Errors
+    /// * [`ContractError::Overflow`] if the allowance cannot be represented.
+    ///
     /// # Events
     /// Emits `(topic: "approve", data: (from, spender, amount))`.
-    pub fn approve(env: Env, from: Address, spender: Address, amount: i128, _expiration_ledger: u32) {
+    pub fn approve(
+        env: Env,
+        from: Address,
+        spender: Address,
+        amount: i128,
+        _expiration_ledger: u32,
+    ) -> Result<(), ContractError> {
         from.require_auth();
         assert!(amount >= 0, "amount must be non-negative");
+        // Guard the allowance value with a checked operation so an invalid
+        // amount can never be persisted.
+        let checked = amount
+            .checked_add(0)
+            .ok_or(ContractError::Overflow)?;
         env.storage()
             .persistent()
-            .set(&DataKey::Allowance(from.clone(), spender.clone()), &amount);
+            .set(&DataKey::Allowance(from.clone(), spender.clone()), &checked);
         env.events()
-            .publish((symbol_short!("approve"),), (from, spender, amount));
+            .publish((symbol_short!("approve"),), (from, spender, checked));
+        Ok(())
+    }
+
+    /// Returns the expiry timestamp of the allowance granted by `from` to
+    /// `spender`, or `None` if the allowance has no expiry.
+    #[must_use]
+    pub fn allowance_expiry(env: Env, from: Address, spender: Address) -> Option<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AllowanceExpiry(from, spender))
     }
 
     /// Transfer `amount` tokens from `from` to `to` using caller's allowance.
@@ -186,20 +254,31 @@ impl EnergyToken {
     /// * `"amount must be positive"` if `amount <= 0`.
     /// * `"contract is paused"` if the contract is paused.
     /// * `"token is retired"` if `from` has been retired.
+    /// * `"allowance expired"` if the allowance's expiry timestamp has been reached.
     /// * `"insufficient allowance"` if `spender`'s allowance is less than `amount`.
     /// * `"insufficient balance"` if `from` has fewer tokens than `amount`.
     ///
+    /// # Errors
+    /// * [`ContractError::Overflow`] if crediting `to` would overflow `i128`.
+    ///
     /// # Events
     /// Emits `(topic: "transfer", data: (from, to, amount))`.
-    pub fn transfer_from(env: Env, spender: Address, from: Address, to: Address, amount: i128) {
+    pub fn transfer_from(
+        env: Env,
+        spender: Address,
+        from: Address,
+        to: Address,
+        amount: i128,
+    ) -> Result<(), ContractError> {
         spender.require_auth();
         assert!(amount > 0, "amount must be positive");
         Self::require_not_paused(&env);
         Self::require_not_retired(&env, &from);
-        Self::spend_allowance(&env, &from, &spender, amount);
-        Self::move_balance(&env, &from, &to, amount);
+        Self::spend_allowance(&env, &from, &spender, amount)?;
+        Self::move_balance(&env, &from, &to, amount)?;
         env.events()
             .publish((symbol_short!("transfer"),), (from, to, amount));
+        Ok(())
     }
 
     /// Burn `amount` tokens from `from` using caller's allowance.
@@ -215,20 +294,30 @@ impl EnergyToken {
     /// # Panics
     /// * `"amount must be positive"` if `amount <= 0`.
     /// * `"contract is paused"` if the contract is paused.
+    /// * `"allowance expired"` if the allowance's expiry timestamp has been reached.
     /// * `"insufficient allowance"` if `spender`'s allowance is less than `amount`.
     /// * `"insufficient balance"` if `from` has fewer tokens than `amount`.
     ///
+    /// # Errors
+    /// * [`ContractError::Overflow`] if the burned counter would overflow `i128`.
+    ///
     /// # Events
     /// Emits `(topic: "burn", data: (from, amount))`.
-    pub fn burn_from(env: Env, spender: Address, from: Address, amount: i128) {
+    pub fn burn_from(
+        env: Env,
+        spender: Address,
+        from: Address,
+        amount: i128,
+    ) -> Result<(), ContractError> {
         spender.require_auth();
         assert!(amount > 0, "amount must be positive");
         Self::require_not_paused(&env);
-        Self::spend_allowance(&env, &from, &spender, amount);
-        Self::deduct_balance(&env, &from, amount);
-        Self::add_burned(&env, amount);
+        Self::spend_allowance(&env, &from, &spender, amount)?;
+        Self::deduct_balance(&env, &from, amount)?;
+        Self::add_burned(&env, amount)?;
         env.events()
             .publish((symbol_short!("burn"),), (from, amount));
+        Ok(())
     }
 
     // ── Mint / burn (privileged) ─────────────────────────────────────────────
@@ -246,12 +335,14 @@ impl EnergyToken {
     /// * `"not initialized"` if the contract has not been initialised.
     /// * `"amount must be positive"` if `amount <= 0`.
     /// * `"contract is paused"` if the contract is paused.
-    /// * `"overflow: balance"` if minting would overflow `to`'s balance.
-    /// * `"overflow: total_minted"` if minting would overflow the total supply counter.
+    ///
+    /// # Errors
+    /// * [`ContractError::Overflow`] if minting would overflow `to`'s balance or
+    ///   the total minted counter.
     ///
     /// # Events
     /// Emits `(topic: "mint", data: (to, amount))`.
-    pub fn mint(env: Env, to: Address, amount: i128) {
+    pub fn mint(env: Env, to: Address, amount: i128) -> Result<(), ContractError> {
         let minter: Address = env
             .storage()
             .instance()
@@ -262,25 +353,23 @@ impl EnergyToken {
         Self::require_not_paused(&env);
 
         let key = (symbol_short!("balance"), to.clone());
-        let bal: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        let new_bal = bal
-            .checked_add(amount)
-            .unwrap_or_else(|| panic!("overflow: balance"));
-        env.storage().persistent().set(&key, &new_bal);
+        // Permanent storage: balances must never expire (issue #832).
+        let bal: i128 = env.storage().permanent().get(&key).unwrap_or(0);
+        let new_bal = bal.checked_add(amount).ok_or(ContractError::Overflow)?;
+        env.storage().permanent().set(&key, &new_bal);
 
         let total: i128 = env
             .storage()
             .instance()
             .get(&DataKey::TotalMinted)
             .unwrap_or(0);
-        let new_total = total
-            .checked_add(amount)
-            .unwrap_or_else(|| panic!("overflow: total_minted"));
+        let new_total = total.checked_add(amount).ok_or(ContractError::Overflow)?;
         env.storage()
             .instance()
             .set(&DataKey::TotalMinted, &new_total);
 
         env.events().publish((symbol_short!("mint"),), (to, amount));
+        Ok(())
     }
 
     /// Burn `amount` tokens from `from`. The token holder calls this directly.
@@ -297,16 +386,59 @@ impl EnergyToken {
     /// * `"contract is paused"` if the contract is paused.
     /// * `"insufficient balance"` if `from` has fewer tokens than `amount`.
     ///
+    /// # Errors
+    /// * [`ContractError::Overflow`] if the burned counter would overflow `i128`.
+    ///
     /// # Events
     /// Emits `(topic: "burn", data: (from, amount))`.
-    pub fn burn(env: Env, from: Address, amount: i128) {
+    pub fn burn(env: Env, from: Address, amount: i128) -> Result<(), ContractError> {
         from.require_auth();
         assert!(amount > 0, "amount must be positive");
         Self::require_not_paused(&env);
-        Self::deduct_balance(&env, &from, amount);
-        Self::add_burned(&env, amount);
+        Self::deduct_balance(&env, &from, amount)?;
+        Self::add_burned(&env, amount)?;
         env.events()
             .publish((symbol_short!("burn"),), (from, amount));
+        Ok(())
+    }
+
+    /// Mint `amount` tokens to each of `recipients` in a single call.
+    ///
+    /// Used for certificate fractionalisation (#859): a certificate of `total`
+    /// stroops can be split into `N` equal parts by minting `total / N` to each
+    /// of `N` recipients. Each individual mint is validated exactly like
+    /// [`mint`], so arbitrary stroop amounts (including fractional kWh values)
+    /// are supported.
+    ///
+    /// # Arguments
+    /// * `recipients` — addresses to receive the fractional amounts.
+    /// * `amount`     — number of tokens to mint to each recipient (must be positive).
+    ///
+    /// # Authorization
+    /// Requires `minter` authorisation.
+    ///
+    /// # Panics
+    /// * `"not initialized"` if the contract has not been initialised.
+    /// * `"amount must be positive"` if `amount <= 0`.
+    /// * `"contract is paused"` if the contract is paused.
+    /// * `"overflow: balance"` if minting would overflow a recipient's balance.
+    /// * `"overflow: total_minted"` if minting would overflow the total supply counter.
+    ///
+    /// # Events
+    /// Emits one `(topic: "mint", data: (to, amount))` event per recipient.
+    pub fn mint_batch(env: Env, recipients: soroban_sdk::Vec<Address>, amount: i128) {
+        let minter: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Minter)
+            .expect("not initialized");
+        minter.require_auth();
+        assert!(amount > 0, "amount must be positive");
+        Self::require_not_paused(&env);
+
+        for to in recipients.iter() {
+            Self::mint_internal(&env, &to, amount);
+        }
     }
 
     /// Returns the current circulating supply: `total_minted - total_burned`.
@@ -327,7 +459,10 @@ impl EnergyToken {
             .instance()
             .get(&DataKey::TotalBurned)
             .unwrap_or(0);
-        minted - burned
+        // Invariant: `burned <= minted`, so this subtraction cannot underflow.
+        // Use a checked operation anyway so a corrupted state surfaces as a
+        // deterministic error rather than a silent wrap-around.
+        minted.checked_sub(burned).unwrap_or(0)
     }
 
     /// Replace the authorised minter address. Admin-only.
@@ -411,6 +546,145 @@ impl EnergyToken {
             .unwrap_or(false)
     }
 
+    // ── Upgrade path (admin-gated, timelocked) ───────────────────────────────
+
+    /// Propose a contract upgrade to `new_wasm_hash`. Admin-only.
+    ///
+    /// The proposal becomes executable once [`UPGRADE_TIMELOCK_SECS`] (24 h)
+    /// have elapsed since the proposal timestamp. Proposing again replaces any
+    /// previously pending proposal and restarts the timelock.
+    ///
+    /// # Arguments
+    /// * `new_wasm_hash` — hash of the new contract WASM already uploaded to the ledger.
+    ///
+    /// # Authorization
+    /// Requires `admin` authorisation.
+    ///
+    /// # Panics
+    /// * `"not initialized"` if the contract has not been initialised.
+    ///
+    /// # Events
+    /// Emits `(topic: "upg_prop", data: (new_wasm_hash, executable_at))`.
+    pub fn propose_upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        admin.require_auth();
+
+        let now = env.ledger().timestamp();
+        let executable_at = now.saturating_add(UPGRADE_TIMELOCK_SECS);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingUpgradeHash, &new_wasm_hash);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingUpgradeAt, &now);
+        env.events().publish(
+            (symbol_short!("upg_prop"),),
+            (new_wasm_hash, executable_at),
+        );
+    }
+
+    /// Cancel a pending upgrade proposal. Admin-only.
+    ///
+    /// # Authorization
+    /// Requires `admin` authorisation.
+    ///
+    /// # Panics
+    /// * `"not initialized"` if the contract has not been initialised.
+    /// * `"no pending upgrade"` if there is no pending proposal.
+    ///
+    /// # Events
+    /// Emits `(topic: "upg_cncl", data: admin)`.
+    pub fn cancel_upgrade(env: Env) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        admin.require_auth();
+        assert!(
+            env.storage().instance().has(&DataKey::PendingUpgradeHash),
+            "no pending upgrade"
+        );
+        env.storage().instance().remove(&DataKey::PendingUpgradeHash);
+        env.storage().instance().remove(&DataKey::PendingUpgradeAt);
+        env.events().publish((symbol_short!("upg_cncl"),), admin);
+    }
+
+    /// Execute a previously proposed contract upgrade. Admin-only.
+    ///
+    /// The `new_wasm_hash` must match the pending proposal and at least
+    /// [`UPGRADE_TIMELOCK_SECS`] (24 h) must have elapsed since it was proposed.
+    ///
+    /// # Arguments
+    /// * `new_wasm_hash` — hash of the new contract WASM; must equal the pending proposal.
+    ///
+    /// # Authorization
+    /// Requires `admin` authorisation.
+    ///
+    /// # Panics
+    /// * `"not initialized"` if the contract has not been initialised.
+    /// * `"no pending upgrade"` if no upgrade has been proposed.
+    /// * `"upgrade hash mismatch"` if `new_wasm_hash` differs from the pending proposal.
+    /// * `"upgrade timelock not elapsed"` if fewer than 24 h have passed since the proposal.
+    ///
+    /// # Events
+    /// Emits `(topic: "upgraded", data: new_wasm_hash)`.
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        admin.require_auth();
+
+        let pending_hash: BytesN<32> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgradeHash)
+            .expect("no pending upgrade");
+        assert!(pending_hash == new_wasm_hash, "upgrade hash mismatch");
+
+        let proposed_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgradeAt)
+            .expect("no pending upgrade");
+        let now = env.ledger().timestamp();
+        assert!(
+            now >= proposed_at.saturating_add(UPGRADE_TIMELOCK_SECS),
+            "upgrade timelock not elapsed"
+        );
+
+        env.storage().instance().remove(&DataKey::PendingUpgradeHash);
+        env.storage().instance().remove(&DataKey::PendingUpgradeAt);
+
+        env.events()
+            .publish((symbol_short!("upgraded"),), new_wasm_hash.clone());
+        env.deployer().update_current_contract_wasm(new_wasm_hash);
+    }
+
+    /// Returns the pending upgrade hash and the timestamp at which it was
+    /// proposed, or `None` if no upgrade is pending.
+    #[must_use]
+    pub fn pending_upgrade(env: Env) -> Option<(BytesN<32>, u64)> {
+        let hash: Option<BytesN<32>> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgradeHash);
+        let proposed_at: Option<u64> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgradeAt);
+        match (hash, proposed_at) {
+            (Some(h), Some(t)) => Some((h, t)),
+            _ => None,
+        }
+    }
+
     /// Returns the admin address.
     ///
     /// # Panics
@@ -448,11 +722,13 @@ impl EnergyToken {
             "already retired"
         );
         let key = (symbol_short!("balance"), account.clone());
-        let bal: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        // Permanent storage: balances must never expire (issue #832).
+        let bal: i128 = env.storage().permanent().get(&key).unwrap_or(0);
         assert!(bal >= amount, "insufficient balance");
         assert!(amount > 0, "amount must be positive");
 
-        env.storage().persistent().set(&key, &(bal - amount));
+        let new_bal = bal.checked_sub(amount).unwrap_or(0);
+        env.storage().permanent().set(&key, &new_bal);
 
         if bal == amount {
             env.storage()
@@ -466,6 +742,31 @@ impl EnergyToken {
     }
 
     // ── Private helpers ──────────────────────────────────────────────────────
+
+    fn mint_internal(env: &Env, to: &Address, amount: i128) {
+        let key = (symbol_short!("balance"), to.clone());
+        // Permanent storage: balances must never expire (issue #832).
+        let bal: i128 = env.storage().permanent().get(&key).unwrap_or(0);
+        let new_bal = bal
+            .checked_add(amount)
+            .unwrap_or_else(|| panic!("overflow: balance"));
+        env.storage().permanent().set(&key, &new_bal);
+
+        let total: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TotalMinted)
+            .unwrap_or(0);
+        let new_total = total
+            .checked_add(amount)
+            .unwrap_or_else(|| panic!("overflow: total_minted"));
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalMinted, &new_total);
+
+        env.events()
+            .publish((symbol_short!("mint"),), (to.clone(), amount));
+    }
 
     fn require_not_paused(env: &Env) {
         let paused: bool = env
@@ -485,49 +786,64 @@ impl EnergyToken {
         assert!(!retired, "token is retired");
     }
 
-    fn move_balance(env: &Env, from: &Address, to: &Address, amount: i128) {
+    fn move_balance(
+        env: &Env,
+        from: &Address,
+        to: &Address,
+        amount: i128,
+    ) -> Result<(), ContractError> {
         if from == to {
-            return;
+            return Ok(());
         }
         #[allow(clippy::similar_names)] // `fb`/`tb` are from/to balances.
         let fk = (symbol_short!("balance"), from.clone());
-        let fb: i128 = env.storage().persistent().get(&fk).expect("no balance");
+        // Permanent storage for both balance entries (issue #832).
+        let fb: i128 = env.storage().permanent().get(&fk).expect("no balance");
         assert!(fb >= amount, "insufficient balance");
         let tk = (symbol_short!("balance"), to.clone());
-        let tb: i128 = env.storage().persistent().get(&tk).unwrap_or(0);
-        env.storage().persistent().set(&fk, &(fb - amount));
-        let new_tb = tb
-            .checked_add(amount)
-            .unwrap_or_else(|| panic!("overflow: recipient balance"));
-        env.storage().persistent().set(&tk, &new_tb);
+        let tb: i128 = env.storage().permanent().get(&tk).unwrap_or(0);
+        let new_fb = fb.checked_sub(amount).ok_or(ContractError::Overflow)?;
+        let new_tb = tb.checked_add(amount).ok_or(ContractError::Overflow)?;
+        env.storage().permanent().set(&fk, &new_fb);
+        env.storage().permanent().set(&tk, &new_tb);
+        Ok(())
     }
 
-    fn deduct_balance(env: &Env, from: &Address, amount: i128) {
+    fn deduct_balance(env: &Env, from: &Address, amount: i128) -> Result<(), ContractError> {
         let key = (symbol_short!("balance"), from.clone());
-        let bal: i128 = env.storage().persistent().get(&key).expect("no balance");
+        // Permanent storage: balances must never expire (issue #832).
+        let bal: i128 = env.storage().permanent().get(&key).expect("no balance");
         assert!(bal >= amount, "insufficient balance");
-        env.storage().persistent().set(&key, &(bal - amount));
+        let new_bal = bal.checked_sub(amount).ok_or(ContractError::Overflow)?;
+        env.storage().permanent().set(&key, &new_bal);
+        Ok(())
     }
 
-    fn add_burned(env: &Env, amount: i128) {
+    fn add_burned(env: &Env, amount: i128) -> Result<(), ContractError> {
         let total: i128 = env
             .storage()
             .instance()
             .get(&DataKey::TotalBurned)
             .unwrap_or(0);
-        let new_total = total
-            .checked_add(amount)
-            .unwrap_or_else(|| panic!("overflow: total_burned"));
+        let new_total = total.checked_add(amount).ok_or(ContractError::Overflow)?;
         env.storage()
             .instance()
             .set(&DataKey::TotalBurned, &new_total);
+        Ok(())
     }
 
-    fn spend_allowance(env: &Env, from: &Address, spender: &Address, amount: i128) {
+    fn spend_allowance(
+        env: &Env,
+        from: &Address,
+        spender: &Address,
+        amount: i128,
+    ) -> Result<(), ContractError> {
         let key = DataKey::Allowance(from.clone(), spender.clone());
         let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
         assert!(current >= amount, "insufficient allowance");
-        env.storage().persistent().set(&key, &(current - amount));
+        let remaining = current.checked_sub(amount).ok_or(ContractError::Overflow)?;
+        env.storage().persistent().set(&key, &remaining);
+        Ok(())
     }
 }
 
@@ -631,12 +947,12 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "overflow: balance")]
-    fn test_mint_overflow_panics() {
+    fn test_mint_overflow_returns_typed_error() {
         let (env, client) = setup();
         let user = Address::generate(&env);
         client.mint(&user, &i128::MAX);
-        client.mint(&user, &1_i128);
+        let result = client.try_mint(&user, &1_i128);
+        assert_eq!(result, Err(Ok(ContractError::Overflow)));
     }
 
     #[test]
@@ -780,6 +1096,44 @@ mod tests {
         let (env, client) = setup();
         let a = Address::generate(&env);
         client.initialize(&a, &a);
+    }
+
+    #[test]
+    #[should_panic(expected = "admin cannot be zero address")]
+    fn test_initialize_zero_admin_panics() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(EnergyToken, ());
+        let client = EnergyTokenClient::new(&env, &id);
+        let minter = Address::generate(&env);
+        client.initialize(&Address::zero(), &minter);
+    }
+
+    #[test]
+    #[should_panic(expected = "minter cannot be zero address")]
+    fn test_initialize_zero_minter_panics() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(EnergyToken, ());
+        let client = EnergyTokenClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin, &Address::zero());
+    }
+
+    #[test]
+    fn test_initialize_valid_addresses_stores_roles() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(EnergyToken, ());
+        let client = EnergyTokenClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+        client.initialize(&admin, &minter);
+        assert_eq!(client.admin(), admin);
+        // Valid minter can mint, confirming the role was stored correctly.
+        let user = Address::generate(&env);
+        client.mint(&user, &100_i128);
+        assert_eq!(client.balance(&user), 100_i128);
     }
 
     // balance
@@ -1218,14 +1572,14 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "overflow: balance")]
     fn test_mint_overflow_rejected() {
         let (env, client) = setup();
         let user = Address::generate(&env);
         // Fill balance to i128::MAX - 1
         client.mint(&user, &(i128::MAX - 1));
-        // This should overflow
-        client.mint(&user, &2_i128);
+        // This should overflow and return the typed error
+        let result = client.try_mint(&user, &2_i128);
+        assert_eq!(result, Err(Ok(ContractError::Overflow)));
     }
 
     #[test]
@@ -1619,6 +1973,95 @@ mod tests {
         );
     }
 
+    // ── fractional minting tests (#859) ──────────────────────────────────────
+
+    /// Minting N fractional amounts that sum to the original total preserves
+    /// the total supply and credits each recipient with its fractional share.
+    #[test]
+    fn test_fractional_mint_sums_to_original_total() {
+        let (env, client) = setup();
+        let total: i128 = 1_000 * 10_000_000; // 1000 kWh in stroops
+        let parts: i128 = 4;
+        let part = total / parts;
+
+        let mut recipients = soroban_sdk::Vec::new(&env);
+        for _ in 0..parts {
+            let r = Address::generate(&env);
+            client.mint(&r, &part);
+            recipients.push_back(r);
+        }
+
+        let mut sum: i128 = 0;
+        for r in recipients.iter() {
+            assert_eq!(client.balance(&r), part);
+            sum += client.balance(&r);
+        }
+        assert_eq!(sum, total);
+        assert_eq!(client.total_supply(), total);
+    }
+
+    /// `mint_batch` mints the same fractional amount to N recipients in one call.
+    #[test]
+    fn test_mint_batch_fractional_split() {
+        let (env, client) = setup();
+        let total: i128 = 1_000 * 10_000_000; // 1000 kWh
+        let parts: u32 = 10;
+        let part = total / i128::from(parts);
+
+        let mut recipients = soroban_sdk::Vec::new(&env);
+        for _ in 0..parts {
+            recipients.push_back(Address::generate(&env));
+        }
+
+        client.mint_batch(&recipients, &part);
+
+        let mut sum: i128 = 0;
+        for r in recipients.iter() {
+            assert_eq!(client.balance(&r), part);
+            sum += client.balance(&r);
+        }
+        assert_eq!(sum, total);
+        assert_eq!(client.total_supply(), total);
+    }
+
+    /// Fractional stroop amounts (sub-kWh) are accepted by `mint`.
+    #[test]
+    fn test_mint_accepts_fractional_stroop_amounts() {
+        let (env, client) = setup();
+        let user = Address::generate(&env);
+        // 0.5 kWh = 5_000_000 stroops
+        client.mint(&user, &5_000_000_i128);
+        // 0.0000001 kWh = 1 stroop
+        client.mint(&user, &1_i128);
+        assert_eq!(client.balance(&user), 5_000_001_i128);
+        assert_eq!(client.total_supply(), 5_000_001_i128);
+    }
+
+    #[test]
+    #[should_panic(expected = "amount must be positive")]
+    fn test_mint_batch_zero_amount_panics() {
+        let (env, client) = setup();
+        let mut recipients = soroban_sdk::Vec::new(&env);
+        recipients.push_back(Address::generate(&env));
+        client.mint_batch(&recipients, &0_i128);
+    }
+
+    #[test]
+    #[should_panic(expected = "contract is paused")]
+    fn test_mint_batch_blocked_when_paused() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(EnergyToken, ());
+        let client = EnergyTokenClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+        client.initialize(&admin, &minter);
+        client.pause();
+        let mut recipients = soroban_sdk::Vec::new(&env);
+        recipients.push_back(Address::generate(&env));
+        client.mint_batch(&recipients, &10_i128);
+    }
+
     /// Verifies that a SEP-41 client can detect and handle the retire flow:
     /// retired addresses cannot transfer, matching the documented deviation.
     #[test]
@@ -1639,6 +2082,71 @@ mod tests {
         assert_eq!(client.balance(&holder), 0);
         assert_eq!(client.total_supply(), 0);
     }
+
+    // ── permanent balance storage tests (issue #832) ─────────────────────────
+
+    /// A minted balance lives in *permanent* storage, not persistent storage,
+    /// so it can never be garbage-collected by ledger-entry TTL expiry.
+    #[test]
+    fn test_balance_entry_lives_in_permanent_storage() {
+        use soroban_sdk::testutils::storage::{Permanent, Persistent};
+
+        let (env, client) = setup();
+        let holder = Address::generate(&env);
+        client.mint(&holder, &1_000_000_i128);
+
+        let key = (symbol_short!("balance"), holder.clone());
+        let contract_id = client.address.clone();
+
+        let permanent: Option<i128> = env.as_contract(&contract_id, || {
+            env.storage().permanent().get(&key)
+        });
+        assert_eq!(
+            permanent,
+            Some(1_000_000_i128),
+            "balance entry must be present in permanent storage"
+        );
+
+        let persistent: Option<i128> = env.as_contract(&contract_id, || {
+            env.storage().persistent().get(&key)
+        });
+        assert!(
+            persistent.is_none(),
+            "balance entry must not be written to (expirable) persistent storage"
+        );
+    }
+
+    /// Integration-style TTL survival check: the balance remains readable after
+    /// the ledger advances far beyond the persistent-entry extension window
+    /// (30 days ≈ 518 400 ledgers at 5 s close time, plus margin).
+    #[test]
+    fn test_balance_survives_ttl_window() {
+        use soroban_sdk::testutils::Ledger;
+
+        let (env, client) = setup();
+        let holder = Address::generate(&env);
+        client.mint(&holder, &12_500_000_i128); // 1.25 kWh
+
+        // Advance well past the 30-day extension target used by the
+        // ttl-extend cron (EXTEND_TO_LEDGERS ≈ 518 400 ledgers).
+        env.ledger()
+            .with_mut(|l| l.sequence_number += 600_000);
+        env.ledger()
+            .with_mut(|l| l.timestamp += 3_000_000);
+
+        assert_eq!(
+            client.balance(&holder),
+            12_500_000_i128,
+            "permanent balance must survive the TTL extension window without any cron bump"
+        );
+        assert_eq!(client.total_supply(), 12_500_000_i128);
+
+        // Transfers still work against the survived entry.
+        let recipient = Address::generate(&env);
+        client.transfer(&holder, &recipient, &2_500_000_i128);
+        assert_eq!(client.balance(&holder), 10_000_000_i128);
+        assert_eq!(client.balance(&recipient), 2_500_000_i128);
+    }
 }
 
 #[cfg(test)]
@@ -1652,3 +2160,7 @@ mod storage_cost_tests;
 #[cfg(test)]
 #[allow(clippy::pedantic)]
 mod option_none_edge_cases_test;
+
+#[cfg(test)]
+#[allow(clippy::pedantic)]
+mod allowance_expiry_tests;

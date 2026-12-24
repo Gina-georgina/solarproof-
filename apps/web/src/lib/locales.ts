@@ -58,3 +58,33 @@ export function formatNumber(
 ): string {
   return new Intl.NumberFormat(getFormatLocale(locale), options).format(value)
 }
+
+export const EMAIL_LOCALES = ['en', 'fr'] as const
+export type EmailLocale = (typeof EMAIL_LOCALES)[number]
+export const defaultEmailLocale: EmailLocale = 'en'
+
+function isEmailLocale(value: string): value is EmailLocale {
+  return (EMAIL_LOCALES as readonly string[]).includes(value)
+}
+
+/**
+ * Maps a cooperative's `preferred_locale` setting to a supported email locale.
+ * Accepts any value from SUPPORTED_LOCALES (or a regional variant such as
+ * `fr-CA`), falling back to the default email locale when unsupported.
+ */
+export function resolveEmailLocale(
+  preferredLocale: string | null | undefined,
+): EmailLocale {
+  if (!preferredLocale) return defaultEmailLocale
+
+  const normalized = preferredLocale.trim()
+  if (!normalized) return defaultEmailLocale
+
+  if (isEmailLocale(normalized)) return normalized
+
+  const base = normalized.split(/[-_]/)[0]?.toLowerCase() ?? ''
+  if (isEmailLocale(base)) return base
+
+  return defaultEmailLocale
+}
+</｜｜DSML｜｜ parameter>

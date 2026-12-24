@@ -31,7 +31,7 @@ fuzz_target!(|data: &[u8]| {
     let id = env.register(CommunityGovernance, ());
     let client = CommunityGovernanceClient::new(&env, &id);
     let admin = Address::generate(&env);
-    client.initialize(&admin, &1_u32, &10_u32);
+    client.initialize(&admin, &1_u32, &10_u32, &0_u64);
 
     let proposer = Address::generate(&env);
     let valid_proposal_id = client.propose(

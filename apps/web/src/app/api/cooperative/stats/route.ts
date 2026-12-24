@@ -21,6 +21,7 @@ const GoalUpdateSchema = z.object({
 })
 
 const BELOW_PACE_THRESHOLD = 0.8
+const DEFAULT_CO2_CONVERSION_FACTOR = 0.233 // kg CO2 avoided per kWh
 
 type GoalRow = {
   id: string
@@ -280,11 +281,38 @@ export async function GET(req: NextRequest) {
     .eq('cooperative_id', auth.cooperativeId)
     .eq('active', true)
 
+  // Sustainability report metrics: resolve the cooperative's CO2 conversion factor
+  // (kg CO2 avoided per kWh), falling back to the default when unset.
+  const { data: coopData, error: coopError } = await db
+    .from('cooperatives')
+    .select('co2_conversion_factor')
+    .eq('id', auth.cooperativeId)
+    .maybeSingle()
+
+  if (coopError) return NextResponse.json({ error: coopError.message }, { status: 500 })
+
+  const configuredFactor = (coopData as { co2_conversion_factor: number | null } | null)
+    ?.co2_conversion_factor
+  const co2_conversion_factor =
+    configuredFactor !== null && configuredFactor !== undefined && Number(configuredFactor) > 0
+      ? Number(configuredFactor)
+      : DEFAULT_CO2_CONVERSION_FACTOR
+
+  const total_kwh = Math.round(summary.total_kwh * 1000) / 1000
+  const co2_avoided_kg = Math.round(summary.total_kwh * co2_conversion_factor * 1000) / 1000
+
   return NextResponse.json({
     summary: {
       ...summary,
-      total_kwh: Math.round(summary.total_kwh * 1000) / 1000,
+      total_kwh,
       active_meters: active_meters ?? 0,
+    },
+    sustainability: {
+      total_kwh_produced: total_kwh,
+      co2_conversion_factor,
+      co2_avoided_kg,
+      certificates_issued: summary.certificates_issued,
+      certificates_retired: summary.certificates_retired,
     },
     trends: trendsResult.data,
     meter_stats: meterResult.data,

@@ -4,6 +4,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 
 interface CertificateQRCodeProps {
   certId: string;
+  /**
+   * Optional GS1 Digital Link URI (`https://id.gs1.org/01/<gtin>/21/<cert_id>`).
+   * When provided, the QR code encodes this URI instead of the verifier URL.
+   */
+  gs1Link?: string;
   /** Optional human-readable summary shown alongside the QR code when printing. */
   summary?: {
     title?: string;
@@ -14,9 +19,10 @@ interface CertificateQRCodeProps {
 
 /**
  * Renders a QR code that links to the public verifier for a certificate
- * (`/verify?id=<cert_id>`), with PNG/SVG download and print-optimized styling.
+ * (`/verify?id=<cert_id>`), or to the GS1 Digital Link URI when supplied,
+ * with PNG/SVG download and print-optimized styling.
  */
-export default function CertificateQRCode({ certId, summary }: CertificateQRCodeProps) {
+export default function CertificateQRCode({ certId, gs1Link, summary }: CertificateQRCodeProps) {
   const [svgMarkup, setSvgMarkup] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -26,13 +32,18 @@ export default function CertificateQRCode({ certId, summary }: CertificateQRCode
     return `${origin}/verify?id=${encodeURIComponent(certId)}`;
   }, [certId]);
 
+  const encodedUrl = useMemo(() => {
+    const trimmed = gs1Link?.trim();
+    return trimmed ? trimmed : verifyUrl;
+  }, [gs1Link, verifyUrl]);
+
   useEffect(() => {
     let cancelled = false;
 
     async function generate() {
       try {
         const QRCode = (await import('qrcode')).default;
-        const svg = await QRCode.toString(verifyUrl, {
+        const svg = await QRCode.toString(encodedUrl, {
           type: 'svg',
           errorCorrectionLevel: 'M',
           margin: 1,
@@ -53,7 +64,7 @@ export default function CertificateQRCode({ certId, summary }: CertificateQRCode
     return () => {
       cancelled = true;
     };
-  }, [verifyUrl]);
+  }, [encodedUrl]);
 
   function downloadSvg() {
     if (!svgMarkup) return;
@@ -224,7 +235,7 @@ export default function CertificateQRCode({ certId, summary }: CertificateQRCode
         </dl>
       )}
 
-      <div className="certificate-qr__url">{verifyUrl}</div>
+      <div className="certificate-qr__url">{encodedUrl}</div>
 
       <div className="certificate-qr__actions">
         <button type="button" onClick={downloadPng} disabled={!svgMarkup}>

@@ -3,7 +3,8 @@
 import React, { useMemo, useState } from 'react'
 import { WalletGate } from '@/components/wallet-gate'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { PlusCircle, ShieldOff } from 'lucide-react'
+import Link from 'next/link'
+import { MapPin, PlusCircle, ShieldOff } from 'lucide-react'
 import { ErrorBoundary } from '@/components/error-boundary'
 import { usePersistentFilters } from '@/hooks/use-persistent-filters'
 import { MetersEmptyState } from '@/components/empty-states/meters-empty-state'
@@ -508,7 +509,16 @@ export default function MetersPage() {
   return (
     <WalletGate>
       <div className="mx-auto max-w-7xl px-4 py-8">
-        <h1 className="mb-6 text-2xl font-bold text-gray-900 dark:text-gray-100">Meters</h1>
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+          <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100">Meters</h1>
+          <Link
+            href="/meters/map"
+            className="inline-flex items-center gap-2 rounded-md border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-yellow-400 focus-visible:ring-offset-2 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800"
+          >
+            <MapPin className="h-4 w-4" aria-hidden="true" />
+            View map
+          </Link>
+        </div>
 
         <div className="mb-8">
           <RegisterForm onSuccess={() => qc.invalidateQueries({ queryKey: ['meters'] })} />

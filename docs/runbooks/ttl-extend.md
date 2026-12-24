@@ -4,6 +4,13 @@
 
 Soroban persistent ledger entries (audit_registry, energy_token) expire if their TTL is not extended. This job bumps TTLs before they reach the 7-day warning threshold, ensuring anchored proofs and energy certificates remain accessible.
 
+> **Exclusions (issue #832):** `energy_token` **balance** entries are *permanent*
+> ledger entries — they carry no TTL, cannot expire, and are deliberately
+> excluded from this sweep (see `TTL_EXTENSION_EXCLUSIONS` in the job source and
+> `docs/adr/011-permanent-balance-storage.md`). Only the contract instances,
+> audit_registry buckets, governance bitmaps, and the persistent
+> allowance/retired-flag families are TTL-managed.
+
 ## Schedule
 
 The job runs daily via **Supabase pg_cron** (or Vercel Cron as an alternative):

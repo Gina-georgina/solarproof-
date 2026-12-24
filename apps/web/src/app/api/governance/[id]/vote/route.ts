@@ -5,9 +5,12 @@ import { requireAuth, isAuthError } from '@/lib/auth'
 
 const VoteSchema = z.object({
   choice: z.enum(['for', 'against', 'abstain']),
+  idempotencyKey: z.string().min(1).max(128).optional(),
 })
 
 const ParamsSchema = z.object({ id: z.string().uuid() })
+
+const IDEMPOTENCY_HEADER = 'idempotency-key'
 
 /** POST /api/governance/[id]/vote — cast a vote */
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -47,16 +50,33 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     return NextResponse.json({ error: 'Voting is closed for this proposal' }, { status: 400 })
   }
 
-  // Record the vote
-  const { error } = await db
+  // Idempotency: accept a key from the header or body so client retries of the
+  // same vote are safe. The votes table has a unique constraint on
+  // (proposal_id, voter_id), so the upsert below is naturally idempotent and
+  // repeated identical votes converge on the same row.
+  const idempotencyKey =
+    req.headers.get(IDEMPOTENCY_HEADER)?.trim() || parsed.data.idempotencyKey
+
+  // Record the vote (upsert on the unique (proposal_id, voter_id) constraint)
+  const { data: vote, error } = await db
     .from('votes')
-    .upsert({
-      proposal_id: id,
-      voter_id: auth.user.id,
-      choice: parsed.data.choice,
-    })
+    .upsert(
+      {
+        proposal_id: id,
+        voter_id: auth.user.id,
+        choice: parsed.data.choice,
+      },
+      { onConflict: 'proposal_id,voter_id' }
+    )
+    .select('id, proposal_id, voter_id, choice')
+    .single()
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
 
-  return NextResponse.json({ message: 'Vote recorded successfully' })
+  // Consistent success response for both first-time and repeated identical votes
+  return NextResponse.json({
+    message: 'Vote recorded successfully',
+    vote: vote ?? null,
+    ...(idempotencyKey ? { idempotencyKey } : {}),
+  })
 }

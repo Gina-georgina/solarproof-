@@ -1,8 +1,15 @@
 import type { NextConfig } from 'next'
 import { withSentryConfig } from '@sentry/nextjs'
 import createNextIntlPlugin from 'next-intl/plugin'
+import bundleAnalyzer from '@next/bundle-analyzer'
 
 const withNextIntl = createNextIntlPlugin('./src/i18n.ts')
+
+// Bundle analysis is opt-in: run `ANALYZE=true next build` to inspect the
+// client/server bundles and verify the lazy-loading savings from #819.
+const withBundleAnalyzer = bundleAnalyzer({
+  enabled: process.env.ANALYZE === 'true',
+})
 
 // OWASP-recommended security headers applied to every route.
 // Documented in SECURITY.md — keep both in sync when changing values.
@@ -42,7 +49,7 @@ const securityHeaders = [
 ]
 
 const nextConfig: NextConfig = {
-  transpilePackages: ['@solarproof/stellar'],
+  transpilePackages: ['@solarproof/stellar', 'leaflet', 'react-leaflet'],
   serverExternalPackages: [
     '@stellar/stellar-sdk',
     '@grpc/grpc-js',
@@ -97,7 +104,7 @@ const nextConfig: NextConfig = {
   },
 }
 
-export default withSentryConfig(withNextIntl(nextConfig), {
+export default withSentryConfig(withBundleAnalyzer(withNextIntl(nextConfig)), {
   org: process.env.SENTRY_ORG,
   project: process.env.SENTRY_PROJECT,
   silent: !process.env.CI,

@@ -2,8 +2,10 @@
 
 import { useTheme } from 'next-themes'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Moon, Sun, Monitor, Building2, User, Bell } from 'lucide-react'
+import { Moon, Sun, Building2, User, Bell, CreditCard, Palette, ChevronRight } from 'lucide-react'
+import Link from 'next/link'
 import { useEffect, useState } from 'react'
+import { TeamAccess } from '@/components/team-access'
 
 type ThemePreference = 'light' | 'dark' | 'system'
 
@@ -143,7 +145,10 @@ export default function SettingsPage() {
           </div>
         </section>
 
-        {/* Theme Settings - Issue #880: Persistent Light/Dark/System theme preference */}
+        {/* Team access - #801: invite operators with admin/viewer roles */}
+        <TeamAccess />
+
+        {/* Theme Settings - Issue #22: Dark mode toggle with localStorage persistence */}
         <section className="rounded-xl border border-gray-200 bg-white p-6 dark:border-gray-800 dark:bg-gray-950">
           <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div>
