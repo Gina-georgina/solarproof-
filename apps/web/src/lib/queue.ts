@@ -111,7 +111,15 @@ export async function enqueue(
 
   // Push to Redis queue; use the Supabase UUID as the BullMQ job name
   // so we can correlate them.
-  await getQueue().add(type, { ...payload, dbJobId }, { jobId: dbJobId })
+  try {
+    await getQueue().add(type, { ...payload, dbJobId }, { jobId: dbJobId })
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    logger.error('job.enqueue.redis_unavailable', { dbJobId, type, error: message })
+    throw new Error(
+      `Failed to enqueue job ${dbJobId} in Redis queue (${QUEUE_NAME}): ${message}`
+    )
+  }
 
   return dbJobId
 }
@@ -239,6 +247,13 @@ export async function scheduleMonthlyRetirementReport(): Promise<void> {
   )
 }
 
+/** Test-only helper: drop cached queue instances so mocks are re-applied. */
+export function __resetQueuesForTests(): void {
+  _queue = null
+  _reportQueue = null
+  _bridgeQueue = null
+}
+
 // ── Worker (runs in the same Node process for simplicity) ────────────────────
 
 /**
@@ -287,7 +302,7 @@ export function startWorker(): Worker {
 
 // ── Job handler ──────────────────────────────────────────────────────────────
 
-async function processJob(job: Job): Promise<void> {
+export async function processJob(job: Job): Promise<void> {
   const db = createServiceClient()
   const { dbJobId, ...payload } = job.data as Record<string, unknown> & { dbJobId: string }
 
@@ -312,7 +327,7 @@ async function processJob(job: Job): Promise<void> {
 
 // ── Job routing ──────────────────────────────────────────────────────────────
 
-async function runJob(type: JobType, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+export async function runJob(type: JobType, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
   switch (type) {
     case 'anchor_and_mint':
       // Handled by the Supabase Edge Function (pg_cron every 30 s), which
@@ -335,10 +350,41 @@ interface NotificationDeliveryPayload {
   deliveryId: string
 }
 
-async function runNotificationDelivery(payload: NotificationDeliveryPayload): Promise<Record<string, unknown>> {
+export async function runNotificationDelivery(payload: NotificationDeliveryPayload): Promise<Record<string, unknown>> {
   const { processDelivery } = await import('@/lib/notifications')
   const result = await processDelivery(payload.deliveryId)
   return { delivery_id: payload.deliveryId, status: result.status }
+}
+
+// ── ERC-1888 bridge issuance handler ─────────────────────────────────────────
+
+async function processErc1888IssuanceJob(job: Job): Promise<void> {
+  const { certificateId } = job.data as { certificateId: string }
+  const db = createServiceClient()
+  try {
+    const { issueCertificate } = await import('@/lib/erc1888')
+    await issueCertificate(certificateId)
+    await db
+      .from('certificates')
+      .update({ erc1888_issuance_status: 'issued' })
+      .eq('id', certificateId)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    logger.error('job.erc1888.failed', { certificate_id: certificateId, error: message })
+    await db
+      .from('certificates')
+      .update({ erc1888_issuance_status: 'failed' })
+      .eq('id', certificateId)
+    throw err
+  }
+}
+
+// ── Monthly retirement report handler ────────────────────────────────────────
+
+async function processRetirementReportJob(job: Job): Promise<void> {
+  const { generateMonthlyRetirementReport } = await import('@/lib/reports')
+  await generateMonthlyRetirementReport()
+  logger.info('job.retirement_report.done', { job_id: job.id })
 }
 
 // ── Anchor-and-mint handler ──────────────────────────────────────────────────
@@ -351,7 +397,7 @@ interface AnchorAndMintPayload {
   correlationId?: string
 }
 
-async function runAnchorAndMint(payload: AnchorAndMintPayload): Promise<Record<string, unknown>> {
+export async function runAnchorAndMint(payload: AnchorAndMintPayload): Promise<Record<string, unknown>> {
   const { anchorReading, mintCertificates } = await import('@/lib/stellar')
   const { createServiceClient: svc } = await import('@/lib/supabase')
   const { invalidateCert } = await import('@/lib/cache')
@@ -464,3 +510,5 @@ async function runAnchorAndMint(payload: AnchorAndMintPayload): Promise<Record<s
 
   return { anchor_tx_hash: anchorTxHash, mint_tx_hash: mintTxHash }
 }
+
+export type { AnchorAndMintPayload, NotificationDeliveryPayload }
