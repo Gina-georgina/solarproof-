@@ -38,6 +38,7 @@ describe('GET /api/health', () => {
     expect(body.checks.database.status).toBe('ok')
     expect(body.checks.stellar_rpc.status).toBe('ok')
     expect(typeof body.ts).toBe('number')
+    expect({ ...body, ts: '<ts>' }).toMatchInlineSnapshot()
   })
 
   it('returns 503 when DB check errors', async () => {
@@ -47,6 +48,7 @@ describe('GET /api/health', () => {
     const body = await res.json()
     expect(body.status).toBe('error')
     expect(body.checks.database.status).toBe('error')
+    expect({ ...body, ts: '<ts>' }).toMatchInlineSnapshot()
   })
 
   it('returns 503 when Stellar RPC errors', async () => {
@@ -58,6 +60,7 @@ describe('GET /api/health', () => {
     expect(body.checks.stellar_rpc.status).toBe('error')
     // Acceptance criteria: degraded Stellar returns { status: "degraded", stellar: "unreachable" }
     expect(body.stellar).toBe('unreachable')
+    expect({ ...body, ts: '<ts>' }).toMatchInlineSnapshot()
   })
 
   it('returns degraded response with stellar: unreachable when Stellar RPC times out', async () => {

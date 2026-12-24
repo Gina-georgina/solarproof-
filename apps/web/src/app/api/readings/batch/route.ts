@@ -8,12 +8,14 @@ import { kwhToStroops } from '@solarproof/stellar'
 import { invalidateCert } from '@/lib/cache'
 import { getIdempotentResponse, storeIdempotentResponse } from '@/lib/idempotency'
 import { isApiKeyExpired } from '@/lib/meter-api-keys'
+import { ReadingMetadataSchema } from '@/lib/reading-metadata'
 
 const ReadingSchema = z.object({
   meter_id: z.string().uuid(),
   kwh: z.number().positive(),
   timestamp: z.number().int().positive(),
   signature_hex: z.string().trim().length(128),
+  metadata: ReadingMetadataSchema.optional(),
 })
 
 const MAX_BATCH_SIZE = 50
@@ -114,26 +116,9 @@ export async function POST(req: NextRequest) {
 
   const meterMap = new Map((meters ?? []).map(m => [m.id, m]))
 
-  // --- Per-meter rate limit: 1 batch per 10 seconds ---
-  const rateLimitedMeters = new Set<string>()
-  const nowMs = Date.now()
-  const windowStart = new Date(nowMs - BATCH_RATE_LIMIT_SECONDS * 1000).toISOString()
-
-  if (meterIds.length > 0) {
-    const { data: recentBatches } = await db
-      .from('reading_batches')
-      .select('meter_id')
-      .in('meter_id', meterIds)
-      .gte('created_at', windowStart) as { data: { meter_id: string }[] | null }
-
-    for (const row of recentBatches ?? []) {
-      rateLimitedMeters.add(row.meter_id)
-    }
-  }
-
-  const processedResults = await Promise.all(
-    validReadings.map(async ({ index, reading }): Promise<ReadingResult> => {
-      const { meter_id, kwh, timestamp, signature_hex } = reading
+  const results = await Promise.all(
+    readings.map(async (reading, index): Promise<ReadingResult> => {
+      const { meter_id, kwh, timestamp, signature_hex, metadata } = reading
 
       const meter = meterMap.get(meter_id)
       if (!meter) return { index, status: 'error', error: 'Meter not found or inactive', code: 404 }
@@ -172,6 +157,7 @@ export async function POST(req: NextRequest) {
           signature_hex,
           anchored: false,
           minted: false,
+          metadata: metadata ?? null,
         })
         .select()
         .single()

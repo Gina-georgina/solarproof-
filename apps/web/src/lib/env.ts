@@ -35,9 +35,35 @@ const REQUIRED_BOT_PROTECTION_VARS = [
   'TURNSTILE_SECRET_KEY',
 ] as const
 
+/**
+ * Stripe billing configuration (cooperative subscription fees).
+ *
+ * These are intentionally optional: deployments that do not enable billing
+ * must still boot. When any Stripe variable is present, the full set is
+ * required so a partially configured billing integration fails loudly at
+ * startup instead of at checkout time.
+ *
+ * Resolves #850
+ */
+const STRIPE_ENV_VARS = [
+  'STRIPE_SECRET_KEY',
+  'STRIPE_WEBHOOK_SECRET',
+  'STRIPE_PRICE_MONTHLY',
+  'STRIPE_PRICE_ANNUAL',
+  'NEXT_PUBLIC_APP_URL',
+] as const
+
 export type BotProtectionConfig = {
   siteKey: string
   secretKey: string
+}
+
+export type StripeConfig = {
+  secretKey: string
+  webhookSecret: string
+  priceMonthly: string
+  priceAnnual: string
+  appUrl: string
 }
 
 /**
@@ -123,6 +149,53 @@ export function validateEnv(): void {
   }
 
   validateCorsOrigins(process.env.CORS_ALLOWED_ORIGINS)
+  validateStripeEnv()
+}
+
+/**
+ * Validates Stripe billing environment variables.
+ *
+ * Billing is optional, so an entirely unset Stripe configuration is valid.
+ * However, if any Stripe variable is set, all of them must be set — a
+ * half-configured integration would otherwise fail only when a cooperative
+ * tries to subscribe.
+ */
+export function validateStripeEnv(): void {
+  const present = STRIPE_ENV_VARS.filter((key) => Boolean(process.env[key]))
+
+  if (present.length === 0) {
+    return
+  }
+
+  const missing = STRIPE_ENV_VARS.filter((key) => !process.env[key])
+
+  if (missing.length > 0) {
+    throw new Error(
+      `Incomplete Stripe billing configuration. Set all of the following or none of them:\n  ${missing.join('\n  ')}\n\nRequired Stripe variables: ${STRIPE_ENV_VARS.join(', ')}`,
+    )
+  }
+}
+
+/**
+ * Returns the validated Stripe configuration.
+ * Throws if billing is not fully configured so callers fail loudly.
+ */
+export function getStripeConfig(): StripeConfig {
+  validateStripeEnv()
+
+  const secretKey = process.env.STRIPE_SECRET_KEY
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET
+  const priceMonthly = process.env.STRIPE_PRICE_MONTHLY
+  const priceAnnual = process.env.STRIPE_PRICE_ANNUAL
+  const appUrl = process.env.NEXT_PUBLIC_APP_URL
+
+  if (!secretKey || !webhookSecret || !priceMonthly || !priceAnnual || !appUrl) {
+    throw new Error(
+      `Stripe billing is not configured: ${STRIPE_ENV_VARS.join(', ')} must all be set.`,
+    )
+  }
+
+  return { secretKey, webhookSecret, priceMonthly, priceAnnual, appUrl }
 }
 
 /**

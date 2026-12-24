@@ -146,17 +146,21 @@ docker compose down
 
 | Resource | Minimum |
 |---|---|
-| RAM | 2 GB available to Docker |
-| CPU | 2 cores |
-| Disk | 4 GB free |
+| RAM | 4 GB available to Docker |
+| CPU | 2 vCPU |
+| Disk | 10 GB free |
 
 Resource limits per service (defined in `docker-compose.yml`):
 
 | Service | Memory limit | CPU limit |
 |---|---|---|
 | `web` | 1 GB | 1.0 core |
-| `supabase-db` | 512 MB | 0.5 core |
-| `redis` | 128 MB | 0.25 core |
+| `supabase-db` | 1 GB | 1.0 core |
+| `redis-cache` | 256 MB | 0.5 core |
+| `redis-queue` | 256 MB | 0.5 core |
+| `log-shipper` | 128 MB | 0.25 core |
+
+> **CI environments:** `docker-compose.ci.yml` lowers these limits to fit constrained GitHub Actions runners. The CI workflow's OOM kill detection step still fails the build if any container is killed for exceeding its limit.
 
 ### Simulate a meter reading
 

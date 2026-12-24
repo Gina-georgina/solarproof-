@@ -7,7 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Public status page at `https://status.solarproof.app` showing current uptime and incident history, backed by the existing `/api/v1/health` checks.
+- Public changelog at `https://docs.solarproof.app/changelog`, auto-generated from this file at build/request time.
+- RSS 2.0 feed for changelog updates at `https://docs.solarproof.app/changelog/rss.xml`.
+- API deprecation notice policy: deprecations are announced in this changelog at least **90 days** before removal and are surfaced on the status page and RSS feed.
+
+### Deprecations
+
+<!--
+  Deprecation notice convention (surfaced by the changelog generator and RSS feed):
+  - [<endpoint or feature>] deprecated YYYY-MM-DD — removal scheduled YYYY-MM-DD (>= 90 days later). <migration guidance>
+  Entries in this section are rendered with a "Deprecated" badge on the changelog page
+  and included in the RSS feed so integrators can subscribe to upcoming removals.
+-->
+
+_No active deprecations._
+
 ### Security
+=======
 
 - Enabled Dependabot security-only auto-merge for security advisories (PRs labelled `security_advisory`).
   - Auto-merge only proceeds when **all** CI checks pass.

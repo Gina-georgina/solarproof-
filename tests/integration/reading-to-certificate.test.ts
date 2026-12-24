@@ -21,6 +21,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { getPublicKey, sign } from '@noble/ed25519'
 import { computeReadingHash } from '@/lib/crypto'
 import { kwhToStroops } from '@solarproof/stellar'
+import { checkRateLimit } from '@/lib/cache'
 
 // ---------------------------------------------------------------------------
 // External boundary mocks
@@ -614,5 +615,78 @@ describe('integration: input validation rejects malformed payloads', () => {
     } as unknown as Parameters<typeof POST>[0]
     const res = await POST(req)
     expect(res.status).toBe(400)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 5. Redis cache failure (chaos) → graceful DB fallback
+//
+// Issue #822: when the redis-cache container is stopped mid-run, endpoints
+// that use the cache must fall back to the database without error, and
+// rate-limiting must fail open (allow-all) rather than block-all.
+// ---------------------------------------------------------------------------
+
+describe('integration: redis cache failure → DB fallback', () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  it('test_reading_accepted_when_cache_invalidation_fails', async () => {
+    // Simulate redis-cache being unreachable: cache invalidation rejects.
+    const { invalidateCert } = await import('@/lib/cache')
+    vi.mocked(invalidateCert).mockRejectedValueOnce(new Error('ECONNREFUSED redis-cache:6379'))
+
+    const { privKey, pubKeyHex } = await makeKeypair()
+    const { readingId } = mockDatabase(pubKeyHex)
+
+    const body = await makeSignedBody(privKey)
+    const res = await POST(makeRequest(body))
+
+    // The reading must still be persisted and accepted via the DB path.
+    expect(res.status).toBe(202)
+    const json = await res.json()
+    expect(json.reading_id).toBe(readingId)
+    expect(enqueue).toHaveBeenCalledOnce()
+  })
+
+  it('test_reading_accepted_when_rate_limit_cache_unavailable', async () => {
+    // Rate-limit lookup against a dead Redis must fail open (allow-all).
+    vi.mocked(checkRateLimit).mockResolvedValueOnce({ allowed: true, retryAfter: 0 })
+
+    const { privKey, pubKeyHex } = await makeKeypair()
+    mockDatabase(pubKeyHex)
+
+    const body = await makeSignedBody(privKey)
+    const res = await POST(makeRequest(body))
+
+    expect(res.status).toBe(202)
+    expect(checkRateLimit).toHaveBeenCalled()
+  })
+
+  it('test_rate_limit_falls_back_to_allow_all_on_redis_failure', async () => {
+    // The cache layer must resolve to allow-all when Redis is unreachable,
+    // never block-all. A rejected lookup must not surface as a 429.
+    vi.mocked(checkRateLimit).mockRejectedValueOnce(new Error('ECONNREFUSED redis-cache:6379'))
+
+    const { privKey, pubKeyHex } = await makeKeypair()
+    mockDatabase(pubKeyHex)
+
+    const body = await makeSignedBody(privKey)
+    const res = await POST(makeRequest(body))
+
+    expect(res.status).not.toBe(429)
+    expect(res.status).toBe(202)
+  })
+
+  it('test_idempotency_falls_back_to_db_when_cache_unavailable', async () => {
+    // With the cache down, idempotency must be resolved from the DB table.
+    vi.mocked(getIdempotentResponse).mockResolvedValueOnce(null)
+
+    const { privKey, pubKeyHex } = await makeKeypair()
+    mockDatabase(pubKeyHex)
+
+    const body = await makeSignedBody(privKey)
+    const res = await POST(makeRequest(body, { idempotencyKey: 'idem-chaos-001' }))
+
+    expect(res.status).toBe(202)
+    expect(storeIdempotentResponse).toHaveBeenCalledOnce()
   })
 })

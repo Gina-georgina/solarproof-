@@ -16,8 +16,9 @@
 #
 # Exit codes:
 #   0 – all checksums match (or --dry-run mode) and staging is not behind production
-#   1 – one or more checksums differ from the registry, or staging is behind
-#       production (drift detected)
+#   1 – drift detected: one or more checksums differ from the registry, migration
+#       files are missing from the registry, registry rows have no matching file,
+#       or staging is behind production
 #   2 – unexpected error (missing tool, etc.)
 #
 # Environment variables:
@@ -82,6 +83,11 @@ compare_environments() {
 
   if [[ -z "$staging_ref" || -z "$production_ref" ]]; then
     error "STAGING_PROJECT_REF and PRODUCTION_PROJECT_REF must be set for --compare-envs."
+    return 2
+  fi
+
+  if [[ -z "${SUPABASE_ACCESS_TOKEN:-}" ]]; then
+    error "SUPABASE_ACCESS_TOKEN must be set for --compare-envs."
     return 2
   fi
 
@@ -190,14 +196,19 @@ done
 # ---------------------------------------------------------------------------
 # Dry-run: print and exit
 # ---------------------------------------------------------------------------
-if [[ "$DRY_RUN" == true ]] || [[ -z "${DATABASE_URL:-}" ]]; then
-  if [[ -z "${DATABASE_URL:-}" ]]; then
-    warn "DATABASE_URL is not set – running in dry-run mode (no DB comparison)."
-  else
-    info "Dry-run mode – skipping DB comparison."
-  fi
+if [[ "$DRY_RUN" == true ]]; then
+  info "Dry-run mode – skipping DB comparison."
   info "Done (dry-run). ${#MIGRATION_FILES[@]} file(s) listed."
   exit 0
+fi
+
+if [[ -z "${DATABASE_URL:-}" ]]; then
+  if [[ "$COMPARE_ENVS" == true ]]; then
+    warn "DATABASE_URL is not set – skipping migration_registry comparison (running --compare-envs only)."
+  else
+    error "DATABASE_URL is not set. Provide a PostgreSQL connection string or pass --dry-run."
+    exit 2
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -208,39 +219,48 @@ if ! command -v psql &>/dev/null; then
   exit 2
 fi
 
-info "Fetching checksums from migration_registry..."
-
-# Query returns tab-separated (migration_name, checksum) rows, one per line.
-DB_ROWS="$(
-  psql "$DATABASE_URL" --no-psqlrc --tuples-only --no-align \
-    --field-separator=$'\t' \
-    --command="SELECT migration_name, checksum FROM migration_registry ORDER BY migration_name;" \
-  2>&1
-)" || {
-  error "psql query failed. Output:"
-  echo "$DB_ROWS" >&2
-  exit 2
-}
-
 declare -A DB_CHECKSUMS
-while IFS=$'\t' read -r name chk; do
-  # Skip empty lines
-  [[ -z "$name" ]] && continue
-  DB_CHECKSUMS["$name"]="$chk"
-done <<< "$DB_ROWS"
+
+if [[ -n "${DATABASE_URL:-}" ]]; then
+  info "Fetching checksums from migration_registry..."
+
+  # Query returns tab-separated (migration_name, checksum) rows, one per line.
+  DB_ROWS="$(
+    psql "$DATABASE_URL" --no-psqlrc --tuples-only --no-align \
+      --field-separator=$'\t' \
+      --command="SELECT migration_name, checksum FROM migration_registry ORDER BY migration_name;" \
+    2>&1
+  )" || {
+    error "psql query failed. Output:"
+    echo "$DB_ROWS" >&2
+    exit 2
+  }
+
+  while IFS=$'\t' read -r name chk; do
+    # Skip empty lines
+    [[ -z "$name" ]] && continue
+    DB_CHECKSUMS["$name"]="$chk"
+  done <<< "$DB_ROWS"
+fi
 
 # ---------------------------------------------------------------------------
 # Compare local vs. recorded checksums
 # ---------------------------------------------------------------------------
 DRIFT_FOUND=false
+MISSING_FROM_REGISTRY=()
+MISSING_FILES=()
+MISMATCHED=()
 
+if [[ -n "${DATABASE_URL:-}" ]]; then
 info "Comparing local checksums against migration_registry..."
-for filename in "${!LOCAL_CHECKSUMS[@]}"; do
+for filename in $(printf '%s\n' "${!LOCAL_CHECKSUMS[@]}" | sort); do
   local_chk="${LOCAL_CHECKSUMS[$filename]}"
 
   if [[ -z "${DB_CHECKSUMS[$filename]+_}" ]]; then
-    # Not yet registered – informational only (might be a new, unapplied migration)
-    warn "  NOT IN REGISTRY: $filename  (local: $local_chk)"
+    # Migration file exists locally but has no row in migration_registry.
+    error "  MISSING FROM REGISTRY: $filename  (local: $local_chk)"
+    MISSING_FROM_REGISTRY+=("$filename")
+    DRIFT_FOUND=true
   elif [[ "${DB_CHECKSUMS[$filename]}" == "bootstrap" ]]; then
     # Special placeholder set by the migration itself; update with real checksum.
     info "  UPDATING bootstrap entry: $filename"
@@ -251,6 +271,7 @@ for filename in "${!LOCAL_CHECKSUMS[@]}"; do
     error "  DRIFT DETECTED: $filename"
     error "    registry: ${DB_CHECKSUMS[$filename]}"
     error "    local:    $local_chk"
+    MISMATCHED+=("$filename")
     DRIFT_FOUND=true
   else
     info "  OK: $filename"
@@ -258,11 +279,33 @@ for filename in "${!LOCAL_CHECKSUMS[@]}"; do
 done
 
 # Also flag registry entries whose files are gone from the repo
-for db_name in "${!DB_CHECKSUMS[@]}"; do
+for db_name in $(printf '%s\n' "${!DB_CHECKSUMS[@]}" | sort); do
   if [[ -z "${LOCAL_CHECKSUMS[$db_name]+_}" ]]; then
-    warn "  IN REGISTRY BUT FILE MISSING: $db_name"
+    error "  IN REGISTRY BUT FILE MISSING: $db_name"
+    MISSING_FILES+=("$db_name")
+    DRIFT_FOUND=true
   fi
 done
+fi
+
+# ---------------------------------------------------------------------------
+# Drift report
+# ---------------------------------------------------------------------------
+if [[ "$DRIFT_FOUND" == true ]]; then
+  error "Migration drift summary:"
+  if [[ ${#MISSING_FROM_REGISTRY[@]} -gt 0 ]]; then
+    error "  Migration files not recorded in migration_registry (${#MISSING_FROM_REGISTRY[@]}):"
+    for f in "${MISSING_FROM_REGISTRY[@]}"; do error "    - $f"; done
+  fi
+  if [[ ${#MISSING_FILES[@]} -gt 0 ]]; then
+    error "  migration_registry rows with no matching file in supabase/migrations/ (${#MISSING_FILES[@]}):"
+    for f in "${MISSING_FILES[@]}"; do error "    - $f"; done
+  fi
+  if [[ ${#MISMATCHED[@]} -gt 0 ]]; then
+    error "  Checksum mismatches between migration_registry and local files (${#MISMATCHED[@]}):"
+    for f in "${MISMATCHED[@]}"; do error "    - $f"; done
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # Staging vs production comparison (optional)
@@ -286,7 +329,7 @@ fi
 # Final result
 # ---------------------------------------------------------------------------
 if [[ "$DRIFT_FOUND" == true ]]; then
-  error "Schema drift detected – see above. Investigate before deploying."
+  error "Schema drift detected between supabase/migrations/ and migration_registry – see summary above. Investigate before deploying."
   exit 1
 fi
 
@@ -295,7 +338,9 @@ if [[ "$ENV_DRIFT_FOUND" == true ]]; then
   exit 1
 fi
 
-info "All registered migration checksums match. No drift detected."
+if [[ -n "${DATABASE_URL:-}" ]]; then
+  info "All registered migration checksums match. No drift detected."
+fi
 if [[ "$COMPARE_ENVS" == true ]]; then
   info "Staging migration history matches production."
 fi

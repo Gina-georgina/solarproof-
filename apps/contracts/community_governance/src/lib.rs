@@ -83,6 +83,34 @@ pub enum ContractError {
     /// for the given `proposal_id`.  Error code `1` is permanently reserved
     /// for this variant — never renumber it.
     AlreadyVoted = 1,
+    /// `finalize()` was called before the proposal's voting deadline passed.
+    ///
+    /// Raised when `env.ledger().timestamp() < proposal.ends_at`, preventing a
+    /// proposal from being finalized mid-vote.  Error code `2` is permanently
+    /// reserved for this variant — never renumber it.
+    VotingPeriodActive = 2,
+    /// `cancel()` was called by an address other than the original proposer.
+    ///
+    /// Only the address stored in `Proposal.proposer` may cancel a proposal
+    /// (issue #830).  Error code `3` is permanently reserved for this variant.
+    NotProposer = 3,
+    /// `cancel()` was called after the proposal's voting window had already
+    /// closed (`ledger.timestamp() >= proposal.ends_at`).
+    ///
+    /// A proposal may only be cancelled while it is still `Active` and its
+    /// voting deadline has not passed (issue #830).  Error code `4` is
+    /// permanently reserved for this variant.
+    CancelWindowClosed = 4,
+    /// A lifecycle transition was attempted on a proposal that is not in the
+    /// required source status (e.g. cancelling an already-finalized or already
+    /// cancelled proposal).  Error code `5` is permanently reserved.
+    ProposalNotActive = 5,
+    /// `execute()` was called on a `Passed` proposal before the configured
+    /// execution time-lock had elapsed
+    /// (`ledger.timestamp() < passed_at + timelock_seconds`, issue #831).
+    ///
+    /// Error code `6` is permanently reserved for this variant.
+    TimelockActive = 6,
 }
 
 // ---------------------------------------------------------------------------
@@ -101,6 +129,8 @@ pub enum ProposalStatus {
     Rejected,
     /// Voting closed; no votes cast.
     Expired,
+    /// Withdrawn by the original proposer before the voting deadline (issue #830).
+    Cancelled,
     /// Passed proposal has been executed after the timelock.
     Executed,
 }
@@ -127,10 +157,16 @@ pub struct Proposal {
     pub no_votes: u32,
     /// Ledger sequence at which voting closes (inclusive).
     pub end_ledger: u32,
+    /// Ledger timestamp (seconds) at which voting closes (inclusive).
+    /// `finalize()` rejects calls made before this deadline with
+    /// `ContractError::VotingPeriodActive`.
+    pub ends_at: u64,
     /// Current lifecycle status.
     pub status: ProposalStatus,
-    /// Ledger sequence after which the proposal may be executed (set on Passed).
-    pub execute_after: u32,
+    /// Ledger timestamp (seconds) at which the proposal was finalized as
+    /// `Passed`.  `execute()` is rejected with `ContractError::TimelockActive`
+    /// until `ledger.timestamp() >= passed_at + timelock_seconds` (issue #831).
+    pub passed_at: u64,
     /// Ledger sequence at which this proposal was created; used as the token
     /// balance snapshot point for vote-weight calculations (issue #61).
     pub snapshot_ledger: u32,
@@ -164,14 +200,17 @@ pub enum DataKey {
     PendingUpgrade,
     /// Contract version string.
     Version,
-    /// Execution timelock in ledgers (set by set_execution_timelock).
-    ExecuteTimelock,
+    /// Execution time-lock in seconds between a proposal passing and it
+    /// becoming executable (issue #831).  Default: 172 800 s (48 h).
+    TimelockSeconds,
     /// Optional energy-token contract address used for vote-weight queries.
     /// When absent, every vote has weight 1 (backwards compatible).
     TokenContract,
     /// Maximum vote weight per voter (i128). Default: 1_000_000.
     /// Prevents single large holders from dominating the vote.
     VoteWeightCap,
+    /// Maximum allowed proposal duration in days (issue #839). Default: 30.
+    MaxProposalDays,
 }
 
 /// Pending contract upgrade proposal.
@@ -186,8 +225,8 @@ pub struct UpgradeProposal {
 
 /// 48 hours expressed in ledgers (10-second ledger time).
 pub const UPGRADE_TIMELOCK_LEDGERS: u32 = 17_280;
-/// 24 hours expressed in ledgers (10-second ledger time).
-pub const EXECUTE_TIMELOCK_LEDGERS: u32 = 8_640;
+/// Default execution time-lock: 48 hours expressed in seconds (issue #831).
+pub const DEFAULT_TIMELOCK_SECONDS: u64 = 172_800;
 
 const DEFAULT_QUORUM_BPS: u32 = 1_000; // 10%
 const DEFAULT_THRESHOLD_BPS: u32 = 5_100; // 51%
@@ -201,6 +240,13 @@ const DEFAULT_VOTE_WEIGHT_CAP: i128 = 1_000_000;
 /// Maximum number of active proposal IDs returned by `active_proposals()`
 /// (issue #699). Bounds the gas cost of the read-only query.
 pub const MAX_ACTIVE_PROPOSALS: u32 = 100;
+
+/// Maximum number of bitmap words scanned by `get_voter_count()` (issue #835).
+/// Bounds the gas cost of the read-only query.
+pub const MAX_BITMAP_WORDS: u32 = 256;
+
+/// Default maximum proposal duration in days (issue #839).
+pub const DEFAULT_MAX_PROPOSAL_DAYS: u32 = 30;
 
 /// Cooperative governance contract.
 #[contract]
@@ -236,6 +282,30 @@ fn bitmap_set(env: &Env, proposal_id: u32, idx: u32) {
         .set(&key, &(word | (1_u128 << bit)));
 }
 
+/// Counts the number of set bits in the bitmap for `proposal_id`.
+///
+/// Read-only: performs no storage writes. The scan is bounded by
+/// `MAX_BITMAP_WORDS` so the gas cost stays predictable.
+fn bitmap_count(env: &Env, proposal_id: u32) -> u32 {
+    let mut total: u32 = 0;
+    let mut word_idx: u32 = 0;
+    while word_idx < MAX_BITMAP_WORDS {
+        let word: u128 = env
+            .storage()
+            .persistent()
+            .get(&bitmap_key(proposal_id, word_idx))
+            .unwrap_or(0_u128);
+        if word == 0 {
+            // Words are allocated densely from index 0, so the first empty
+            // word marks the end of the populated range.
+            break;
+        }
+        total += word.count_ones();
+        word_idx += 1;
+    }
+    total
+}
+
 /// Return the voter's stable index, registering them if first seen.
 fn voter_index(env: &Env, voter: &Address) -> u32 {
     let key = DataKey::VoterIndex(voter.clone());
@@ -264,14 +334,27 @@ impl CommunityGovernance {
     /// * `admin`                 — administrator address.
     /// * `quorum`                — minimum yes-vote percentage required to pass (1–10000 bps).
     /// * `voting_period_ledgers` — number of ledgers each proposal stays open.
+    /// * `timelock_seconds`      — execution time-lock in seconds between a
+    ///   proposal passing and `execute()` becoming callable (issue #831).
+    ///   `0` disables the delay; `172_800` selects the recommended 48 h window.
     ///
     /// # Panics
     /// * `"already initialized"` if called more than once.
-    pub fn initialize(env: Env, admin: Address, quorum: u32, voting_period_ledgers: u32) {
+    pub fn initialize(
+        env: Env,
+        admin: Address,
+        quorum: u32,
+        voting_period_ledgers: u32,
+        timelock_seconds: u64,
+    ) {
         if env.storage().instance().has(&DataKey::Admin) {
             panic!("already initialized");
         }
         assert!((1..=10_000).contains(&quorum), "quorum_bps must be 1-10000");
+        assert!(
+            timelock_seconds <= 2_592_000,
+            "timelock_seconds must be <= 30 days"
+        );
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
             .instance()
@@ -284,6 +367,9 @@ impl CommunityGovernance {
             .set(&DataKey::VotingPeriod, &voting_period_ledgers);
         env.storage()
             .instance()
+            .set(&DataKey::TimelockSeconds, &timelock_seconds);
+        env.storage()
+            .instance()
             .set(&DataKey::ProposalCount, &0_u32);
         env.storage().instance().set(&DataKey::VoterCount, &0_u32);
         let proposals: Map<u32, Proposal> = Map::new(&env);
@@ -293,6 +379,14 @@ impl CommunityGovernance {
         env.storage()
             .instance()
             .set(&DataKey::Version, &String::from_str(&env, VERSION));
+    }
+
+    /// Returns the maximum allowed proposal duration in days (issue #839).
+    pub fn get_max_proposal_days(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MaxProposalDays)
+            .unwrap_or(DEFAULT_MAX_PROPOSAL_DAYS)
     }
 
     /// Returns the contract version string (e.g. `"1.0.0"`).
@@ -395,6 +489,9 @@ impl CommunityGovernance {
             .get(&DataKey::VotingPeriod)
             .expect("not initialized");
         let snapshot_ledger = env.ledger().sequence();
+        // Voting deadline in seconds: 10-second ledgers (matches the ledger
+        // timelock constants above).
+        let ends_at = env.ledger().timestamp() + u64::from(period) * 10;
         let proposal = Proposal {
             id: count,
             proposer,
@@ -403,6 +500,78 @@ impl CommunityGovernance {
             yes_votes: 0,
             no_votes: 0,
             end_ledger: snapshot_ledger + period,
+            ends_at,
+            status: ProposalStatus::Active,
+            passed_at: 0,
+            snapshot_ledger,
+            yes_weight: 0,
+            no_weight: 0,
+        };
+        let mut proposals: Map<u32, Proposal> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Proposals)
+            .expect("not initialized");
+        proposals.set(count, proposal);
+        env.storage()
+            .instance()
+            .set(&DataKey::ProposalCount, &count);
+        env.storage()
+            .instance()
+            .set(&DataKey::Proposals, &proposals);
+        env.events().publish((symbol_short!("propose"),), count);
+        count
+    }
+
+    /// Submit a new proposal with an explicit duration in days (issue #839).
+    ///
+    /// # Arguments
+    /// * `proposer`    — address submitting the proposal (must authorise).
+    /// * `title`       — short title.
+    /// * `description` — full description.
+    /// * `days`        — proposal duration in days; must not exceed
+    ///   `max_proposal_days` configured at `initialize()`.
+    ///
+    /// # Authorization
+    /// Requires `proposer` authorisation.
+    ///
+    /// # Panics
+    /// * `"days exceeds max_proposal_days"` if `days > max_proposal_days`.
+    ///
+    /// # Returns
+    /// The new proposal's ID.
+    pub fn create_proposal(
+        env: Env,
+        proposer: Address,
+        title: String,
+        description: String,
+        days: u32,
+    ) -> u32 {
+        proposer.require_auth();
+        let max_days: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxProposalDays)
+            .unwrap_or(DEFAULT_MAX_PROPOSAL_DAYS);
+        assert!(days <= max_days, "days exceeds max_proposal_days");
+
+        let mut count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProposalCount)
+            .unwrap_or(0);
+        count += 1;
+        let snapshot_ledger = env.ledger().sequence();
+        // 1 day = 8_640 ledgers (10-second ledger time).
+        let period = days.saturating_mul(8_640);
+        let proposal = Proposal {
+            id: count,
+            proposer,
+            title,
+            description,
+            yes_votes: 0,
+            no_votes: 0,
+            end_ledger: snapshot_ledger.saturating_add(period),
             status: ProposalStatus::Active,
             execute_after: 0,
             snapshot_ledger,
@@ -423,6 +592,16 @@ impl CommunityGovernance {
             .set(&DataKey::Proposals, &proposals);
         env.events().publish((symbol_short!("propose"),), count);
         count
+    }
+
+    /// Returns the number of unique voters that have participated in a
+    /// proposal (issue #835).
+    ///
+    /// Read-only: performs no state mutation. Counts set bits in the
+    /// proposal's voter bitmap, scanning at most `MAX_BITMAP_WORDS` words so
+    /// the gas cost stays bounded. Returns `0` when no votes exist.
+    pub fn get_voter_count(env: Env, proposal_id: u32) -> u32 {
+        bitmap_count(&env, proposal_id)
     }
 
     /// Cast a vote on an active proposal.
@@ -518,7 +697,33 @@ impl CommunityGovernance {
     ///
     /// The cap prevents a single large token holder from unilaterally deciding
     /// the outcome of any proposal.
+    ///
+    /// # Delegation (issue #888)
+    /// The effective weight is the voter's own weight plus the own weight of
+    /// every delegator currently pointing at them.  Delegators' own weights are
+    /// computed with the same base-weight rules (token balance capped, or 1).
     fn compute_vote_weight(env: &Env, voter: &Address) -> i128 {
+        let mut total = Self::base_vote_weight(env, voter);
+
+        let delegators: soroban_sdk::Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Delegators(voter.clone()))
+            .unwrap_or_else(|| soroban_sdk::Vec::new(env));
+
+        for i in 0..delegators.len() {
+            if let Some(delegator) = delegators.get(i) {
+                total += Self::base_vote_weight(env, &delegator);
+            }
+        }
+        total
+    }
+
+    /// Base (non-delegated) vote weight for a single address.
+    ///
+    /// Returns `min(token_balance, cap)` when a `TokenContract` is configured,
+    /// or `1` when no token contract has been set (backwards-compatible mode).
+    fn base_vote_weight(env: &Env, voter: &Address) -> i128 {
         let cap: i128 = env
             .storage()
             .instance()
@@ -542,10 +747,146 @@ impl CommunityGovernance {
         }
     }
 
+    // ── vote delegation (issue #888) ──────────────────────────────────────────
+
+    /// Delegate the caller's voting weight to `delegatee`.
+    ///
+    /// After a successful call, `delegatee`'s effective vote weight includes
+    /// the delegator's base weight.  Delegation may be changed at any time by
+    /// calling `delegate` again, and revoked with `revoke_delegation`.
+    ///
+    /// # Arguments
+    /// * `delegator` — address delegating its weight (must authorise).
+    /// * `delegatee` — address receiving the delegated weight.
+    ///
+    /// # Authorization
+    /// Requires `delegator` authorisation.
+    ///
+    /// # Panics
+    /// * `"cannot delegate to self"` if `delegator == delegatee`.
+    /// * `"delegation cycle"` if following the delegation chain from
+    ///   `delegatee` reaches `delegator`.
+    ///
+    /// # Events
+    /// Emits `(topic: "delegate", data: (delegator, delegatee))`.
+    pub fn delegate(env: Env, delegator: Address, delegatee: Address) {
+        delegator.require_auth();
+        assert!(delegator != delegatee, "cannot delegate to self");
+
+        // Walk the chain starting at `delegatee`; if we reach `delegator` a
+        // cycle would be created.  The chain is finite because each address
+        // has at most one outgoing delegation.
+        let mut cursor = delegatee.clone();
+        loop {
+            if cursor == delegator {
+                panic!("delegation cycle");
+            }
+            match env
+                .storage()
+                .instance()
+                .get::<_, Address>(&DataKey::Delegate(cursor.clone()))
+            {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+
+        // Remove any previous delegation from this delegator.
+        if let Some(old_delegatee) = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::Delegate(delegator.clone()))
+        {
+            Self::remove_delegator(&env, &old_delegatee, &delegator);
+        }
+
+        // Record the new delegation.
+        env.storage()
+            .instance()
+            .set(&DataKey::Delegate(delegator.clone()), &delegatee);
+        let mut list: soroban_sdk::Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Delegators(delegatee.clone()))
+            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+        list.push_back(delegator.clone());
+        env.storage()
+            .instance()
+            .set(&DataKey::Delegators(delegatee.clone()), &list);
+
+        env.events()
+            .publish((symbol_short!("delegate"),), (delegator, delegatee));
+    }
+
+    /// Revoke the caller's current delegation, if any.
+    ///
+    /// After revocation the delegator's weight is no longer counted towards
+    /// any delegatee.  Calling this when no delegation exists is a no-op.
+    ///
+    /// # Authorization
+    /// Requires `delegator` authorisation.
+    ///
+    /// # Events
+    /// Emits `(topic: "revoke", data: delegator)` when a delegation existed.
+    pub fn revoke_delegation(env: Env, delegator: Address) {
+        delegator.require_auth();
+        if let Some(old_delegatee) = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::Delegate(delegator.clone()))
+        {
+            Self::remove_delegator(&env, &old_delegatee, &delegator);
+            env.storage()
+                .instance()
+                .remove(&DataKey::Delegate(delegator.clone()));
+            env.events()
+                .publish((symbol_short!("revoke"),), delegator);
+        }
+    }
+
+    /// Returns the address `delegator` currently delegates to, if any.
+    pub fn get_delegate(env: Env, delegator: Address) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Delegate(delegator))
+    }
+
+    /// Returns the list of addresses currently delegating to `delegatee`.
+    pub fn get_delegators(env: Env, delegatee: Address) -> soroban_sdk::Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Delegators(delegatee))
+            .unwrap_or_else(|| soroban_sdk::Vec::new(&env))
+    }
+
+    /// Remove `delegator` from `delegatee`'s delegator list, if present.
+    fn remove_delegator(env: &Env, delegatee: &Address, delegator: &Address) {
+        let key = DataKey::Delegators(delegatee.clone());
+        if let Some(list) = env
+            .storage()
+            .instance()
+            .get::<_, soroban_sdk::Vec<Address>>(&key)
+        {
+            let mut filtered: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(env);
+            for i in 0..list.len() {
+                if let Some(addr) = list.get(i) {
+                    if &addr != delegator {
+                        filtered.push_back(addr);
+                    }
+                }
+            }
+            env.storage().instance().set(&key, &filtered);
+        }
+    }
+
     /// Finalise a proposal after its voting period has ended.
     ///
     /// Outcome: `yes_votes * 100 / total >= quorum` → Passed, else Rejected.
     /// If no votes were cast → Expired.
+    ///
+    /// # Errors
+    /// * `ContractError::VotingPeriodActive` if the ledger timestamp is still
+    ///   before `proposal.ends_at` (voting has not closed yet).
     ///
     /// # Panics
     /// * `"proposal not found"` if `proposal_id` does not exist.
@@ -554,7 +895,7 @@ impl CommunityGovernance {
     ///
     /// # Events
     /// Emits `(topic: "final", data: (proposal_id, status))`.
-    pub fn finalize(env: Env, proposal_id: u32) {
+    pub fn finalize(env: Env, proposal_id: u32) -> Result<(), ContractError> {
         let mut proposals: Map<u32, Proposal> = env
             .storage()
             .instance()
@@ -562,6 +903,11 @@ impl CommunityGovernance {
             .expect("not initialized");
         let mut p = proposals.get(proposal_id).expect("proposal not found");
         assert!(p.status == ProposalStatus::Active, "already finalized");
+        // Expiry enforcement (issue #890): a proposal cannot be finalized
+        // while its voting deadline is still in the future.
+        if env.ledger().timestamp() < p.ends_at {
+            return Err(ContractError::VotingPeriodActive);
+        }
         assert!(env.ledger().sequence() > p.end_ledger, "voting still open");
 
         let quorum_bps: u32 = env
@@ -590,12 +936,9 @@ impl CommunityGovernance {
             && p.yes_weight * 10_000 / total_weight >= threshold_bps_i128
             && total_head_i128 * 10_000 >= quorum_bps_i128
         {
-            let timelock: u32 = env
-                .storage()
-                .instance()
-                .get(&DataKey::ExecuteTimelock)
-                .unwrap_or(EXECUTE_TIMELOCK_LEDGERS);
-            p.execute_after = env.ledger().sequence() + timelock;
+            // Record when the proposal passed so execute() can enforce the
+            // configured time-lock delay (issue #831).
+            p.passed_at = env.ledger().timestamp();
             ProposalStatus::Passed
         } else {
             ProposalStatus::Rejected
@@ -607,6 +950,66 @@ impl CommunityGovernance {
             .set(&DataKey::Proposals, &proposals);
         env.events()
             .publish((symbol_short!("final"),), (proposal_id, p.status));
+        Ok(())
+    }
+
+    /// Cancel an `Active` proposal before its voting deadline (issue #830).
+    ///
+    /// Lets the original proposer withdraw a proposal — e.g. after spotting a
+    /// mistake in its title/description — without waiting for the voting period
+    /// to run out.  Cancellation is final: a cancelled proposal can no longer
+    /// receive votes, be finalized, or be executed.
+    ///
+    /// # Arguments
+    /// * `proposer`    — address attempting the cancellation (must authorise).
+    /// * `proposal_id` — ID of the proposal to cancel.
+    ///
+    /// # Authorization
+    /// Requires `proposer` authorisation, and `proposer` must equal the address
+    /// that originally submitted the proposal.
+    ///
+    /// # Errors
+    /// * `ContractError::NotProposer` if the caller is not the original proposer.
+    /// * `ContractError::ProposalNotActive` if the proposal has already been
+    ///   finalized, cancelled or executed.
+    /// * `ContractError::CancelWindowClosed` if `ledger.timestamp()` has already
+    ///   reached `proposal.ends_at` — once voting has closed, the regular
+    ///   finalize path decides the outcome instead.
+    ///
+    /// # Panics
+    /// * `"proposal not found"` if `proposal_id` does not exist.
+    ///
+    /// # Events
+    /// Emits `ProposalCancelled` — topic `symbol_short!("cancel")`, data
+    /// `(proposal_id, proposer)`.
+    pub fn cancel(env: Env, proposer: Address, proposal_id: u32) -> Result<(), ContractError> {
+        proposer.require_auth();
+
+        let mut proposals: Map<u32, Proposal> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Proposals)
+            .expect("not initialized");
+        let mut p = proposals.get(proposal_id).expect("proposal not found");
+
+        if p.proposer != proposer {
+            return Err(ContractError::NotProposer);
+        }
+        if p.status != ProposalStatus::Active {
+            return Err(ContractError::ProposalNotActive);
+        }
+        if env.ledger().timestamp() >= p.ends_at {
+            return Err(ContractError::CancelWindowClosed);
+        }
+
+        p.status = ProposalStatus::Cancelled;
+        proposals.set(proposal_id, p);
+        env.storage()
+            .instance()
+            .set(&DataKey::Proposals, &proposals);
+        env.events()
+            .publish((symbol_short!("cancel"),), (proposal_id, proposer));
+        Ok(())
     }
 
     // ── upgrade mechanism ─────────────────────────────────────────────────────
@@ -705,11 +1108,15 @@ impl CommunityGovernance {
         env.storage().instance().get(&DataKey::PendingUpgrade)
     }
 
-    /// Set the execution timelock (in ledgers). Admin-only.
+    /// Set the execution time-lock in seconds (issue #831). Admin-only.
+    ///
+    /// Applies to proposals finalized after the change; already-`Passed`
+    /// proposals keep the delay that was configured when they passed.
     ///
     /// # Panics
-    /// * `"timelock must be > 0"` if `ledgers` is zero.
-    pub fn set_execution_timelock(env: Env, admin: Address, ledgers: u32) {
+    /// * `"timelock_seconds must be >= 1"` if `seconds` is zero.
+    /// * `"timelock_seconds must be <= 30 days"` if `seconds` exceeds 30 days.
+    pub fn set_timelock_seconds(env: Env, admin: Address, seconds: u64) {
         let stored_admin: Address = env
             .storage()
             .instance()
@@ -717,18 +1124,22 @@ impl CommunityGovernance {
             .expect("not initialized");
         assert!(admin == stored_admin, "not admin");
         admin.require_auth();
-        assert!(ledgers > 0, "timelock must be > 0");
+        assert!(seconds >= 1, "timelock_seconds must be >= 1");
+        assert!(seconds <= 2_592_000, "timelock_seconds must be <= 30 days");
         env.storage()
             .instance()
-            .set(&DataKey::ExecuteTimelock, &ledgers);
+            .set(&DataKey::TimelockSeconds, &seconds);
+        env.events()
+            .publish((symbol_short!("tml_set"),), seconds);
     }
 
-    /// Returns the current execution timelock in ledgers (default: `8640` ≈ 24 h).
-    pub fn get_execution_timelock(env: Env) -> u32 {
+    /// Returns the current execution time-lock in seconds
+    /// (default: `172_800` ≈ 48 h).
+    pub fn get_timelock_seconds(env: Env) -> u64 {
         env.storage()
             .instance()
-            .get(&DataKey::ExecuteTimelock)
-            .unwrap_or(EXECUTE_TIMELOCK_LEDGERS)
+            .get(&DataKey::TimelockSeconds)
+            .unwrap_or(DEFAULT_TIMELOCK_SECONDS)
     }
 
     // ── vote-weight configuration (issue #61) ─────────────────────────────────
@@ -762,11 +1173,12 @@ impl CommunityGovernance {
         env.storage().instance().get(&DataKey::TokenContract)
     }
 
-    /// Set the maximum vote weight per voter (issue #61).
+    /// Set the maximum vote weight per voter (issue #61, #833).
     ///
     /// Any voter whose token balance exceeds `cap` is counted as if they hold
     /// exactly `cap` tokens.  This prevents single large holders from dominating
-    /// governance outcomes.
+    /// governance outcomes.  The cap is stored in instance storage and read by
+    /// `vote()` on every call, so it can be tuned without a contract upgrade.
     ///
     /// # Arguments
     /// * `cap` — maximum weight per voter; must be ≥ 1.
@@ -777,6 +1189,9 @@ impl CommunityGovernance {
     /// # Panics
     /// * `"cap must be >= 1"` if `cap` is zero.
     /// * `"not initialized"` if the contract has not been initialised.
+    ///
+    /// # Events
+    /// Emits `(topic: "vw_cap", data: cap)`.
     pub fn set_vote_weight_cap(env: Env, admin: Address, cap: i128) {
         let stored_admin: Address = env
             .storage()
@@ -789,6 +1204,7 @@ impl CommunityGovernance {
         env.storage()
             .instance()
             .set(&DataKey::VoteWeightCap, &cap);
+        env.events().publish((symbol_short!("vw_cap"),), cap);
     }
 
     /// Returns the current vote weight cap (default: `1_000_000`).
@@ -799,19 +1215,27 @@ impl CommunityGovernance {
             .unwrap_or(DEFAULT_VOTE_WEIGHT_CAP)
     }
 
-    /// Execute a passed proposal after its timelock has elapsed.
+    /// Execute a passed proposal after its execution time-lock has elapsed.
     ///
     /// Marks the proposal as `Executed` and emits an event. The caller is
     /// responsible for any on-chain action the proposal encodes.
     ///
+    /// A configurable delay (issue #831) separates the moment a proposal is
+    /// finalized as `Passed` (`passed_at`) from the moment it becomes
+    /// executable, giving stakeholders time to review the outcome and exit
+    /// before any on-chain effect takes place.
+    ///
+    /// # Errors
+    /// * `ContractError::TimelockActive` if
+    ///   `env.ledger().timestamp() < proposal.passed_at + timelock_seconds`.
+    ///
     /// # Panics
     /// * `"proposal not found"` if `proposal_id` does not exist.
     /// * `"proposal not passed"` if the proposal is not in `Passed` status.
-    /// * `"timelock not elapsed"` if `execute_after` has not been reached.
     ///
     /// # Events
     /// Emits `(topic: "exec", data: proposal_id)`.
-    pub fn execute(env: Env, proposal_id: u32) {
+    pub fn execute(env: Env, proposal_id: u32) -> Result<(), ContractError> {
         let mut proposals: Map<u32, Proposal> = env
             .storage()
             .instance()
@@ -819,16 +1243,24 @@ impl CommunityGovernance {
             .expect("not initialized");
         let mut p = proposals.get(proposal_id).expect("proposal not found");
         assert!(p.status == ProposalStatus::Passed, "proposal not passed");
-        assert!(
-            env.ledger().sequence() >= p.execute_after,
-            "timelock not elapsed"
-        );
+
+        let timelock_seconds: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TimelockSeconds)
+            .unwrap_or(DEFAULT_TIMELOCK_SECONDS);
+        let executable_at = p.passed_at.saturating_add(timelock_seconds);
+        if env.ledger().timestamp() < executable_at {
+            return Err(ContractError::TimelockActive);
+        }
+
         p.status = ProposalStatus::Executed;
         proposals.set(proposal_id, p);
         env.storage()
             .instance()
             .set(&DataKey::Proposals, &proposals);
         env.events().publish((symbol_short!("exec"),), proposal_id);
+        Ok(())
     }
 
     /// Returns the proposal with the given ID, or `None` if it does not exist.
@@ -938,7 +1370,7 @@ mod tests {
         let id = env.register(CommunityGovernance, ());
         let client = CommunityGovernanceClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin, &100_u32, &100_u32);
+        client.initialize(&admin, &100_u32, &100_u32, &0_u64);
         (env, admin, client)
     }
 
@@ -957,7 +1389,7 @@ mod tests {
         let id = env.register(CommunityGovernance, ());
         let client = CommunityGovernanceClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin, &2_500_u32, &100_u32);
+        client.initialize(&admin, &2_500_u32, &100_u32, &0_u64);
         assert_eq!(client.get_quorum_bps(), 2_500);
         assert_eq!(client.get_threshold_bps(), 5_100); // default threshold
     }
@@ -969,7 +1401,7 @@ mod tests {
         env.mock_all_auths();
         let id = env.register(CommunityGovernance, ());
         let client = CommunityGovernanceClient::new(&env, &id);
-        client.initialize(&Address::generate(&env), &0_u32, &100_u32);
+        client.initialize(&Address::generate(&env), &0_u32, &100_u32, &0_u64);
     }
 
     /// Exactly at quorum: 1 yes out of 1 total, quorum_bps=10000 (100%) → Passed
@@ -981,7 +1413,7 @@ mod tests {
         let client = CommunityGovernanceClient::new(&env, &id);
         let admin = Address::generate(&env);
         // quorum_bps=1 (0.01%) — any single vote satisfies quorum
-        client.initialize(&admin, &1_u32, &100_u32);
+        client.initialize(&admin, &1_u32, &100_u32, &0_u64);
         let proposer = Address::generate(&env);
         let pid = client.propose(
             &proposer,
@@ -990,6 +1422,7 @@ mod tests {
         );
         client.vote(&Address::generate(&env), &pid, &true);
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&pid);
         assert_eq!(client.get_proposal(&pid).unwrap().status, ProposalStatus::Passed);
     }
@@ -1002,7 +1435,7 @@ mod tests {
         let id = env.register(CommunityGovernance, ());
         let client = CommunityGovernanceClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin, &5_000_u32, &100_u32);
+        client.initialize(&admin, &5_000_u32, &100_u32, &0_u64);
         let proposer = Address::generate(&env);
         let pid = client.propose(
             &proposer,
@@ -1011,6 +1444,7 @@ mod tests {
         );
         // No votes cast — total=0 → Expired
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&pid);
         assert_eq!(client.get_proposal(&pid).unwrap().status, ProposalStatus::Expired);
     }
@@ -1103,6 +1537,7 @@ mod tests {
         client.vote(&Address::generate(&env), &id, &true);
         client.vote(&Address::generate(&env), &id, &true);
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(
             client.get_proposal(&id).unwrap().status,
@@ -1184,6 +1619,7 @@ mod tests {
         }
 
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(
             client.get_proposal(&id).unwrap().status,
@@ -1220,7 +1656,7 @@ mod tests {
         env.mock_all_auths();
         let id = env.register(CommunityGovernance, ());
         let client = CommunityGovernanceClient::new(&env, &id);
-        client.initialize(&Address::generate(&env), &1_000_u32, &1_100_u32);
+        client.initialize(&Address::generate(&env), &1_000_u32, &1_100_u32, &0_u64);
 
         let proposer = Address::generate(&env);
         let pid = client.propose(
@@ -1289,10 +1725,21 @@ mod tests {
         client.execute_upgrade(&admin);
     }
 
-    // ── proposal execution timelock tests ─────────────────────────────────────
+    // ── proposal execution timelock tests (issue #831) ────────────────────────
 
-    /// Helper: create a passed proposal (voting period = 100 ledgers, 2 yes votes).
-    fn pass_proposal(env: &Env, client: &CommunityGovernanceClient<'_>) -> u32 {
+    /// Helper: deploy governance with a configurable execution time-lock.
+    fn setup_with_timelock(seconds: u64) -> (Env, Address, CommunityGovernanceClient<'static>) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(CommunityGovernance, ());
+        let client = CommunityGovernanceClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin, &100_u32, &100_u32, &seconds);
+        (env, admin, client)
+    }
+
+    /// Helper: create and finalize a Passed proposal under `client`.
+    fn pass_proposal_with(client: &CommunityGovernanceClient<'_>, env: &Env) -> u32 {
         let proposer = Address::generate(env);
         let id = client.propose(
             &proposer,
@@ -1302,30 +1749,118 @@ mod tests {
         client.vote(&Address::generate(env), &id, &true);
         client.vote(&Address::generate(env), &id, &true);
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         id
     }
 
+    /// Execution before the configured time-lock expires returns
+    /// ContractError::TimelockActive and leaves the proposal Passed (issue #831).
     #[test]
-    #[should_panic(expected = "timelock not elapsed")]
-    fn test_execute_before_timelock_panics() {
-        let (env, _admin, client) = setup();
-        let id = pass_proposal(&env, &client);
-        // execute_after = finalize_ledger + 8640; we are still at finalize_ledger
-        client.execute(&id);
+    fn test_execute_before_timelock_returns_timelock_active() {
+        let (env, _admin, client) = setup_with_timelock(172_800_u64);
+        let id = pass_proposal_with(&client, &env);
+
+        let err = client.try_execute(&id).unwrap_err();
+        assert_eq!(
+            err.unwrap(),
+            ContractError::TimelockActive,
+            "execute() before passed_at + timelock_seconds must return TimelockActive"
+        );
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Passed,
+            "proposal must remain Passed while the time-lock is active"
+        );
     }
 
+    /// Execution succeeds once ledger.timestamp() >= passed_at + timelock_seconds.
     #[test]
     fn test_execute_after_timelock_succeeds() {
-        let (env, _admin, client) = setup();
-        let id = pass_proposal(&env, &client);
+        let (env, _admin, client) = setup_with_timelock(172_800_u64);
+        let id = pass_proposal_with(&client, &env);
+        let passed_at = client.get_proposal(&id).unwrap().passed_at;
         env.ledger()
-            .with_mut(|l| l.sequence_number += EXECUTE_TIMELOCK_LEDGERS);
+            .with_mut(|l| l.timestamp = passed_at + 172_800);
         client.execute(&id);
         assert_eq!(
             client.get_proposal(&id).unwrap().status,
             ProposalStatus::Executed
         );
+    }
+
+    /// A zero time-lock keeps the historical immediate-execution behaviour.
+    #[test]
+    fn test_execute_with_zero_timelock_is_immediate() {
+        let (env, _admin, client) = setup_with_timelock(0_u64);
+        let id = pass_proposal_with(&client, &env);
+        client.execute(&id);
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Executed
+        );
+    }
+
+    /// get_timelock_seconds returns the value configured at initialize().
+    #[test]
+    fn test_initialize_stores_timelock_seconds() {
+        let (_env, _admin, client) = setup_with_timelock(86_400_u64);
+        assert_eq!(client.get_timelock_seconds(), 86_400_u64);
+    }
+
+    /// Admin can retune the time-lock; the change applies to future proposals.
+    #[test]
+    fn test_set_timelock_seconds_configurable() {
+        let (env, admin, client) = setup_with_timelock(0_u64);
+        client.set_timelock_seconds(&admin, &500_u64);
+        assert_eq!(client.get_timelock_seconds(), 500_u64);
+
+        let id = pass_proposal_with(&client, &env);
+        let passed_at = client.get_proposal(&id).unwrap().passed_at;
+        // 500 s delay still active just before the boundary.
+        env.ledger()
+            .with_mut(|l| l.timestamp = passed_at + 499);
+        assert_eq!(
+            client.try_execute(&id).unwrap_err().unwrap(),
+            ContractError::TimelockActive
+        );
+        env.ledger()
+            .with_mut(|l| l.timestamp = passed_at + 500);
+        client.execute(&id);
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Executed
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "timelock_seconds must be >= 1")]
+    fn test_set_timelock_seconds_zero_panics() {
+        let (_env, admin, client) = setup_with_timelock(0_u64);
+        client.set_timelock_seconds(&admin, &0_u64);
+    }
+
+    #[test]
+    #[should_panic(expected = "timelock_seconds must be <= 30 days")]
+    fn test_initialize_timelock_over_30_days_panics() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(CommunityGovernance, ());
+        let client = CommunityGovernanceClient::new(&env, &id);
+        client.initialize(
+            &Address::generate(&env),
+            &100_u32,
+            &100_u32,
+            &(2_592_001_u64),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "not admin")]
+    fn test_non_admin_cannot_set_timelock_seconds() {
+        let (env, _admin, client) = setup_with_timelock(0_u64);
+        let rogue = Address::generate(&env);
+        client.set_timelock_seconds(&rogue, &500_u64);
     }
 
     #[test]
@@ -1339,30 +1874,9 @@ mod tests {
             &String::from_str(&env, "D"),
         );
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id); // Expired (no votes)
         client.execute(&id);
-    }
-
-    #[test]
-    fn test_set_execution_timelock_configurable() {
-        let (env, admin, client) = setup();
-        client.set_execution_timelock(&admin, &500_u32);
-        assert_eq!(client.get_execution_timelock(), 500);
-        let id = pass_proposal(&env, &client);
-        // timelock is now 500 ledgers; advance exactly 500
-        env.ledger().with_mut(|l| l.sequence_number += 500);
-        client.execute(&id);
-        assert_eq!(
-            client.get_proposal(&id).unwrap().status,
-            ProposalStatus::Executed
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "timelock must be > 0")]
-    fn test_set_execution_timelock_zero_panics() {
-        let (_env, admin, client) = setup();
-        client.set_execution_timelock(&admin, &0_u32);
     }
 
     // ── proposal lifecycle: quorum / rejection / expiry ───────────────────────
@@ -1382,6 +1896,7 @@ mod tests {
         client.vote(&Address::generate(&env), &id, &false);
         client.vote(&Address::generate(&env), &id, &false);
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(
             client.get_proposal(&id).unwrap().status,
@@ -1403,6 +1918,7 @@ mod tests {
             &String::from_str(&env, "D"),
         );
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(
             client.get_proposal(&id).unwrap().status,
@@ -1438,7 +1954,59 @@ mod tests {
             &String::from_str(&env, "T"),
             &String::from_str(&env, "D"),
         );
+        // Advance the ledger sequence past end_ledger but leave the timestamp
+        // before ends_at so the expiry check passes and the sequence check fires.
+        env.ledger().with_mut(|l| l.sequence_number += 101);
         client.finalize(&id); // voting period not over yet
+    }
+
+    /// Premature finalization (issue #890): while the ledger timestamp is
+    /// before `proposal.ends_at`, finalize() returns VotingPeriodActive.
+    #[test]
+    fn test_finalize_before_deadline_returns_voting_period_active() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        // Advance the ledger sequence past end_ledger but keep the timestamp
+        // before ends_at — a minter must not be able to finalize mid-vote.
+        env.ledger().with_mut(|l| l.sequence_number += 101);
+        let err = client.try_finalize(&id).unwrap_err();
+        assert_eq!(
+            err.unwrap(),
+            ContractError::VotingPeriodActive,
+            "finalize before ends_at must return ContractError::VotingPeriodActive"
+        );
+        // Proposal must remain Active.
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Active
+        );
+    }
+
+    /// Once the ledger timestamp reaches ends_at, finalize() succeeds.
+    #[test]
+    fn test_finalize_at_deadline_succeeds() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        let ends_at = client.get_proposal(&id).unwrap().ends_at;
+        env.ledger().with_mut(|l| {
+            l.sequence_number += 101;
+            l.timestamp = ends_at;
+        });
+        client.finalize(&id);
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Expired
+        );
     }
 
     /// Finalising an already-finalised proposal must panic.
@@ -1453,8 +2021,191 @@ mod tests {
             &String::from_str(&env, "D"),
         );
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         client.finalize(&id); // second call must panic
+    }
+
+    // ── proposal cancellation tests (issue #830) ──────────────────────────────
+
+    /// Valid cancellation: the original proposer cancels an Active proposal
+    /// before its voting deadline; status becomes Cancelled and the
+    /// ProposalCancelled event is emitted.
+    #[test]
+    fn test_cancel_by_proposer_sets_cancelled_and_emits_event() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "Wrong title"),
+            &String::from_str(&env, "Submitted by mistake"),
+        );
+
+        client.cancel(&proposer, &id);
+
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Cancelled
+        );
+
+        let events = env.events().all();
+        let cancel_event = events.iter().find(|(_, topics, _)| {
+            topics == &soroban_sdk::vec![&env, soroban_sdk::IntoVal::<Env, soroban_sdk::Val>::into_val(&symbol_short!("cancel"), &env)]
+        });
+        let (_, _, data) = cancel_event.expect("ProposalCancelled event not emitted");
+        let (cancelled_id, canceller): (u32, Address) =
+            soroban_sdk::FromVal::from_val(&env, &data);
+        assert_eq!(cancelled_id, id);
+        assert_eq!(canceller, proposer);
+    }
+
+    /// Invalid cancellation: an address other than the original proposer
+    /// receives ContractError::NotProposer and the proposal stays Active.
+    #[test]
+    fn test_cancel_by_non_proposer_returns_not_proposer() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        let rogue = Address::generate(&env);
+
+        assert_eq!(
+            client.try_cancel(&rogue, &id).unwrap_err().unwrap(),
+            ContractError::NotProposer,
+            "only the original proposer may cancel a proposal"
+        );
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Active
+        );
+    }
+
+    /// Invalid cancellation: once the voting deadline (`ends_at`) has passed the
+    /// cancel window is closed and ContractError::CancelWindowClosed is
+    /// returned — finalize() decides the outcome instead.
+    #[test]
+    fn test_cancel_after_voting_deadline_returns_cancel_window_closed() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        let ends_at = client.get_proposal(&id).unwrap().ends_at;
+        env.ledger().with_mut(|l| {
+            l.sequence_number += 101;
+            l.timestamp = ends_at;
+        });
+
+        assert_eq!(
+            client.try_cancel(&proposer, &id).unwrap_err().unwrap(),
+            ContractError::CancelWindowClosed,
+            "cancel() must be rejected once ends_at has been reached"
+        );
+        assert_eq!(
+            client.get_proposal(&id).unwrap().status,
+            ProposalStatus::Active
+        );
+    }
+
+    /// Invalid cancellation: a proposal that has already been finalized is no
+    /// longer Active, so cancelling it returns ProposalNotActive.
+    #[test]
+    fn test_cancel_after_finalize_returns_proposal_not_active() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
+        client.finalize(&id); // Expired (no votes)
+
+        assert_eq!(
+            client.try_cancel(&proposer, &id).unwrap_err().unwrap(),
+            ContractError::ProposalNotActive,
+            "finalized proposals cannot be cancelled"
+        );
+    }
+
+    /// Double cancellation is rejected: the proposal is no longer Active.
+    #[test]
+    fn test_cancel_twice_returns_proposal_not_active() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        client.cancel(&proposer, &id);
+
+        assert_eq!(
+            client.try_cancel(&proposer, &id).unwrap_err().unwrap(),
+            ContractError::ProposalNotActive,
+            "a cancelled proposal cannot be cancelled again"
+        );
+    }
+
+    /// A cancelled proposal is terminal: voting, finalizing and executing on it
+    /// are all rejected.
+    #[test]
+    #[should_panic(expected = "proposal not active")]
+    fn test_cancelled_proposal_rejects_vote() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        client.cancel(&proposer, &id);
+        client.vote(&Address::generate(&env), &id, &true);
+    }
+
+    #[test]
+    #[should_panic(expected = "already finalized")]
+    fn test_cancelled_proposal_rejects_finalize() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        client.cancel(&proposer, &id);
+        env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
+        client.finalize(&id);
+    }
+
+    #[test]
+    #[should_panic(expected = "proposal not passed")]
+    fn test_cancelled_proposal_rejects_execute() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "T"),
+            &String::from_str(&env, "D"),
+        );
+        client.cancel(&proposer, &id);
+        client.execute(&id);
+    }
+
+    /// Cancelling a non-existent proposal panics with "proposal not found".
+    #[test]
+    #[should_panic(expected = "proposal not found")]
+    fn test_cancel_nonexistent_proposal_panics() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        client.cancel(&proposer, &99_u32);
     }
 
     /// proposal_count increments correctly across multiple proposals.
@@ -1538,6 +2289,7 @@ mod tests {
 
         // Finalize id2 and id4 so they are no longer Active.
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id2);
         client.finalize(&id4);
 
@@ -1592,6 +2344,7 @@ mod tests {
         client.vote(&Address::generate(&env), &id, &false);
         client.vote(&Address::generate(&env), &id, &false);
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(
             client.get_proposal(&id).unwrap().status,
@@ -1647,6 +2400,7 @@ mod tests {
         let proposer = Address::generate(&env);
         let id = client.propose(&proposer, &String::from_str(&env, "Test"), &String::from_str(&env, "Desc"));
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(client.get_proposal(&id).unwrap().status, ProposalStatus::Expired);
     }
@@ -1705,6 +2459,7 @@ mod tests {
         client.vote(&Address::generate(&env), &id, &true);
         client.vote(&Address::generate(&env), &id, &true);
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         let events = env.events().all();
         let final_event = events.iter().find(|(_, topics, _)| {
@@ -1728,9 +2483,9 @@ mod tests {
         client.vote(&Address::generate(&env), &id, &true);
         client.vote(&Address::generate(&env), &id, &true);
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
-        env.ledger()
-            .with_mut(|l| l.sequence_number += EXECUTE_TIMELOCK_LEDGERS);
+        // setup() initializes with timelock_seconds = 0 → immediate execution.
         client.execute(&id);
         let events = env.events().all();
         let exec_event = events.iter().find(|(_, topics, _)| {
@@ -1802,6 +2557,69 @@ mod tests {
         assert_eq!(client.get_vote_weight_cap(), 500_000_i128);
     }
 
+    /// set_vote_weight_cap emits a VoteWeightCapUpdated ("vw_cap") event.
+    #[test]
+    fn test_set_vote_weight_cap_emits_event() {
+        let (env, admin, client) = setup();
+        client.set_vote_weight_cap(&admin, &250_000_i128);
+        let events = env.events().all();
+        let cap_event = events.iter().find(|(_, topics, _)| {
+            topics
+                == &soroban_sdk::vec![
+                    &env,
+                    soroban_sdk::IntoVal::<Env, soroban_sdk::Val>::into_val(
+                        &symbol_short!("vw_cap"),
+                        &env
+                    )
+                ]
+        });
+        let (_, _, data) = cap_event.expect("vw_cap event not emitted");
+        let new_cap: i128 = soroban_sdk::FromVal::from_val(&env, &data);
+        assert_eq!(new_cap, 250_000_i128);
+    }
+
+    /// Changing the cap affects subsequent votes (issue #833).
+    #[test]
+    fn test_vote_uses_updated_vote_weight_cap() {
+        use energy_token::{EnergyToken, EnergyTokenClient};
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let token_id = env.register(EnergyToken, ());
+        let token_client = EnergyTokenClient::new(&env, &token_id);
+        let token_admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+        token_client.initialize(&token_admin, &minter);
+
+        let gov_id = env.register(CommunityGovernance, ());
+        let gov_client = CommunityGovernanceClient::new(&env, &gov_id);
+        let gov_admin = Address::generate(&env);
+        gov_client.initialize(&gov_admin, &100_u32, &100_u32, &0_u64);
+        gov_client.set_token_contract(&gov_admin, &token_id);
+
+        let whale = Address::generate(&env);
+        token_client.mint(&whale, &2_000_000_i128);
+
+        let proposer = Address::generate(&env);
+        let id = gov_client.propose(
+            &proposer,
+            &String::from_str(&env, "Cap change"),
+            &String::from_str(&env, "Vote after cap update"),
+        );
+
+        // Lower the cap before the vote; the whale's weight must be clamped.
+        gov_client.set_vote_weight_cap(&gov_admin, &100_000_i128);
+        gov_client.vote(&whale, &id, &true);
+
+        let p = gov_client.get_proposal(&id).unwrap();
+        assert_eq!(
+            p.yes_weight, 100_000_i128,
+            "vote must use the updated cap of 100_000"
+        );
+        assert_eq!(p.yes_votes, 1);
+    }
+
     /// The default vote weight cap is DEFAULT_VOTE_WEIGHT_CAP = 1_000_000.
     #[test]
     fn test_default_vote_weight_cap() {
@@ -1869,6 +2687,7 @@ mod tests {
         client.vote(&Address::generate(&env), &id, &false);
 
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(client.get_proposal(&id).unwrap().status, ProposalStatus::Passed);
     }
@@ -1884,6 +2703,7 @@ mod tests {
             &String::from_str(&env, "Expired"),
         );
         env.ledger().with_mut(|l| l.sequence_number += 101);
+        env.ledger().with_mut(|l| l.timestamp += 1_010);
         client.finalize(&id);
         assert_eq!(client.get_proposal(&id).unwrap().status, ProposalStatus::Expired);
     }
@@ -1908,7 +2728,7 @@ mod tests {
         let gov_id = env.register(CommunityGovernance, ());
         let gov_client = CommunityGovernanceClient::new(&env, &gov_id);
         let gov_admin = Address::generate(&env);
-        gov_client.initialize(&gov_admin, &100_u32, &100_u32);
+        gov_client.initialize(&gov_admin, &100_u32, &100_u32, &0_u64);
 
         // Set the cap to 500_000 and configure the token contract
         gov_client.set_vote_weight_cap(&gov_admin, &500_000_i128);
@@ -1965,7 +2785,7 @@ mod tests {
             let id = env.register(CommunityGovernance, ());
             let client = CommunityGovernanceClient::new(&env, &id);
             let admin = Address::generate(&env);
-            client.initialize(&admin, &100_u32, &100_u32);
+            client.initialize(&admin, &100_u32, &100_u32, &0_u64);
             (env, admin, client)
         }
 
@@ -2146,7 +2966,7 @@ mod tests {
         let gov_id = env.register(CommunityGovernance, ());
         let gov_client = CommunityGovernanceClient::new(&env, &gov_id);
         let gov_admin = Address::generate(&env);
-        gov_client.initialize(&gov_admin, &100_u32, &100_u32);
+        gov_client.initialize(&gov_admin, &100_u32, &100_u32, &0_u64);
         gov_client.set_token_contract(&gov_admin, &token_id);
 
         // Voter with no tokens
@@ -2166,5 +2986,91 @@ mod tests {
         assert_eq!(p.yes_weight, 0_i128,
             "voter with zero balance should contribute 0 weight when token contract is set");
         assert_eq!(p.yes_votes, 1, "head count should still increment");
+    }
+
+    // ── get_voter_count tests (issue #835) ────────────────────────────────────
+
+    /// No votes cast → voter count is 0.
+    #[test]
+    fn test_get_voter_count_zero() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "Zero"),
+            &String::from_str(&env, "No votes"),
+        );
+        assert_eq!(client.get_voter_count(&id), 0);
+    }
+
+    /// A single voter → voter count is 1.
+    #[test]
+    fn test_get_voter_count_one() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "One"),
+            &String::from_str(&env, "Single vote"),
+        );
+        client.vote(&Address::generate(&env), &id, &true);
+        assert_eq!(client.get_voter_count(&id), 1);
+    }
+
+    /// N voters spanning multiple bitmap words → voter count is N.
+    #[test]
+    fn test_get_voter_count_n() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.propose(
+            &proposer,
+            &String::from_str(&env, "Many"),
+            &String::from_str(&env, "Multiple votes"),
+        );
+        for _ in 0..300 {
+            client.vote(&Address::generate(&env), &id, &true);
+        }
+        assert_eq!(client.get_voter_count(&id), 300);
+    }
+
+    // ── max proposal duration tests (issue #839) ──────────────────────────────
+
+    /// initialize() stores the configured max_proposal_days.
+    #[test]
+    fn test_initialize_sets_max_proposal_days() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(CommunityGovernance, ());
+        let client = CommunityGovernanceClient::new(&env, &id);
+        client.initialize(&Address::generate(&env), &100_u32, &100_u32, &7_u32);
+        assert_eq!(client.get_max_proposal_days(), 7);
+    }
+
+    /// create_proposal() accepts a duration equal to max_proposal_days.
+    #[test]
+    fn test_create_proposal_at_max_days_succeeds() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        let id = client.create_proposal(
+            &proposer,
+            &String::from_str(&env, "Max"),
+            &String::from_str(&env, "At limit"),
+            &DEFAULT_MAX_PROPOSAL_DAYS,
+        );
+        assert_eq!(client.get_proposal(&id).unwrap().status, ProposalStatus::Active);
+    }
+
+    /// create_proposal() panics when days > max_proposal_days.
+    #[test]
+    #[should_panic(expected = "days exceeds max_proposal_days")]
+    fn test_create_proposal_over_max_days_panics() {
+        let (env, _admin, client) = setup();
+        let proposer = Address::generate(&env);
+        client.create_proposal(
+            &proposer,
+            &String::from_str(&env, "Too long"),
+            &String::from_str(&env, "Over limit"),
+            &(DEFAULT_MAX_PROPOSAL_DAYS + 1),
+        );
     }
 }

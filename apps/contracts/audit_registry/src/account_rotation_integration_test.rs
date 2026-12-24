@@ -210,3 +210,57 @@ fn successive_rotations_revoke_all_previous_keys() {
         .expect("current key_v3 must be able to anchor");
     assert_eq!(client.total_anchors(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// Test 5 — replay attack: old key K1 replayed after rotation to K2
+// ---------------------------------------------------------------------------
+
+/// Anchor a reading with K1, rotate the api_signer to K2, then replay K1 to
+/// attempt anchoring a new reading.  The replay must be rejected with
+/// `Error::Unauthorized` (the contract's UnauthorisedSigner error), the
+/// rejected hash must not be stored, and `total_anchors` must be unchanged.
+#[test]
+fn replay_of_old_key_after_rotation_is_rejected() {
+    let (env, _admin, key_k1, client) = setup();
+
+    // 1. Anchor a reading with K1 before rotation.
+    env.ledger().set_sequence_number(100);
+    let first_hash = make_hash(&env, 0xAA);
+    client
+        .try_anchor(&key_k1, &first_hash, &make_nonce(&env, 1))
+        .expect("anchor with K1 should succeed before rotation");
+    assert_eq!(client.total_anchors(), 1);
+
+    // 2. Rotate the api_signer from K1 to K2.
+    let key_k2 = Address::generate(&env);
+    client.set_api_signer(&key_k2);
+
+    // 3. Replay K1 to anchor a new reading — must be rejected.
+    env.ledger().set_sequence_number(150);
+    let replay_hash = make_hash(&env, 0xBB);
+    let result = client.try_anchor(&key_k1, &replay_hash, &make_nonce(&env, 2));
+    assert_eq!(
+        result,
+        Err(Ok(Error::Unauthorized)),
+        "replayed old key K1 must be rejected with Unauthorized after rotation"
+    );
+
+    // 4. The rejected hash must not be anchored and the count must be unchanged.
+    assert!(
+        !client.is_anchored(&replay_hash),
+        "replayed anchor attempt must not store the hash"
+    );
+    assert_eq!(
+        client.total_anchors(),
+        1,
+        "total_anchors must be unchanged after a rejected replay"
+    );
+
+    // 5. The pre-rotation anchor remains valid and K2 can still anchor.
+    assert!(client.is_anchored(&first_hash));
+    let post_hash = make_hash(&env, 0xCC);
+    client
+        .try_anchor(&key_k2, &post_hash, &make_nonce(&env, 3))
+        .expect("current key K2 must be able to anchor");
+    assert_eq!(client.total_anchors(), 2);
+}

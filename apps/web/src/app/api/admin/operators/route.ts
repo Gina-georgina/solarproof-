@@ -2,144 +2,136 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase'
 import { requireAdmin } from '@/lib/admin-auth'
 
+const DEFAULT_LIMIT = 20
+const MAX_LIMIT = 100
+
+interface CursorPayload {
+  created_at: string
+  id: string
+}
+
+function encodeCursor(payload: CursorPayload): string {
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
+}
+
+function decodeCursor(cursor: string): CursorPayload | null {
+  try {
+    const decoded = Buffer.from(cursor, 'base64url').toString('utf8')
+    const parsed = JSON.parse(decoded)
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof parsed.created_at === 'string' &&
+      typeof parsed.id === 'string' &&
+      parsed.created_at.length > 0 &&
+      parsed.id.length > 0
+    ) {
+      return { created_at: parsed.created_at, id: parsed.id }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
 /**
  * GET /api/admin/operators
- * Returns all cooperatives with id, name, admin_address, suspended, created_at.
+ * Returns cooperatives with id, name, admin_address, suspended, created_at.
+ *
+ * Query params:
+ *   limit  - page size (default 20, max 100)
+ *   cursor - opaque cursor returned as `next_cursor` from a previous page
+ *
+ * Response:
+ *   { data, next_cursor, total }
  */
 export async function GET(req: NextRequest) {
   const err = requireAdmin(req)
   if (err) return err
 
-  // Service role required: admin endpoint needs cross-cooperative visibility
-  // to list all cooperatives. See docs/adr/007-supabase-service-role-usage.md
-  const db = createServiceClient()
-  const { data, error } = await db
-    .from('cooperatives')
-    .select('id, name, admin_address, suspended, created_at')
-    .order('created_at', { ascending: false })
+  const { searchParams } = new URL(req.url)
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 })
-  return NextResponse.json({ data })
-}
-
-// ---------------------------------------------------------------------------
-// Public (non-operator) API keys — issue #871
-//
-// POST /api/admin/api-keys
-//   Body: { cooperative_id: string, name?: string, scopes?: string[] }
-//   Creates a read-only API key scoped to GET /api/v1/certificates and
-//   GET /api/v1/verify. The plaintext key is returned exactly once; only its
-//   SHA-256 hash is persisted.
-//
-// POST /api/admin/api-keys/:id/revoke
-//   Marks the key revoked so it can no longer authenticate.
-// ---------------------------------------------------------------------------
-
-const ALLOWED_SCOPES = ['certificates:read', 'verify:read'] as const
-const DEFAULT_SCOPES: string[] = [...ALLOWED_SCOPES]
-const RATE_LIMIT_PER_MINUTE = 100
-
-function generateApiKey(): string {
-  const bytes = new Uint8Array(32)
-  crypto.getRandomValues(bytes)
-  const hex = Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('')
-  return `pk_${hex}`
-}
-
-async function hashApiKey(key: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key))
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('')
-}
-
-export async function POST(req: NextRequest) {
-  const err = requireAdmin(req)
-  if (err) return err
-
-  let body: unknown
-  try {
-    body = await req.json()
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
-  }
-
-  if (!body || typeof body !== 'object') {
-    return NextResponse.json({ error: 'Invalid request body' }, { status: 400 })
-  }
-
-  const { cooperative_id, name, scopes } = body as {
-    cooperative_id?: unknown
-    name?: unknown
-    scopes?: unknown
-  }
-
-  if (typeof cooperative_id !== 'string' || cooperative_id.trim() === '') {
-    return NextResponse.json({ error: 'cooperative_id is required' }, { status: 400 })
-  }
-
-  if (name !== undefined && (typeof name !== 'string' || name.trim() === '')) {
-    return NextResponse.json({ error: 'name must be a non-empty string' }, { status: 400 })
-  }
-
-  let resolvedScopes: string[] = DEFAULT_SCOPES
-  if (scopes !== undefined) {
-    if (!Array.isArray(scopes) || scopes.some((s) => typeof s !== 'string')) {
-      return NextResponse.json({ error: 'scopes must be an array of strings' }, { status: 400 })
-    }
-    const invalid = scopes.filter((s) => !ALLOWED_SCOPES.includes(s as (typeof ALLOWED_SCOPES)[number]))
-    if (invalid.length > 0) {
+  // Parse and validate limit
+  const limitParam = searchParams.get('limit')
+  let limit = DEFAULT_LIMIT
+  if (limitParam !== null) {
+    if (!/^\d+$/.test(limitParam)) {
       return NextResponse.json(
-        { error: `Invalid scopes: ${invalid.join(', ')}. Allowed: ${ALLOWED_SCOPES.join(', ')}` },
+        { error: 'Invalid limit: must be a positive integer' },
         { status: 400 }
       )
     }
-    resolvedScopes = scopes.length > 0 ? scopes : DEFAULT_SCOPES
+    const parsedLimit = Number.parseInt(limitParam, 10)
+    if (!Number.isFinite(parsedLimit) || parsedLimit < 1) {
+      return NextResponse.json(
+        { error: 'Invalid limit: must be a positive integer' },
+        { status: 400 }
+      )
+    }
+    limit = Math.min(parsedLimit, MAX_LIMIT)
   }
 
-  // Service role required: admin endpoint needs cross-cooperative visibility.
-  // See docs/adr/007-supabase-service-role-usage.md
+  // Parse and validate cursor
+  const cursorParam = searchParams.get('cursor')
+  let cursor: CursorPayload | null = null
+  if (cursorParam !== null && cursorParam !== '') {
+    cursor = decodeCursor(cursorParam)
+    if (!cursor) {
+      return NextResponse.json(
+        { error: 'Invalid cursor' },
+        { status: 400 }
+      )
+    }
+  }
+
+  // Service role required: admin endpoint needs cross-cooperative visibility
+  // to list all cooperatives. See docs/adr/007-supabase-service-role-usage.md
   const db = createServiceClient()
 
-  const { data: cooperative, error: coopError } = await db
+  // Fetch limit + 1 rows to determine whether another page exists.
+  let query = db
     .from('cooperatives')
-    .select('id')
-    .eq('id', cooperative_id)
-    .maybeSingle()
+    .select('id, name, admin_address, suspended, created_at')
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: false })
+    .limit(limit + 1)
 
-  if (coopError) return NextResponse.json({ error: coopError.message }, { status: 500 })
-  if (!cooperative) {
-    return NextResponse.json({ error: 'Cooperative not found' }, { status: 404 })
+  if (cursor) {
+    // Keyset pagination: rows strictly after the cursor in (created_at DESC, id DESC) order.
+    query = query.or(
+      `created_at.lt.${cursor.created_at},and(created_at.eq.${cursor.created_at},id.lt.${cursor.id})`
+    )
   }
 
-  const plaintextKey = generateApiKey()
-  const keyHash = await hashApiKey(plaintextKey)
+  const { data, error } = await query
 
-  const { data: created, error: insertError } = await db
-    .from('api_keys')
-    .insert({
-      cooperative_id,
-      name: typeof name === 'string' ? name.trim() : null,
-      key_hash: keyHash,
-      key_prefix: plaintextKey.slice(0, 10),
-      key_type: 'public',
-      scopes: resolvedScopes,
-      rate_limit_per_minute: RATE_LIMIT_PER_MINUTE,
-      revoked: false,
+  if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+
+  const rows = data ?? []
+  const hasMore = rows.length > limit
+  const pageRows = hasMore ? rows.slice(0, limit) : rows
+
+  let nextCursor: string | null = null
+  if (hasMore && pageRows.length > 0) {
+    const last = pageRows[pageRows.length - 1]
+    nextCursor = encodeCursor({
+      created_at: last.created_at,
+      id: last.id,
     })
-    .select('id, cooperative_id, name, key_prefix, key_type, scopes, rate_limit_per_minute, revoked, created_at')
-    .single()
+  }
 
-  if (insertError) return NextResponse.json({ error: insertError.message }, { status: 500 })
+  // Total count of cooperatives (independent of pagination).
+  const { count, error: countError } = await db
+    .from('cooperatives')
+    .select('id', { count: 'exact', head: true })
 
-  return NextResponse.json(
-    {
-      data: created,
-      // Plaintext key is shown exactly once and never stored.
-      api_key: plaintextKey,
-    },
-    { status: 201 }
-  )
+  if (countError) {
+    return NextResponse.json({ error: countError.message }, { status: 500 })
+  }
+
+  return NextResponse.json({
+    data: pageRows,
+    next_cursor: nextCursor,
+    total: count ?? 0,
+  })
 }

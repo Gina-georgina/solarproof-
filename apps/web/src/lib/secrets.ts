@@ -29,6 +29,70 @@ import { createClient } from '@supabase/supabase-js'
 const ROTATION_GRACE_MS = 24 * 60 * 60 * 1000 // 24 hours
 
 /**
+ * Comma-separated list of retired minter public keys (G...). Any signature
+ * produced by one of these keys after rotation triggers a canary alert.
+ */
+function getRetiredMinterPublicKeys(): string[] {
+  return (process.env.RETIRED_MINTER_PUBLIC_KEYS ?? '')
+    .split(',')
+    .map((k) => k.trim())
+    .filter(Boolean)
+}
+
+async function sendSlackAlert(text: string): Promise<void> {
+  const webhook = process.env.SLACK_ALERT_WEBHOOK_URL
+  if (!webhook) {
+    console.error('[secrets] SLACK_ALERT_WEBHOOK_URL not set; alert dropped', { text })
+    return
+  }
+  try {
+    await fetch(webhook, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    })
+  } catch {
+    console.error('[secrets] failed to send Slack alert', { text })
+  }
+}
+
+export interface RetiredMinterCheckResult {
+  retired: boolean
+  publicKey: string
+}
+
+/**
+ * Canary check: returns whether `publicKey` is a retired minter key. When it
+ * is, emits a Slack alert and writes an audit log entry.
+ */
+export async function checkRetiredMinterSignature(
+  publicKey: string,
+  context: Record<string, unknown> = {},
+): Promise<RetiredMinterCheckResult> {
+  const retired = getRetiredMinterPublicKeys().includes(publicKey)
+  if (retired) {
+    await auditLog('retired_minter_key_used', { publicKey, ...context })
+    await sendSlackAlert(
+      `:rotating_light: Retired Stellar minter key ${publicKey} signed a transaction after rotation. ${JSON.stringify(context)}`,
+    )
+  }
+  return { retired, publicKey }
+}
+
+/**
+ * Throws if `publicKey` is a retired minter key (after alerting + auditing).
+ */
+export async function assertNotRetiredMinter(
+  publicKey: string,
+  context: Record<string, unknown> = {},
+): Promise<void> {
+  const { retired } = await checkRetiredMinterSignature(publicKey, context)
+  if (retired) {
+    throw new Error(`Retired minter key ${publicKey} must not sign transactions`)
+  }
+}
+
+/**
  * Service-role credentials are long-lived and bypass RLS, so they must be
  * rotated on a fixed schedule. Alerting fires once the credential is within
  * SERVICE_ROLE_ALERT_WINDOW_MS of its expiry.
@@ -38,6 +102,11 @@ export const SERVICE_ROLE_ALERT_WINDOW_MS = 14 * 24 * 60 * 60 * 1000 // 14 days
 
 interface SecretPayload {
   key: string
+  rotatedAt: string
+}
+
+interface InternalSecretPayload {
+  secret: string
   rotatedAt: string
 }
 
@@ -176,13 +245,25 @@ export async function getValidMinterKeypairs(): Promise<Keypair[]> {
   try {
     const prev = await fetchSecret(prevArn)
     const age = Date.now() - new Date(prev.rotatedAt).getTime()
+    const prevKeypair = Keypair.fromSecret(prev.key)
     if (age < ROTATION_GRACE_MS) {
-      keypairs.push(Keypair.fromSecret(prev.key))
+      keypairs.push(prevKeypair)
       await auditLog('previous_key_still_valid', {
-        publicKey: Keypair.fromSecret(prev.key).publicKey(),
+        publicKey: prevKeypair.publicKey(),
         rotatedAt: prev.rotatedAt,
         ageMs: age,
       })
+    } else {
+      // Grace window elapsed: retire the previous key immediately so it can
+      // never be accepted again, and record it for canary detection.
+      await auditLog('previous_key_retired', {
+        publicKey: prevKeypair.publicKey(),
+        rotatedAt: prev.rotatedAt,
+        ageMs: age,
+      })
+      await sendSlackAlert(
+        `Stellar minter previous key ${prevKeypair.publicKey()} retired after grace window; remove MINTER_PREVIOUS_SECRET_ARN.`,
+      )
     }
   } catch {
     // previous secret may have been deleted after grace window — that's fine
@@ -221,4 +302,178 @@ export async function getInternalBridgeSecret(): Promise<string> {
   })
 
   return payload.secret
+}
+
+// ---------------------------------------------------------------------------
+// Supabase Vault (pgsodium) helpers for encrypting sensitive columns (#861)
+//
+// Columns such as webhooks.webhook_secret and
+// cooperative_notification_preferences.webhook_secret are stored as a Vault
+// secret id (uuid) instead of plaintext. Encryption/decryption happens inside
+// Postgres via the `vault` extension; the API layer only ever handles the
+// secret id and decrypts on read through authenticated routes.
+//
+// See docs/SECRETS.md for the key management procedure.
+// ---------------------------------------------------------------------------
+
+/** Tables whose `webhook_secret` column holds a Vault secret id. */
+export type VaultWebhookSecretTable =
+  | 'webhooks'
+  | 'cooperative_notification_preferences'
+
+function getServiceRoleClient() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY
+  if (!url || !serviceRoleKey) {
+    throw new Error(
+      'NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required for Vault operations',
+    )
+  }
+  return createClient(url, serviceRoleKey)
+}
+
+/**
+ * Encrypts a plaintext webhook secret into Supabase Vault and returns the
+ * generated secret id. The plaintext never leaves this function in logs.
+ */
+export async function encryptWebhookSecret(
+  plaintext: string,
+  name?: string,
+): Promise<string> {
+  if (!plaintext) throw new Error('Cannot encrypt an empty webhook secret')
+
+  const supabase = getServiceRoleClient()
+  const { data, error } = await supabase.rpc('vault_create_secret', {
+    secret: plaintext,
+    name: name ?? `webhook_secret_${Date.now()}`,
+  })
+
+  if (error) {
+    throw new Error(`Failed to encrypt webhook secret: ${error.message}`)
+  }
+
+  const secretId = typeof data === 'string' ? data : (data as { id?: string })?.id
+  if (!secretId) {
+    throw new Error('Vault did not return a secret id')
+  }
+
+  await auditLog('webhook_secret_encrypted', { secretId })
+  return secretId
+}
+
+/**
+ * Decrypts a Vault secret id back to plaintext. Callers must only expose the
+ * result through authenticated routes.
+ */
+export async function decryptWebhookSecret(secretId: string): Promise<string> {
+  if (!secretId) throw new Error('A Vault secret id is required')
+
+  const supabase = getServiceRoleClient()
+  const { data, error } = await supabase.rpc('vault_read_secret', {
+    secret_id: secretId,
+  })
+
+  if (error) {
+    throw new Error(`Failed to decrypt webhook secret: ${error.message}`)
+  }
+
+  const plaintext =
+    typeof data === 'string' ? data : (data as { decrypted_secret?: string })?.decrypted_secret
+  if (!plaintext) {
+    throw new Error(`Vault secret ${secretId} could not be decrypted`)
+  }
+
+  return plaintext
+}
+
+/**
+ * Rotates a webhook secret: encrypts the new plaintext into Vault, updates the
+ * target row's `webhook_secret` column to the new secret id, and deletes the
+ * previous Vault secret. Returns the new secret id.
+ */
+export async function rotateWebhookSecret(
+  table: VaultWebhookSecretTable,
+  rowId: string,
+  newPlaintext: string,
+): Promise<string> {
+  const supabase = getServiceRoleClient()
+
+  const { data: existing, error: readError } = await supabase
+    .from(table)
+    .select('webhook_secret')
+    .eq('id', rowId)
+    .maybeSingle()
+
+  if (readError) {
+    throw new Error(`Failed to read existing webhook secret: ${readError.message}`)
+  }
+
+  const previousSecretId = (existing as { webhook_secret?: string | null } | null)
+    ?.webhook_secret
+
+  const newSecretId = await encryptWebhookSecret(newPlaintext)
+
+  const { error: updateError } = await supabase
+    .from(table)
+    .update({ webhook_secret: newSecretId })
+    .eq('id', rowId)
+
+  if (updateError) {
+    // Roll back the freshly created Vault secret so it does not leak.
+    await supabase.rpc('vault_delete_secret', { secret_id: newSecretId }).catch(() => {})
+    throw new Error(`Failed to update webhook secret: ${updateError.message}`)
+  }
+
+  if (previousSecretId && previousSecretId !== newSecretId) {
+    await supabase
+      .rpc('vault_delete_secret', { secret_id: previousSecretId })
+      .catch(() => {})
+  }
+
+  await auditLog('webhook_secret_rotated', { table, rowId, secretId: newSecretId })
+  return newSecretId
+}
+
+/**
+ * Migrates a single row whose `webhook_secret` is still stored in plaintext:
+ * encrypts the value into Vault and replaces the column with the secret id.
+ * Idempotent — rows that already hold a Vault secret id are skipped.
+ */
+export async function migrateWebhookSecretToVault(
+  table: VaultWebhookSecretTable,
+  rowId: string,
+): Promise<{ migrated: boolean; secretId?: string }> {
+  const supabase = getServiceRoleClient()
+
+  const { data: existing, error: readError } = await supabase
+    .from(table)
+    .select('webhook_secret')
+    .eq('id', rowId)
+    .maybeSingle()
+
+  if (readError) {
+    throw new Error(`Failed to read webhook secret for migration: ${readError.message}`)
+  }
+
+  const current = (existing as { webhook_secret?: string | null } | null)?.webhook_secret
+  if (!current) return { migrated: false }
+
+  // Vault secret ids are UUIDs; anything else is treated as legacy plaintext.
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  if (uuidRe.test(current)) return { migrated: false, secretId: current }
+
+  const secretId = await encryptWebhookSecret(current, `${table}_${rowId}`)
+
+  const { error: updateError } = await supabase
+    .from(table)
+    .update({ webhook_secret: secretId })
+    .eq('id', rowId)
+
+  if (updateError) {
+    await supabase.rpc('vault_delete_secret', { secret_id: secretId }).catch(() => {})
+    throw new Error(`Failed to migrate webhook secret: ${updateError.message}`)
+  }
+
+  await auditLog('webhook_secret_migrated', { table, rowId, secretId })
+  return { migrated: true, secretId }
 }

@@ -110,13 +110,39 @@ export async function POST(req: NextRequest) {
     const user = userData.user;
     const appMetadata = (user.app_metadata ?? {}) as Record<string, unknown>;
 
-    const memberships = normalizeMemberships(
-      appMetadata.cooperatives ?? appMetadata.memberships
-    );
+    const adminClient = getSupabaseAdmin();
 
-    const membership = memberships.find(
-      (m) => m.cooperative_id === requestedCooperativeId
-    );
+    // Resolve membership from the authoritative cooperative_members table first,
+    // falling back to app_metadata memberships for legacy accounts.
+    let membership: Membership | undefined;
+
+    const { data: memberRow, error: memberError } = await adminClient
+      .from('cooperative_members')
+      .select('cooperative_id, role')
+      .eq('user_id', user.id)
+      .eq('cooperative_id', requestedCooperativeId)
+      .maybeSingle();
+
+    if (memberError) {
+      return NextResponse.json(
+        { error: 'Failed to verify cooperative membership' },
+        { status: 500 }
+      );
+    }
+
+    if (memberRow) {
+      membership = {
+        cooperative_id: memberRow.cooperative_id as string,
+        role: typeof memberRow.role === 'string' ? memberRow.role : undefined,
+      };
+    } else {
+      const memberships = normalizeMemberships(
+        appMetadata.cooperatives ?? appMetadata.memberships
+      );
+      membership = memberships.find(
+        (m) => m.cooperative_id === requestedCooperativeId
+      );
+    }
 
     if (!membership) {
       return NextResponse.json(
@@ -124,8 +150,6 @@ export async function POST(req: NextRequest) {
         { status: 403 }
       );
     }
-
-    const adminClient = getSupabaseAdmin();
 
     let cooperativeName = membership.name;
     if (!cooperativeName) {
@@ -153,6 +177,7 @@ export async function POST(req: NextRequest) {
     const updatedAppMetadata: Record<string, unknown> = {
       ...appMetadata,
       cooperative_id: requestedCooperativeId,
+      cooperative_role: membership.role ?? appMetadata.cooperative_role ?? null,
     };
 
     const { error: updateError } = await adminClient.auth.admin.updateUserById(
@@ -207,6 +232,7 @@ export async function POST(req: NextRequest) {
     const response = NextResponse.json({
       cooperative_id: requestedCooperativeId,
       cooperative_name: cooperativeName ?? null,
+      cooperative_role: membership.role ?? null,
       access_token: newAccessToken,
     });
 

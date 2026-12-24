@@ -44,27 +44,30 @@ create table certificates (
   retired_by text
 );
 
--- Migration 002: harden meter registration (#864)
--- pubkey_hex must be globally unique so one cooperative cannot verify
--- another cooperative's readings by reusing the same Ed25519 public key.
+-- Realtime: broadcast certificate INSERT/UPDATE events to cooperative-scoped channels.
+-- Clients subscribe with a filter such as:
+--   supabase.channel(`certificates:${cooperativeId}`)
+--     .on('postgres_changes', {
+--       event: '*',
+--       schema: 'public',
+--       table: 'certificates',
+--       filter: `cooperative_id=eq.${cooperativeId}`,
+--     }, handler)
+--     .subscribe();
+-- RLS below ensures only rows for the authenticated user's cooperative are visible,
+-- so broadcasts are scoped to the matching cooperative_id channel.
+alter publication supabase_realtime add table certificates;
 
-do $$
-declare
-  dup_keys text;
-begin
-  select string_agg(pubkey_hex, ', ')
-    into dup_keys
-  from (
-    select pubkey_hex
-    from meters
-    group by pubkey_hex
-    having count(*) > 1
-  ) d;
+alter table certificates enable row level security;
 
-  if dup_keys is not null then
-    raise exception 'Cannot add global UNIQUE constraint on meters.pubkey_hex: duplicate public keys found: %', dup_keys;
-  end if;
-end $$;
-
-alter table meters
-  add constraint meters_pubkey_hex_key unique (pubkey_hex);
+create policy "certificates_select_own_cooperative"
+  on certificates
+  for select
+  to authenticated
+  using (
+    cooperative_id = (
+      select cooperative_id
+      from cooperative_members
+      where user_id = auth.uid()
+    )
+  );

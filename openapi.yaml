@@ -25,6 +25,15 @@ info:
 
     All responses include an `API-Version: v1` header.
 
+    ## Request Tracing
+
+    Every request is assigned a correlation ID (a UUID v4). If the client sends an
+    `X-Correlation-Id` request header, that value is reused; otherwise the server
+    generates one. The correlation ID is echoed back in the `X-Correlation-Id`
+    response header on every response (including errors) and is included in all
+    server log statements emitted during the request lifecycle. Clients should
+    log the returned value to correlate their own logs with server-side traces.
+
     ### Deprecation
 
     Responses served from unversioned `/api/` routes additionally include the
@@ -38,6 +47,23 @@ info:
 
     Migrate to the `/api/v1/` URL advertised in the `Link` header before the
     `Sunset` date.
+
+    ### Deprecation policy
+
+    Deprecations are announced at least **90 days** before the affected
+    endpoint is removed. Every deprecation notice is published in the
+    changelog and in the RSS feed, and the `Sunset` header on affected
+    responses always advertises a date no earlier than 90 days after the
+    announcement.
+
+    ## Status, changelog and RSS
+
+    - **Status page:** <https://status.solarproof.app> — current uptime and
+      incident history.
+    - **Changelog:** <https://docs.solarproof.app/changelog> — auto-generated
+      from `CHANGELOG.md`.
+    - **RSS feed:** <https://docs.solarproof.app/changelog.xml> — subscribe to
+      receive API changes and deprecation notices.
 
     ## Rate Limiting
 
@@ -79,7 +105,14 @@ info:
     - `Retry-After` — Seconds to wait before retrying (present on `429` responses).
 
     When a limit is exceeded, the response body is `{ "error": "Too Many Requests" }`.
-=======
+
+    ## Real-time certificate status (WebSocket)
+
+    In addition to the REST endpoints, certificate status changes are pushed to
+    subscribed clients over a WebSocket connection at `/api/ws/certificates`.
+    The connection, event types, payload schema, and reconnect replay behaviour
+    are described by the AsyncAPI extension in the `x-asyncapi` section of this
+    document (and summarised on the `/api/ws/certificates` path entry below).
   license:
     name: Apache 2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -111,16 +144,22 @@ tags:
     description: Operator-to-operator certificate transfer marketplace (OTC)
   - name: jobs
     description: Background job status polling
+  - name: admin
+    description: Administrative endpoints (requires admin JWT)
   - name: audit
     description: Audit log export
   - name: explore
     description: Public certificate explorer (no auth required)
   - name: cooperative
     description: Cooperative-level reporting and summaries
+  - name: billing
+    description: Cooperative subscription billing (Stripe Checkout, webhooks, invoices)
+  - name: branding
+    description: Cooperative logo and branding settings
   - name: health
     description: Service health check
-  - name: admin
-    description: Cooperative admin operations (API key management)
+  - name: realtime
+    description: Real-time WebSocket streams (readings and certificate status)
 
 paths:
   # ---------------------------------------------------------------------------
@@ -419,6 +458,12 @@ paths:
               timestamp: 1745366400
               signature_hex: "4b3e9f0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f09a"
               nonce: "unique-nonce-abc123"
+              metadata:
+                firmware_version: "1.4.2"
+                hardware_model: "SP-Meter-3"
+                manufacturer: "Acme Energy"
+                location_lat: -1.2921
+                location_lon: 36.8219
       x-rate-limit-limit: 10
       x-rate-limit-window-seconds: 60
       x-rate-limit-scope: ip
@@ -626,12 +671,17 @@ paths:
     get:
       operationId: verifyCertificate
       tags: [verify]
-      summary: Retrieve chain of custody for a certificate
+      summary: Retrieve chain of custody for a certificate or verify a reading
       deprecated: true
       description: |
         Public endpoint — no authentication required.
-        Accepts a certificate UUID, reading hash (64-char hex), or mint transaction hash.
+        Accepts a certificate UUID, reading hash (64-char hex), or mint transaction hash
+        via `id`, or a raw reading hash (64-char hex) via `reading`.
         Results are cached for 60 seconds. Rate limited to 30 requests per minute per IP.
+
+        When `reading` is supplied, the response is a `ReadingVerification` object
+        describing the reading and its anchor/mint status (including the
+        `not_yet_anchored` state).
       security: []
       x-rate-limit-limit: 30
       x-rate-limit-window-seconds: 60
@@ -639,14 +689,15 @@ paths:
       parameters:
         - name: id
           in: query
-          required: true
+          required: false
           description: Certificate UUID, reading hash (64-char hex), or mint transaction hash
           schema:
             type: string
           example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+        - $ref: '#/components/parameters/readingHash'
       responses:
         '200':
-          description: Certificate found — full chain of custody returned
+          description: Certificate found — full chain of custody returned (or reading verification when `reading` is used)
           headers:
             Cache-Control:
               schema:
@@ -665,11 +716,13 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ChainOfCustody'
+                oneOf:
+                  - $ref: '#/components/schemas/ChainOfCustody'
+                  - $ref: '#/components/schemas/ReadingVerification'
         '400':
           $ref: '#/components/responses/ValidationError'
         '404':
-          description: No certificate matches the given id
+          description: No certificate or reading matches the given id
           headers:
             Deprecation:
               $ref: '#/components/headers/Deprecation'
@@ -810,6 +863,58 @@ paths:
         '429':
           $ref: '#/components/responses/TooManyRequests'
 
+  /api/v1/verify:
+    get:
+      operationId: verifyReadingV1
+      tags: [verify]
+      summary: Verify a raw reading hash without a certificate (v1)
+      description: |
+        Public endpoint — no authentication required. Backs the `/verify?reading=<hash>`
+        page so IoT consumers can verify a raw reading before (or without) a
+        certificate being minted.
+
+        Returns the reading's meter name, kWh, timestamp, anchor ledger, and the
+        certificate ID if one has been minted. When the reading has not yet been
+        anchored, `anchored` is `false` and `anchor_ledger` is `null`.
+
+        Results are cached for 60 seconds. Rate limited to 30 requests per minute per IP.
+      security: []
+      x-rate-limit-limit: 30
+      x-rate-limit-window-seconds: 60
+      x-rate-limit-scope: ip
+      parameters:
+        - $ref: '#/components/parameters/readingHash'
+      responses:
+        '200':
+          description: Reading found — anchor status returned
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: public, max-age=60, stale-while-revalidate=30
+            X-Cache:
+              schema:
+                type: string
+                enum: [HIT, MISS]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadingVerification'
+              example:
+                reading_hash: abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890
+                meter_name: Rooftop Meter 001
+                kwh: 12.5
+                timestamp: '2026-01-15T10:00:00Z'
+                anchored: true
+                anchor_ledger: 1234567
+                certificate_id: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
   /api/explore/certificates:
     get:
       operationId: exploreCertificates
@@ -884,15 +989,222 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /api/cooperative/invite:
+    post:
+      operationId: inviteCooperativeMember
+      tags: [cooperative]
+      summary: Invite an operator to the cooperative
+      description: |
+        Admin only. Creates a single-use invitation token that **expires after
+        48 hours** (only its SHA-256 hash is stored) and emails the invitee.
+        The response also contains the invite URL so the admin can share it
+        manually. The role is `admin` (full access) or `viewer` (read-only:
+        cannot register meters or retire certificates).
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+                role:
+                  type: string
+                  enum: [admin, viewer]
+                  default: viewer
+      responses:
+        '201':
+          description: Invitation created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, email, role, expires_at, invite_url]
+                properties:
+                  id:
+                    type: string
+                    format: uuid
+                  email:
+                    type: string
+                    format: email
+                  role:
+                    type: string
+                    enum: [admin, viewer]
+                  expires_at:
+                    type: string
+                    format: date-time
+                  invite_url:
+                    type: string
+                    format: uri
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not an admin of the cooperative
+        '409':
+          description: A pending invitation already exists for this email
+
+  /api/cooperative/invite/accept:
+    post:
+      operationId: acceptCooperativeInvitation
+      tags: [cooperative]
+      summary: Accept a cooperative invitation
+      description: |
+        Public: the invitation token is the credential. Without a session this
+        registers a new account (a `password` is required) whose email is the
+        invited address. With a session the signed-in account is linked instead
+        and must use the invited email. Tokens are single use.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                password:
+                  type: string
+                  minLength: 8
+                  maxLength: 128
+      responses:
+        '200':
+          description: Invitation accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  cooperative_id:
+                    type: string
+                    format: uuid
+                  email:
+                    type: string
+                    format: email
+                  role:
+                    type: string
+                    enum: [admin, viewer]
+                  created_account:
+                    type: boolean
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The signed-in account email differs from the invited email
+        '404':
+          description: Unknown invitation token
+        '409':
+          description: Invitation already used, or the email already has an account
+        '410':
+          description: Invitation revoked or expired (older than 48 hours)
+
+  /api/cooperative/invitations:
+    get:
+      operationId: listCooperativeInvitations
+      tags: [cooperative]
+      summary: List cooperative invitations
+      description: |
+        Admin only. Returns the cooperative's invitations, newest first, with a
+        derived `status` of `pending`, `accepted`, `revoked` or `expired`.
+        Token hashes are never returned.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Invitations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invitations:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                        email:
+                          type: string
+                          format: email
+                        role:
+                          type: string
+                          enum: [admin, viewer]
+                        status:
+                          type: string
+                          enum: [pending, accepted, revoked, expired]
+                        expires_at:
+                          type: string
+                          format: date-time
+                        accepted_at:
+                          type: string
+                          format: date-time
+                          nullable: true
+                        revoked_at:
+                          type: string
+                          format: date-time
+                          nullable: true
+                        created_at:
+                          type: string
+                          format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not an admin of the cooperative
+
+  /api/cooperative/invitations/{id}:
+    delete:
+      operationId: revokeCooperativeInvitation
+      tags: [cooperative]
+      summary: Revoke a pending invitation
+      description: Admin only. Idempotent for already revoked invitations.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Invitation revoked
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not an admin of the cooperative
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Invitation was already accepted
+
   /api/cooperative/retirement-report:
     get:
       operationId: getCooperativeRetirementReport
       tags: [cooperative]
-      summary: Cooperative retirement and production summary report
+      summary: Cooperative sustainability report (production, CO2 avoided, retirements)
       description: |
-        Returns a cooperative-level summary covering total kWh produced,
-        certificates issued and retired, broken down by meter, for the given
-        date range. Supports CSV and PDF export.
+        Returns a cooperative-level sustainability summary covering total kWh
+        produced, estimated CO2 avoided, and certificates issued and retired,
+        broken down by meter, for the given date range. Supports JSON, CSV and
+        PDF export.
+
+        CO2 avoided is computed as `kwh_produced * co2_kg_per_kwh`, where
+        `co2_kg_per_kwh` defaults to `0.233` and can be configured per
+        cooperative via `PUT /api/cooperative/branding` (or the
+        `cooperative_settings` table).
 
         Requires an operator JWT scoped to the cooperative.
       security:
@@ -912,11 +1224,21 @@ paths:
             format: date
         - name: format
           in: query
-          description: Output format
+          description: Output format — `json` (default), `csv`, or `pdf`
           schema:
             type: string
             enum: [json, csv, pdf]
             default: json
+        - name: co2_kg_per_kwh
+          in: query
+          description: |
+            Override the CO2 conversion factor (kg CO2 avoided per kWh) for this
+            report. Defaults to the cooperative's configured value, or `0.233`.
+          schema:
+            type: number
+            minimum: 0
+            maximum: 10
+            default: 0.233
       responses:
         '200':
           description: Report generated
@@ -943,97 +1265,38 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
-  /api/v1/certificates:
+  /api/cooperative/branding:
     get:
-      operationId: listCertificatesV1
-      tags: [certificates]
-      summary: List certificates (cursor-based pagination, v1)
+      operationId: getCooperativeBranding
+      tags: [branding]
+      summary: Retrieve cooperative branding settings
       description: |
-        Supports filtering by status, date range, and text search.
-        No authentication required.
-
-        **Public API keys:** a read-only public API key with the `certificates:read`
-        scope may be supplied via the `X-API-Key` header. API key requests are
-        rate limited to 100 requests per minute per key.
+        Returns the cooperative's logo URL, primary colour and sustainability
+        report settings stored in `cooperative_settings`. When no logo has been
+        uploaded, `logo_url` is `null` and clients should fall back to the
+        default SolarProof logo.
       security:
-        - {}
-        - publicApiKey: []
-      parameters:
-        - $ref: '#/components/parameters/limit'
-        - name: cursor
-          in: query
-          description: |
-            Opaque cursor from `next_cursor` in a previous response.
-            Encodes the `issued_at` timestamp of the last-seen row.
-            Takes precedence over `page` when both are provided.
-          schema:
-            type: string
-            format: date-time
-        - name: page
-          in: query
-          deprecated: true
-          description: |
-            **Deprecated** — use `cursor` instead.
-            1-based page number for backward-compatible offset pagination.
-          schema:
-            type: integer
-            minimum: 1
-        - name: q
-          in: query
-          description: Prefix search on certificate ID or meter ID
-          schema:
-            type: string
-        - name: status
-          in: query
-          description: Filter by retirement status
-          schema:
-            type: string
-            enum: [active, retired]
-        - name: date_from
-          in: query
-          description: Inclusive lower bound on `issued_at` (ISO date)
-          schema:
-            type: string
-            format: date
-        - name: date_to
-          in: query
-          description: Inclusive upper bound on `issued_at` (ISO date)
-          schema:
-            type: string
-            format: date
+        - bearerAuth: []
       responses:
         '200':
-          description: Paginated list of certificates
+          description: Branding settings
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CertificateListResponse'
+                $ref: '#/components/schemas/CooperativeBranding'
         '401':
-          description: API key invalid or revoked
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-              example:
-                error: Invalid or revoked API key
-        '429':
-          $ref: '#/components/responses/TooManyRequests'
-        '500':
-          $ref: '#/components/responses/InternalError'
-
-  /api/admin/api-keys:
-    post:
-      operationId: createPublicApiKey
-      tags: [admin]
-      summary: Create a read-only public API key for a cooperative
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      operationId: updateCooperativeBranding
+      tags: [branding]
+      summary: Update cooperative logo, primary colour and report settings
       description: |
-        Creates a public (non-operator) API key scoped to the caller's cooperative.
-        The key is read-only and grants access only to `GET /api/v1/certificates`
-        and `GET /api/v1/verify` (scopes `certificates:read` and `verify:read`).
-        Requests made with the key are rate limited to 100 requests per minute
-        per key.
-
-        The full key value is returned only once, at creation time.
+        Uploads a new logo (PNG or JPG, max 2 MB, min 100x100 px) to Supabase
+        storage and updates the `cooperative_settings` row. All fields are
+        optional; omitted fields are left unchanged. Pass `logo_url: null` to
+        clear the logo and fall back to the default SolarProof logo.
       security:
         - bearerAuth: []
       requestBody:
@@ -1041,66 +1304,208 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/CreateApiKeyRequest'
+              $ref: '#/components/schemas/CooperativeBrandingUpdate'
             example:
-              name: Auditor read-only key
-              scopes: [certificates:read, verify:read]
+              primary_color: '#16a34a'
+              co2_kg_per_kwh: 0.233
+              report_email_enabled: true
       responses:
-        '201':
-          description: API key created — the key value is shown only once
+        '200':
+          description: Branding updated
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiKeyWithSecret'
+                $ref: '#/components/schemas/CooperativeBranding'
         '400':
           $ref: '#/components/responses/ValidationError'
         '401':
           $ref: '#/components/responses/Unauthorized'
-        '403':
-          description: Caller is not a cooperative admin
+        '413':
+          description: Logo exceeds the 2 MB size limit
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
               example:
-                error: Admin role required
-
-  /api/admin/api-keys/{id}/revoke:
-    post:
-      operationId: revokePublicApiKey
-      tags: [admin]
-      summary: Revoke a public API key
-      description: |
-        Permanently revokes a public API key. Subsequent requests using the key
-        are rejected with `401 Unauthorized`.
-      security:
-        - bearerAuth: []
-      parameters:
-        - name: id
-          in: path
-          required: true
-          description: API key UUID
-          schema:
-            type: string
-            format: uuid
-          example: 5c4b3a29-1f0e-4d3c-8b7a-6f5e4d3c2b1a
-      responses:
-        '200':
-          description: API key revoked
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiKey'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          description: Caller is not a cooperative admin
+                error: Logo must be 2 MB or smaller
+        '422':
+          description: Logo failed image validation (type or dimensions)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-        '404':
-          $ref: '#/components/responses/NotFound'
+              example:
+                error: Logo must be PNG or JPG and at least 100x100 px
+    post:
+      operationId: uploadCooperativeLogo
+      tags: [branding]
+      summary: Upload a cooperative logo image
+      description: |
+        Accepts a multipart form upload with a single `logo` file. The image
+        must be PNG or JPG, at most 2 MB, and at least 100x100 px. The file is
+        stored in Supabase storage and its public URL is saved to
+        `cooperative_settings.logo_url`.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [logo]
+              properties:
+                logo:
+                  type: string
+                  format: binary
+                  description: PNG or JPG image, max 2 MB, min 100x100 px
+      responses:
+        '200':
+          description: Logo uploaded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CooperativeBranding'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          description: Logo exceeds the 2 MB size limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Logo failed image validation (type or dimensions)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/billing/checkout:
+    post:
+      operationId: createBillingCheckoutSession
+      tags: [billing]
+      summary: Create a Stripe Checkout session for a subscription plan
+      description: |
+        Creates a Stripe Checkout session for the cooperative's monthly or
+        annual subscription. Returns the hosted Checkout URL to redirect the
+        admin to.
+
+        Plan limits:
+
+        | Plan | Meters | Readings / month |
+        | --- | --- | --- |
+        | `free` | 1 | 100 |
+        | `paid` | unlimited | unlimited |
+
+        Requires an operator JWT scoped to the cooperative.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BillingCheckoutRequest'
+            example:
+              plan: paid
+              interval: monthly
+              success_url: https://solarproof.vercel.app/settings/billing?status=success
+              cancel_url: https://solarproof.vercel.app/settings/billing?status=cancelled
+      responses:
+        '200':
+          description: Checkout session created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillingCheckoutResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/billing/webhook:
+    post:
+      operationId: stripeBillingWebhook
+      tags: [billing]
+      summary: Stripe webhook receiver
+      description: |
+        Receives Stripe events. On `checkout.session.completed` and
+        `customer.subscription.updated` the cooperative's `plan` column in
+        Supabase is updated to `paid`; on `customer.subscription.deleted` it is
+        reverted to `free`.
+
+        Requests are authenticated by the Stripe signature header
+        (`Stripe-Signature`) rather than a Bearer JWT.
+      security: []
+      parameters:
+        - name: Stripe-Signature
+          in: header
+          required: true
+          description: Stripe webhook signature used to verify the payload
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Raw Stripe event object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Event received and processed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  received:
+                    type: boolean
+                    example: true
+        '400':
+          description: Invalid signature or malformed payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Invalid Stripe signature
+
+  /api/billing/invoices:
+    get:
+      operationId: listBillingInvoices
+      tags: [billing]
+      summary: List subscription invoices for the cooperative
+      description: |
+        Returns the cooperative's Stripe invoices, newest first, for display on
+        `/settings/billing`. Each invoice includes a hosted invoice URL and a
+        PDF download link when available.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - name: cursor
+          in: query
+          description: Opaque cursor from `next_cursor` in a previous response
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Paginated list of invoices
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillingInvoiceListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /api/certificates:
     get:
@@ -1450,6 +1855,66 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /api/certificates/{id}/split:
+    post:
+      operationId: splitCertificate
+      tags: [certificates]
+      summary: Fractionalise a certificate into N equal parts
+      description: |
+        Splits a certificate into `parts` new child certificates, each with a
+        `kwh` value of `original.kwh / parts`. The original certificate is
+        marked as split (it is **not** retired) and the split is recorded in
+        `transfer_history`.
+
+        On-chain, one mint call is issued per fractional amount. A certificate
+        that is already retired or already split cannot be split again.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Certificate UUID to split
+          schema:
+            type: string
+            format: uuid
+          example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SplitCertificateRequest'
+            example:
+              parts: 4
+      responses:
+        '201':
+          description: Certificate split into fractional child certificates
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SplitCertificateResponse'
+        '400':
+          description: Invalid `parts` value (must be an integer between 2 and 100)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Certificate is already retired or already split
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Certificate already split
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /api/certificates/{id}/retire:
     post:
       operationId: retireCertificate
@@ -1667,6 +2132,124 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /api/v1/admin/jobs:
+    get:
+      operationId: listAdminJobs
+      tags: [admin]
+      summary: List background jobs with optional status filter
+      description: |
+        Returns a paginated list of anchor/mint background jobs, most recent first.
+        Requires an admin JWT (`role: admin` claim).
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: page
+          in: query
+          description: 1-based page number
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+          example: 1
+        - name: limit
+          in: query
+          description: Results per page (max 100)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          example: 20
+        - name: status
+          in: query
+          description: Filter jobs by status
+          schema:
+            type: string
+            enum: [pending, running, done, failed]
+          example: failed
+      responses:
+        '200':
+          description: Paginated list of jobs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminJobListResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is authenticated but is not an admin
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Admin role required
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/admin/jobs/{id}/retry:
+    post:
+      operationId: retryAdminJob
+      tags: [admin]
+      summary: Re-queue a failed background job
+      description: |
+        Re-queues a job whose status is `failed`. Resets the `attempts` counter
+        to `0`, clears the previous `error`, and sets `status` to `pending`.
+        Requires an admin JWT (`role: admin` claim).
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Job UUID
+          schema:
+            type: string
+            format: uuid
+          example: 9d8c7b6a-5f4e-3d2c-1b0a-9f8e7d6c5b4a
+      responses:
+        '200':
+          description: Job re-queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+              example:
+                id: 9d8c7b6a-5f4e-3d2c-1b0a-9f8e7d6c5b4a
+                type: anchor_and_mint
+                status: pending
+                attempts: 0
+                result: null
+                error: null
+                created_at: '2026-01-15T10:00:00Z'
+                updated_at: '2026-01-15T10:05:00Z'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is authenticated but is not an admin
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Admin role required
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Job is not in a failed state and cannot be retried
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Only failed jobs can be retried
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /api/audit-log:
     get:
       operationId: exportAuditLog
@@ -1718,6 +2301,51 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /api/admin/operators:
+    get:
+      operationId: listAdminOperators
+      tags: [admin]
+      summary: List operators (cursor-based pagination)
+      description: |
+        Returns operators ordered by `created_at` (descending), paginated with
+        an opaque cursor. Requires an admin JWT.
+
+        Pass `cursor` (the `next_cursor` from the previous response) to fetch
+        the next page. `next_cursor` is `null` when there are no more pages.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - name: cursor
+          in: query
+          description: |
+            Opaque cursor from `next_cursor` in a previous response.
+            Encodes the `created_at` timestamp of the last-seen row.
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Paginated list of operators
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminOperatorListResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not an admin
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Forbidden
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /api/health:
     get:
       operationId: healthCheck
@@ -1749,6 +2377,37 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+
+  /api/ws/certificates:
+    get:
+      operationId: streamCertificateStatus
+      tags: [realtime]
+      summary: Real-time certificate status stream (WebSocket upgrade)
+      description: |
+        Upgrades the connection to a WebSocket that pushes certificate status
+        change events (`issued`, `verified`, `failed`, `retired`) to subscribed
+        clients. On reconnect, the last 10 events are replayed to the client.
+
+        When no long-lived WebSocket server is configured in the deployment,
+        the route responds with `501 Not Implemented` and a clear error message.
+      security: []
+      responses:
+        '101':
+          description: Switching protocols — WebSocket connection established
+        '426':
+          description: Upgrade required — request did not include WebSocket upgrade headers
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '501':
+          description: WebSocket server not configured in this environment
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: WebSocket server not configured
 
   /api/docs:
     get:
@@ -1792,6 +2451,15 @@ components:
         type: string
         enum: [v1]
         example: v1
+    CorrelationId:
+      description: |
+        Correlation ID for this request. Echoes the client-supplied
+        `X-Correlation-Id` request header when present, otherwise a
+        server-generated UUID v4. Present on every response.
+      schema:
+        type: string
+        format: uuid
+      example: 3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d
     Deprecation:
       description: |
         Present on responses served from unversioned `/api/` routes.
@@ -1829,10 +2497,38 @@ components:
         maximum: 100
         default: 20
         example: 20
+    correlationId:
+      name: X-Correlation-Id
+      in: header
+      required: false
+      description: |
+        Optional client-supplied correlation ID (UUID). When omitted, the server
+        generates one. The effective value is always returned in the
+        `X-Correlation-Id` response header.
+      schema:
+        type: string
+        format: uuid
+      example: 3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d
+    readingHash:
+      name: reading
+      in: query
+      required: true
+      description: |
+        Hex-encoded SHA-256 hash of the canonical reading payload (64 hex chars).
+        Used by `/verify?reading=<hash>` to verify a raw reading without a certificate.
+      schema:
+        type: string
+        pattern: '^[0-9a-fA-F]{64}$'
+        minLength: 64
+        maxLength: 64
+      example: abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890
 
   responses:
     Unauthorized:
       description: Missing or invalid Authorization header
+      headers:
+        X-Correlation-Id:
+          $ref: '#/components/headers/CorrelationId'
       content:
         application/json:
           schema:
@@ -1841,12 +2537,18 @@ components:
             error: Missing Authorization header
     ValidationError:
       description: Request body or query parameter validation failed
+      headers:
+        X-Correlation-Id:
+          $ref: '#/components/headers/CorrelationId'
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/ValidationError'
     NotFound:
       description: Resource not found
+      headers:
+        X-Correlation-Id:
+          $ref: '#/components/headers/CorrelationId'
       content:
         application/json:
           schema:
@@ -1855,6 +2557,9 @@ components:
             error: Not found
     InternalError:
       description: Internal server error
+      headers:
+        X-Correlation-Id:
+          $ref: '#/components/headers/CorrelationId'
       content:
         application/json:
           schema:
@@ -1862,6 +2567,8 @@ components:
     TooManyRequests:
       description: Rate limit exceeded
       headers:
+        X-Correlation-Id:
+          $ref: '#/components/headers/CorrelationId'
         Retry-After:
           description: Seconds to wait before retrying
           schema:
@@ -1972,6 +2679,45 @@ components:
           maxLength: 128
           description: Unique per-request nonce for replay protection (recommended)
           example: "unique-nonce-abc123"
+        metadata:
+          $ref: '#/components/schemas/ReadingMetadata'
+
+    ReadingMetadata:
+      type: object
+      description: |
+        Optional device metadata stored with the reading (`readings.metadata`).
+        Informational only: it is not part of the signed reading hash.
+        Unknown properties are rejected, and `location_lat` / `location_lon`
+        must be provided together.
+      additionalProperties: false
+      properties:
+        firmware_version:
+          type: string
+          minLength: 1
+          maxLength: 64
+          example: "1.4.2"
+        hardware_model:
+          type: string
+          minLength: 1
+          maxLength: 128
+          example: "SP-Meter-3"
+        manufacturer:
+          type: string
+          minLength: 1
+          maxLength: 128
+          example: "Acme Energy"
+        location_lat:
+          type: number
+          minimum: -90
+          maximum: 90
+          description: Latitude in decimal degrees (requires `location_lon`)
+          example: -1.2921
+        location_lon:
+          type: number
+          minimum: -180
+          maximum: 180
+          description: Longitude in decimal degrees (requires `location_lat`)
+          example: 36.8219
 
     ReadingResponse:
       type: object
@@ -2285,10 +3031,19 @@ components:
 
     CooperativeReportTotals:
       type: object
-      required: [kwh_produced, certificates_issued, certificates_retired]
+      required: [kwh_produced, co2_avoided_kg, certificates_issued, certificates_retired]
       properties:
         kwh_produced:
           type: number
+        co2_avoided_kg:
+          type: number
+          description: Estimated CO2 avoided in kg (`kwh_produced * co2_kg_per_kwh`)
+          example: 29928.02
+        co2_kg_per_kwh:
+          type: number
+          description: CO2 conversion factor used for this report
+          default: 0.233
+          example: 0.233
         certificates_issued:
           type: integer
         certificates_retired:
@@ -2309,6 +3064,39 @@ components:
           type: integer
         certificates_retired:
           type: integer
+
+    SplitCertificateRequest:
+      type: object
+      required: [parts]
+      properties:
+        parts:
+          type: integer
+          minimum: 2
+          maximum: 100
+          description: Number of equal fractional certificates to create
+          example: 4
+
+    SplitCertificateResponse:
+      type: object
+      required: [original_certificate_id, parts, kwh_per_part, split_at, certificates]
+      properties:
+        original_certificate_id:
+          type: string
+          format: uuid
+        parts:
+          type: integer
+          description: Number of child certificates created
+        kwh_per_part:
+          type: number
+          description: kWh value of each child certificate (`original.kwh / parts`)
+        split_at:
+          type: string
+          format: date-time
+        certificates:
+          type: array
+          description: The N newly created fractional certificates
+          items:
+            $ref: '#/components/schemas/CertificateSummary'
 
     RetireRequest:
       type: object
@@ -2428,6 +3216,165 @@ components:
         certificates_issued:
           type: integer
           description: Total number of certificates issued to the cooperative
+        logo_url:
+          type: ['string', 'null']
+          format: uri
+          description: |
+            Public URL of the cooperative logo. Null when unset — clients should
+            fall back to the default SolarProof logo.
+        primary_color:
+          type: ['string', 'null']
+          pattern: '^#[0-9a-fA-F]{6}$'
+          description: Primary brand colour as a 6-digit hex string
+          example: '#16a34a'
+
+    # ── Branding ──────────────────────────────────────────────────────────────
+    CooperativeBranding:
+      type: object
+      description: |
+        Cooperative branding and report settings, persisted in the
+        `cooperative_settings` table.
+      required: [cooperative_id, logo_url, primary_color, co2_kg_per_kwh, report_email_enabled]
+      properties:
+        cooperative_id:
+          type: string
+          format: uuid
+        logo_url:
+          type: ['string', 'null']
+          format: uri
+          description: |
+            Public URL of the uploaded logo in Supabase storage. Null when unset;
+            clients fall back to the default SolarProof logo.
+        primary_color:
+          type: ['string', 'null']
+          pattern: '^#[0-9a-fA-F]{6}$'
+          example: '#16a34a'
+        co2_kg_per_kwh:
+          type: number
+          minimum: 0
+          maximum: 10
+          default: 0.233
+          description: CO2 conversion factor (kg CO2 avoided per kWh)
+        report_email_enabled:
+          type: boolean
+          default: false
+          description: Whether the monthly sustainability report is emailed automatically
+        report_email_recipients:
+          type: array
+          items:
+            type: string
+            format: email
+          description: Recipients for the automated monthly sustainability report
+        updated_at:
+          type: string
+          format: date-time
+
+    CooperativeBrandingUpdate:
+      type: object
+      description: Partial update of cooperative branding settings
+      properties:
+        logo_url:
+          type: ['string', 'null']
+          format: uri
+          description: Set to null to clear the logo and use the default SolarProof logo
+        primary_color:
+          type: ['string', 'null']
+          pattern: '^#[0-9a-fA-F]{6}$'
+          example: '#16a34a'
+        co2_kg_per_kwh:
+          type: number
+          minimum: 0
+          maximum: 10
+          example: 0.233
+        report_email_enabled:
+          type: boolean
+        report_email_recipients:
+          type: array
+          items:
+            type: string
+            format: email
+
+    # ── Billing ───────────────────────────────────────────────────────────────
+    BillingCheckoutRequest:
+      type: object
+      required: [plan, interval]
+      properties:
+        plan:
+          type: string
+          enum: [paid]
+          description: Target subscription plan
+        interval:
+          type: string
+          enum: [monthly, annual]
+          description: Billing interval
+        success_url:
+          type: string
+          format: uri
+          description: URL to redirect to after successful checkout
+        cancel_url:
+          type: string
+          format: uri
+          description: URL to redirect to if checkout is cancelled
+
+    BillingCheckoutResponse:
+      type: object
+      required: [checkout_url, session_id]
+      properties:
+        checkout_url:
+          type: string
+          format: uri
+          description: Hosted Stripe Checkout URL
+        session_id:
+          type: string
+          description: Stripe Checkout session identifier
+
+    BillingInvoice:
+      type: object
+      required: [id, amount_due, currency, status, created_at]
+      properties:
+        id:
+          type: string
+          description: Stripe invoice identifier
+        amount_due:
+          type: integer
+          description: Amount due in the smallest currency unit (e.g. cents)
+        amount_paid:
+          type: integer
+        currency:
+          type: string
+          example: usd
+        status:
+          type: string
+          enum: [draft, open, paid, void, uncollectible]
+        hosted_invoice_url:
+          type: ['string', 'null']
+          format: uri
+        invoice_pdf:
+          type: ['string', 'null']
+          format: uri
+        period_start:
+          type: ['string', 'null']
+          format: date-time
+        period_end:
+          type: ['string', 'null']
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+
+    BillingInvoiceListResponse:
+      type: object
+      required: [data, next_cursor, has_more]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/BillingInvoice'
+        next_cursor:
+          type: ['string', 'null']
+          description: Pass as `cursor` in the next request; null when no more pages
+        has_more:
+          type: boolean
 
     # ── Marketplace ───────────────────────────────────────────────────────────
     CreateMarketplaceListingRequest:
@@ -2607,6 +3554,62 @@ components:
           type: string
           format: date-time
 
+    AdminJobListResponse:
+      type: object
+      required: [data, page, limit, total, total_pages]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Job'
+        page:
+          type: integer
+          description: 1-based page number
+        limit:
+          type: integer
+          description: Results per page
+        total:
+          type: integer
+          description: Total number of jobs matching the filter
+        total_pages:
+          type: integer
+          description: Total number of pages available
+
+    # ── Reading verification ──────────────────────────────────────────────────
+    ReadingVerification:
+      type: object
+      description: |
+        Anchor status for a raw reading hash. Returned by
+        `GET /api/v1/verify?reading=<hash>` and `GET /api/verify?reading=<hash>`.
+        When `anchored` is `false`, `anchor_ledger` and `certificate_id` are `null`
+        and the UI shows a "Not yet anchored" state.
+      required: [reading_hash, meter_name, kwh, timestamp, anchored, anchor_ledger, certificate_id]
+      properties:
+        reading_hash:
+          type: string
+          pattern: '^[0-9a-fA-F]{64}$'
+          description: Hex-encoded SHA-256 hash of the canonical reading payload
+        meter_name:
+          type: string
+          description: Human-readable name of the meter that produced the reading
+        kwh:
+          type: number
+          description: Energy generated in kilowatt-hours
+        timestamp:
+          type: string
+          format: date-time
+          description: Time the reading was recorded
+        anchored:
+          type: boolean
+          description: Whether the reading has been anchored on Stellar
+        anchor_ledger:
+          type: ['integer', 'null']
+          description: Stellar ledger sequence containing the anchor transaction; null if not yet anchored
+        certificate_id:
+          type: ['string', 'null']
+          format: uuid
+          description: Certificate minted for this reading, if any; null if not yet minted
+
     # ── Health ────────────────────────────────────────────────────────────────
     HealthResponse:
       type: object
@@ -2646,3 +3649,65 @@ components:
                   type: array
                   items:
                     type: string
+
+    # ── Real-time ─────────────────────────────────────────────────────────────
+    CertificateStatusEvent:
+      type: object
+      description: |
+        Payload pushed over `/api/ws/certificates` when a certificate status
+        changes. Replayed (last 10) to clients on reconnect.
+      required: [id, event_type, certificate_id, message, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        event_type:
+          type: string
+          enum: [issued, verified, failed, retired]
+        certificate_id:
+          type: string
+          format: uuid
+        message:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+x-asyncapi: 3.0.0
+info:
+  title: SolarProof Real-time API
+  version: 1.0.0
+  description: |
+    AsyncAPI extension describing the WebSocket streams exposed by SolarProof.
+channels:
+  /api/ws/certificates:
+    description: |
+      Certificate status change stream. Clients receive `issued`, `verified`,
+      `failed`, and `retired` events. The server keeps a bounded ring buffer of
+      the last 10 events and replays them to a client on reconnect.
+    subscribe:
+      operationId: onCertificateStatusEvent
+      message:
+        name: CertificateStatusEvent
+        payload:
+          $ref: '#/components/schemas/CertificateStatusEvent'
+components:
+  schemas:
+    CertificateStatusEvent:
+      type: object
+      required: [id, event_type, certificate_id, message, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        event_type:
+          type: string
+          enum: [issued, verified, failed, retired]
+        certificate_id:
+          type: string
+          format: uuid
+        message:
+          type: string
+        created_at:
+          type: string
+          format: date-time

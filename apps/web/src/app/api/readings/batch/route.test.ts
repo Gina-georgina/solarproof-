@@ -65,8 +65,19 @@ describe('POST /api/readings/batch — idempotency', () => {
 
     expect(res.status).toBe(207)
     const json = await res.json()
-    expect(json.succeeded).toEqual([{ index: 0, readingId: 'reading-1' }])
-    expect(json.failed).toEqual([])
+    expect(json.succeeded).toBe(1)
+    expect(json).toMatchInlineSnapshot(`
+      {
+        "failed": 0,
+        "results": [
+          {
+            "index": 0,
+            "status": "success",
+          },
+        ],
+        "succeeded": 1,
+      }
+    `)
     // storeIdempotentResponse must NOT be called for a cache hit
     expect(storeIdempotentResponse).not.toHaveBeenCalled()
   })
@@ -84,6 +95,11 @@ describe('POST /api/readings/batch — idempotency', () => {
     const res = await POST(makeRequest([], IDEM_KEY))
 
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot(`
+      {
+        "error": "Invalid request body",
+      }
+    `)
     // storeIdempotentResponse not called because validation failed before processing
     // (schema rejects empty array — no idempotent storage for invalid input)
     expect(storeIdempotentResponse).not.toHaveBeenCalled()
