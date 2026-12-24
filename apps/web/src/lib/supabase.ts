@@ -29,12 +29,26 @@
  *   PGBOUNCER_POOL_SIZE             — Max connections per serverless instance
  *                                     (defaults to 10). Tune to expected
  *                                     concurrency / instance count.
+ *
+ * Environment variables optional (SSO / OAuth, issue #857):
+ *   NEXT_PUBLIC_OAUTH_REDIRECT_URL  — Absolute URL of the OAuth callback route
+ *                                     (e.g. https://app.example.com/api/auth/callback).
+ *                                     When unset, the helper derives
+ *                                     `${window.location.origin}/api/auth/callback`
+ *                                     in the browser. Must be listed in the
+ *                                     Supabase Auth "Redirect URLs" allow-list.
+ *
+ * OAuth providers (Google, Microsoft/Azure AD) are configured in the Supabase
+ * dashboard under Authentication → Providers; the custom access token hook
+ * (supabase/migrations/*_custom_access_token_hook.sql) injects
+ * `app_metadata.cooperative_id` into the issued JWT.
  */
 import { createClient, SupabaseClient } from '@supabase/supabase-js'
-import type { Database } from './database.types'
+import type { Database, OAuthProvider } from './database.types'
 import { env } from '@/env'
 
 const DEFAULT_POOL_SIZE = 10
+const OAUTH_CALLBACK_PATH = '/api/auth/callback'
 
 /**
  * Resolve the connection URL for server-side clients. Prefers the PgBouncer
