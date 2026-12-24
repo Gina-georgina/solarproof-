@@ -48,6 +48,42 @@ create table certificates (
 );
 ```
 
+## Migration 003 — GS1 Digital Link, energy types, onboarding
+
+```sql
+-- GS1 Digital Link URI for each certificate
+-- Format: https://id.gs1.org/01/<gtin>/21/<cert_id>
+alter table certificates add column gs1_link text;
+
+-- Energy type enum (solar, wind, hydro, biomass)
+create type energy_type as enum ('solar', 'wind', 'hydro', 'biomass');
+
+alter table meters add column energy_type energy_type not null default 'solar';
+alter table certificates add column energy_type energy_type not null default 'solar';
+
+-- Per-cooperative onboarding checklist completion state (server-side)
+create table cooperative_onboarding (
+  cooperative_id uuid primary key references cooperatives(id) on delete cascade,
+  steps jsonb not null default '{}'::jsonb,   -- e.g. {"register_meter": true, "submit_reading": false, ...}
+  completed_at timestamptz,                   -- set when all steps are complete
+  updated_at timestamptz not null default now()
+);
+```
+
+Indexes added with this migration:
+
+```sql
+create index on certificates(gs1_link);
+create index on certificates(energy_type);
+create index on meters(energy_type);
+```
+
+RLS notes:
+
+- `cooperative_onboarding` has RLS enabled. `member` may SELECT/INSERT/UPDATE own row (via `cooperative_id`); `admin` and `service_role` have full access; `anon` is denied.
+- `certificates.gs1_link` and `energy_type` columns inherit the existing `certificates` RLS policies (no policy changes required).
+- `meters.energy_type` inherits the existing `meters` RLS policies (no policy changes required).
+
 ## Migration 002 — indexes
 
 ```sql

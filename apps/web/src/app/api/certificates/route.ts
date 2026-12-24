@@ -56,6 +56,9 @@ export async function invalidateCertificatesCache(cooperativeId: string): Promis
 // (no commas, dots, parentheses, quotes, wildcards, etc.).
 const SAFE_SEARCH_PATTERN = /^[A-Za-z0-9_-]+$/
 
+const ENERGY_TYPES = ['solar', 'wind', 'hydro', 'biomass'] as const
+type EnergyType = (typeof ENERGY_TYPES)[number]
+
 const QuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(MAX_PAGE_SIZE).default(20),
   cursor: z.string().optional(),
@@ -69,11 +72,36 @@ const QuerySchema = z.object({
       message: 'q may only contain letters, numbers, hyphens and underscores',
     }),
   status: z.enum(['active', 'retired']).nullable().optional(),
+  energy_type: z.enum(ENERGY_TYPES).optional(),
   date_from: z.string().optional(),
   date_to: z.string().optional(),
   min_kwh: z.coerce.number().nonnegative().optional(),
   max_kwh: z.coerce.number().nonnegative().optional(),
 })
+
+/**
+ * Build a GS1 Digital Link URI for a certificate:
+ *   https://id.gs1.org/01/<gtin>/21/<cert_id>
+ *
+ * The GTIN (14 digits) is derived from the certificate/meter metadata when
+ * available; otherwise a deterministic placeholder is derived from the
+ * certificate id so the URI is always well-formed and stable.
+ */
+function buildGs1Link(certId: string, gtin?: string | null): string {
+  const digits = (gtin ?? '').replace(/\D/g, '')
+  let resolvedGtin: string
+  if (digits.length === 13 || digits.length === 14) {
+    resolvedGtin = digits.padStart(14, '0')
+  } else {
+    // Deterministic 14-digit placeholder derived from the certificate id
+    let hash = 0
+    for (let i = 0; i < certId.length; i++) {
+      hash = (hash * 31 + certId.charCodeAt(i)) >>> 0
+    }
+    resolvedGtin = String(hash).padStart(14, '0').slice(0, 14)
+  }
+  return `https://id.gs1.org/01/${resolvedGtin}/21/${encodeURIComponent(certId)}`
+}
 
 /**
  * GET /api/v1/certificates
@@ -85,9 +113,10 @@ const QuerySchema = z.object({
  * but `cursor` takes precedence when both are present.
  *
  * Filter params:
- *   q          — prefix search on certificate id or meter_id (via readings join)
- *   status     — "active" | "retired"
- *   date_from  — ISO date string (inclusive lower bound on issued_at)
+ *   q           — prefix search on certificate id or meter_id (via readings join)
+ *   status      — "active" | "retired"
+ *   energy_type — "solar" | "wind" | "hydro" | "biomass"
+ *   date_from   — ISO date string (inclusive lower bound on issued_at)
  *   date_to    — ISO date string (inclusive upper bound on issued_at)
  *   min_kwh    — inclusive lower bound on kwh
  *   max_kwh    — inclusive upper bound on kwh
@@ -115,6 +144,7 @@ export async function GET(req: NextRequest) {
     page,
     q,
     status,
+    energy_type: energyType,
     date_from: dateFrom,
     date_to: dateTo,
     min_kwh: minKwh,
@@ -154,7 +184,7 @@ export async function GET(req: NextRequest) {
   let query = (db as any)
     .from('certificates')
     .select(
-      'id, kwh, issued_at, expires_at, retired, retired_at, retired_by, mint_tx_hash, readings!inner(meter_id)',
+      'id, kwh, issued_at, expires_at, retired, retired_at, retired_by, mint_tx_hash, energy_type, gs1_link, readings!inner(meter_id)',
       { count: 'exact' }
     )
     .order('issued_at', { ascending: false })
@@ -170,6 +200,7 @@ export async function GET(req: NextRequest) {
 
   if (status === 'active') query = query.eq('retired', false)
   if (status === 'retired') query = query.eq('retired', true)
+  if (energyType) query = query.eq('energy_type', energyType)
   if (dateFrom) query = query.gte('issued_at', dateFrom)
   if (dateTo) query = query.lte('issued_at', dateTo + 'T23:59:59.999Z')
   if (minKwh !== undefined) query = query.gte('kwh', minKwh)
@@ -195,6 +226,8 @@ export async function GET(req: NextRequest) {
     retired_at: string | null
     retired_by: string | null
     mint_tx_hash: string | null
+    energy_type: EnergyType | null
+    gs1_link: string | null
     readings: { meter_id: string } | { meter_id: string }[]
   }>
 
@@ -233,6 +266,7 @@ export async function GET(req: NextRequest) {
 const IssueSchema = z.object({
   cooperative_id: z.string().uuid(),
   reading_ids: z.array(z.string().uuid()).min(1),
+  energy_type: z.enum(ENERGY_TYPES).optional(),
 })
 
 const SplitSchema = z.object({
@@ -452,8 +486,174 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 })
   }
 
-  const { cooperative_id: cooperativeId, reading_ids: readingIds } = parsed.data
+  const {
+    cooperative_id: cooperativeId,
+    reading_ids: readingIds,
+    energy_type: requestedEnergyType,
+  } = parsed.data
   const db = createServiceClient()
+>>>> End of SEARCH
+
+<<<<<<< SEARCH
+  const evmEnabled = Boolean(
+    (cooperative as { evm_nft_enabled?: boolean | null }).evm_nft_enabled
+  )
+
+  const results: Array<{
+    id: string
+    kwh: number
+    mint_tx_hash: string
+    evm_token_id: string | null
+    evm_tx_hash: string | null
+    evm_issuance_status: 'skipped' | 'pending' | 'minted' | 'failed'
+  }> = []
+
+  for (const cert of minted) {
+    let evmTokenId: string | null = null
+    let evmTxHash: string | null = null
+    let evmStatus: 'skipped' | 'pending' | 'minted' | 'failed' = 'skipped'
+
+    if (evmEnabled) {
+      evmStatus = 'pending'
+      try {
+        const evm = await mintEvmNft({
+          certificateId: cert.id,
+          cooperativeId,
+          kwh: cert.kwh,
+          metadataUri: `/verify/${cert.id}`,
+        })
+        evmTokenId = evm.tokenId
+        evmTxHash = evm.txHash
+        evmStatus = 'minted'
+      } catch {
+        // Non-fatal: Stellar issuance already succeeded; record for retry
+        evmStatus = 'failed'
+      }
+    }
+
+    const { error: updateError } = await db
+      .from('certificates')
+      .update({
+        evm_token_id: evmTokenId,
+        evm_tx_hash: evmTxHash,
+        evm_issuance_status: evmStatus,
+      })
+      .eq('id', cert.id)
+
+    if (updateError) {
+      return NextResponse.json({ error: updateError.message }, { status: 500 })
+    }
+
+    results.push({
+      id: cert.id,
+      kwh: cert.kwh,
+      mint_tx_hash: cert.mint_tx_hash,
+      evm_token_id: evmTokenId,
+      evm_tx_hash: evmTxHash,
+      evm_issuance_status: evmStatus,
+    })
+  }
+=======
+  const evmEnabled = Boolean(
+    (cooperative as { evm_nft_enabled?: boolean | null }).evm_nft_enabled
+  )
+
+  // Resolve energy_type and GTIN from the source readings' meters so each
+  // certificate inherits its meter's energy type and metadata.
+  const meterByReading = new Map<string, { energy_type: EnergyType | null; gtin: string | null }>()
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const { data: readingRows } = await (db as any)
+      .from('readings')
+      .select('id, meters(energy_type, gtin)')
+      .in('id', readingIds)
+
+    for (const row of (readingRows ?? []) as Array<{
+      id: string
+      meters:
+        | { energy_type: EnergyType | null; gtin: string | null }
+        | Array<{ energy_type: EnergyType | null; gtin: string | null }>
+        | null
+    }>) {
+      const meter = Array.isArray(row.meters) ? row.meters[0] : row.meters
+      meterByReading.set(row.id, {
+        energy_type: meter?.energy_type ?? null,
+        gtin: meter?.gtin ?? null,
+      })
+    }
+  } catch {
+    // Non-fatal: fall back to requested energy_type / placeholder GTIN
+  }
+
+  const fallbackMeter = meterByReading.values().next().value as
+    | { energy_type: EnergyType | null; gtin: string | null }
+    | undefined
+  const resolvedEnergyType: EnergyType =
+    requestedEnergyType ?? fallbackMeter?.energy_type ?? 'solar'
+  const resolvedGtin = fallbackMeter?.gtin ?? null
+
+  const results: Array<{
+    id: string
+    kwh: number
+    mint_tx_hash: string
+    energy_type: EnergyType
+    gs1_link: string
+    evm_token_id: string | null
+    evm_tx_hash: string | null
+    evm_issuance_status: 'skipped' | 'pending' | 'minted' | 'failed'
+  }> = []
+
+  for (const cert of minted) {
+    let evmTokenId: string | null = null
+    let evmTxHash: string | null = null
+    let evmStatus: 'skipped' | 'pending' | 'minted' | 'failed' = 'skipped'
+
+    const gs1Link = buildGs1Link(cert.id, resolvedGtin)
+
+    if (evmEnabled) {
+      evmStatus = 'pending'
+      try {
+        const evm = await mintEvmNft({
+          certificateId: cert.id,
+          cooperativeId,
+          kwh: cert.kwh,
+          metadataUri: `/verify/${cert.id}`,
+        })
+        evmTokenId = evm.tokenId
+        evmTxHash = evm.txHash
+        evmStatus = 'minted'
+      } catch {
+        // Non-fatal: Stellar issuance already succeeded; record for retry
+        evmStatus = 'failed'
+      }
+    }
+
+    const { error: updateError } = await db
+      .from('certificates')
+      .update({
+        evm_token_id: evmTokenId,
+        evm_tx_hash: evmTxHash,
+        evm_issuance_status: evmStatus,
+        energy_type: resolvedEnergyType,
+        gs1_link: gs1Link,
+      })
+      .eq('id', cert.id)
+
+    if (updateError) {
+      return NextResponse.json({ error: updateError.message }, { status: 500 })
+    }
+
+    results.push({
+      id: cert.id,
+      kwh: cert.kwh,
+      mint_tx_hash: cert.mint_tx_hash,
+      energy_type: resolvedEnergyType,
+      gs1_link: gs1Link,
+      evm_token_id: evmTokenId,
+      evm_tx_hash: evmTxHash,
+      evm_issuance_status: evmStatus,
+    })
+  }
 
   // Verify the cooperative exists and read its EVM opt-in flag
   const { data: cooperative, error: coopError } = await db

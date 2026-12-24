@@ -144,6 +144,8 @@ export interface Database {
           evm_tx_hash: string | null
           evm_issuance_status: 'pending' | 'issued' | 'failed' | null
           evm_issued_at: string | null
+          gs1_link: string | null
+          energy_type: 'solar' | 'wind' | 'hydro' | 'biomass'
         }
         Insert: {
           cooperative_id: string; reading_id: string
@@ -161,6 +163,8 @@ export interface Database {
           evm_tx_hash?: string | null
           evm_issuance_status?: 'pending' | 'issued' | 'failed' | null
           evm_issued_at?: string | null
+          gs1_link?: string | null
+          energy_type?: 'solar' | 'wind' | 'hydro' | 'biomass'
         }
         Update: Partial<{
           cooperative_id: string; reading_id: string
@@ -179,6 +183,8 @@ export interface Database {
           evm_tx_hash: string | null
           evm_issuance_status: 'pending' | 'issued' | 'failed' | null
           evm_issued_at: string | null
+          gs1_link: string | null
+          energy_type: 'solar' | 'wind' | 'hydro' | 'biomass'
         }>
         Relationships: [{ foreignKeyName: 'certificates_reading_id_fkey'; columns: ['reading_id']; referencedRelation: 'readings'; referencedColumns: ['id'] }]
       }

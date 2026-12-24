@@ -20,6 +20,7 @@ interface BatchResult {
   id: string;
   status: string;
   chainOfCustody: string;
+  gs1Link?: string;
   error?: string;
 }
 
@@ -77,6 +78,7 @@ export default function VerifyPage() {
         id,
         status: data?.status ?? (data?.valid ? 'valid' : 'invalid'),
         chainOfCustody: data?.chainOfCustody ?? data?.chain_of_custody ?? '',
+        gs1Link: data?.gs1Link ?? data?.gs1_link ?? undefined,
       };
     } catch (err) {
       return {
@@ -305,6 +307,18 @@ export default function VerifyPage() {
             )}
             {singleResult.error && (
               <div className="text-red-600">{singleResult.error}</div>
+            )}
+            {!singleResult.error && (
+              <div className="mt-3">
+                <CertificateQRCode
+                  value={
+                    singleResult.gs1Link ||
+                    `${window.location.origin}/verify?certificateId=${encodeURIComponent(
+                      singleResult.id,
+                    )}`
+                  }
+                />
+              </div>
             )}
           </div>
         )}
