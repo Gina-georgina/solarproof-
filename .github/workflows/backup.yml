@@ -4,6 +4,7 @@ on:
   schedule:
     - cron: '0 2 * * *'   # daily at 02:00 UTC
     - cron: '0 3 * * 1'   # weekly verification at 03:00 UTC on Mondays
+    - cron: '0 4 * * *'   # nightly integrity check at 04:00 UTC
   workflow_dispatch:
 
 jobs:
@@ -156,3 +157,46 @@ jobs:
           curl -sS -f -X DELETE "https://api.supabase.com/v1/projects/${PROJECT_REF}" \
             -H "Authorization: Bearer ${SUPABASE_ACCESS_TOKEN}" || true
           echo "Deleted throwaway project ${PROJECT_REF}"
+
+  integrity-check:
+    name: Anti-entropy integrity check
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 4 * * *'
+    runs-on: ubuntu-latest
+    env:
+      APP_BASE_URL: ${{ vars.APP_BASE_URL }}
+      CRON_SECRET: ${{ secrets.CRON_SECRET }}
+      SLACK_BACKUP_WEBHOOK: ${{ secrets.SLACK_BACKUP_WEBHOOK }}
+    steps:
+      - name: Call integrity check endpoint
+        run: |
+          set -euo pipefail
+          if [ -z "${APP_BASE_URL:-}" ]; then
+            echo "APP_BASE_URL is not set" >&2
+            exit 1
+          fi
+          if [ -z "${CRON_SECRET:-}" ]; then
+            echo "CRON_SECRET is not set" >&2
+            exit 1
+          fi
+          HTTP_STATUS=$(curl -sS -o integrity-check-response.json -w '%{http_code}' \
+            -X POST "${APP_BASE_URL}/api/cron/integrity-check" \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            -H 'Content-Type: application/json')
+          echo "HTTP status: ${HTTP_STATUS}"
+          cat integrity-check-response.json || true
+          if [ "${HTTP_STATUS}" -lt 200 ] || [ "${HTTP_STATUS}" -ge 300 ]; then
+            echo "Integrity check endpoint returned non-2xx status ${HTTP_STATUS}" >&2
+            exit 1
+          fi
+
+      - name: Send Slack alert on failure
+        if: failure()
+        run: |
+          set -euo pipefail
+          if [ -z "${SLACK_BACKUP_WEBHOOK:-}" ]; then
+            echo "SLACK_BACKUP_WEBHOOK not set; skipping alert"
+            exit 0
+          fi
+          curl -sS -X POST "${SLACK_BACKUP_WEBHOOK}" \
+            -H 'Content-Type: application/json' \
+            -d "{\"text\":\":rotating_light: Nightly integrity check FAILED for run ${GITHUB_RUN_ID}. See ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}\"}"

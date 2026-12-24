@@ -255,6 +255,70 @@ The Stellar testnet resets periodically (roughly quarterly). After a reset:
 
 Check the reset schedule at https://developers.stellar.org/docs/networks/testnet-and-futurenet.
 
+### TLS certificate pinning failures
+
+The Stellar RPC client pins the TLS certificate of the RPC endpoint. If the presented certificate does not match the configured SHA-256 fingerprint, the connection is rejected and a Sentry alert is raised.
+
+**Symptoms**
+- `RPC_TLS_FINGERPRINT_MISMATCH` thrown when building the RPC client
+- Sentry alert tagged `stellar.rpc.tls_pinning`
+- All RPC calls fail while Horizon calls still succeed
+
+**Diagnose**
+
+```bash
+# Compute the SHA-256 fingerprint of the certificate the RPC endpoint currently serves
+openssl s_client -servername soroban-testnet.stellar.org \
+  -connect soroban-testnet.stellar.org:443 </dev/null 2>/dev/null \
+  | openssl x509 -noout -fingerprint -sha256
+# Output: sha256 Fingerprint=AA:BB:CC:...   (colon-separated hex)
+
+# Compare with the pinned value in your env
+grep STELLAR_RPC_TLS_FINGERPRINT apps/web/.env.local
+```
+
+Fingerprints are compared case-insensitively with colons stripped, so `AA:BB:...` and `aabb...` are equivalent.
+
+**Remediate**
+- If the provider legitimately rotated its certificate, follow the rotation procedure below.
+- If the fingerprint changed unexpectedly, treat it as a possible MITM: do **not** update the pin until the new certificate has been verified out-of-band with the RPC provider.
+- In local development only, you can bypass pinning with `SKIP_RPC_PINNING=true` (see below).
+
+### RPC certificate pinning configuration
+
+| Env var | Purpose |
+|---|---|
+| `STELLAR_RPC_TLS_FINGERPRINT` | Expected SHA-256 fingerprint of the RPC endpoint certificate (required outside development) |
+| `SKIP_RPC_PINNING` | Set to `true` to disable pinning in development only |
+
+`SKIP_RPC_PINNING=true` is ignored when `NODE_ENV=production`; production always enforces pinning.
+
+### Rotating the pinned RPC certificate
+
+RPC providers rotate certificates periodically (typically every 90 days, or on short notice after an incident). Plan for a zero-downtime rotation:
+
+1. **Announce and schedule.** Open an ops ticket and note the rotation window. Confirm the provider's published rotation date.
+2. **Capture the new fingerprint.** Before the rotation, fetch the certificate chain the provider will serve next (providers usually publish the upcoming certificate or expose it on a staging endpoint):
+   ```bash
+   openssl s_client -servername <rpc-host> -connect <rpc-host>:443 </dev/null 2>/dev/null \
+     | openssl x509 -noout -fingerprint -sha256
+   ```
+   Verify the fingerprint out-of-band (provider status page, support ticket, or signed announcement) — never trust a fingerprint obtained only over the same TLS connection you are trying to pin.
+3. **Dual-value rollout.** Deploy the new fingerprint alongside the old one so instances accept either certificate during the overlap. Set `STELLAR_RPC_TLS_FINGERPRINT` to a comma-separated list:
+   ```bash
+   STELLAR_RPC_TLS_FINGERPRINT="<old-fingerprint>,<new-fingerprint>"
+   ```
+   Roll this out to all environments (staging first, then production) and confirm healthy RPC calls.
+4. **Wait for the provider rotation.** Once the provider switches to the new certificate, confirm the client still connects (the new fingerprint is in the list) and that no `RPC_TLS_FINGERPRINT_MISMATCH` alerts fire in Sentry.
+5. **Remove the old fingerprint.** Update `STELLAR_RPC_TLS_FINGERPRINT` to the new fingerprint only, redeploy, and verify RPC health:
+   ```bash
+   curl -X POST "$STELLAR_RPC_URL" -H "Content-Type: application/json" \
+     -d '{"jsonrpc":"2.0","id":1,"method":"getHealth","params":{}}' | jq .result.status
+   ```
+6. **Record the change.** Note the new fingerprint and rotation date in the ops runbook and in the deployment notes for the environment.
+
+If a rotation is missed and production starts failing with `RPC_TLS_FINGERPRINT_MISMATCH`, follow steps 2–3 immediately (verify the new fingerprint out-of-band, then dual-value rollout), then complete steps 5–6.
+
 ---
 
 ## 6. Inspecting Failed Transactions with Stellar Expert and Horizon

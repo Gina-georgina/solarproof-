@@ -18,6 +18,8 @@
  * limiter below remains the local/dev implementation and is unaffected.
  */
 
+import { getRedisClient } from './redis'
+
 interface Bucket {
   count: number
   resetAt: number
@@ -484,5 +486,152 @@ export async function verifyBotToken(req: Request): Promise<boolean> {
     return data.success === true
   } catch {
     return false
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* IP-level ban tracking (Fail2Ban equivalent)                                */
+/* -------------------------------------------------------------------------- */
+
+/** Number of 401 responses within the window that triggers an IP ban. */
+export const IP_BAN_THRESHOLD = 50
+
+/** Sliding window (seconds) in which 401 responses are counted. */
+export const IP_BAN_WINDOW_SECONDS = 600
+
+/** Duration (seconds) an IP remains banned once the threshold is reached. */
+export const IP_BAN_DURATION_SECONDS = 3600
+
+const IP_401_KEY_PREFIX = 'ip:401:'
+const IP_BAN_KEY_PREFIX = 'ip:ban:'
+
+function unauthorizedKey(ip: string): string {
+  return `${IP_401_KEY_PREFIX}${ip}`
+}
+
+function banKey(ip: string): string {
+  return `${IP_BAN_KEY_PREFIX}${ip}`
+}
+
+/**
+ * Record a 401 (unauthorized) response for the given IP.
+ *
+ * Increments the `ip:401:<ip>` counter (setting a 10-minute TTL on the first
+ * increment) and, once the count reaches {@link IP_BAN_THRESHOLD}, sets the
+ * `ip:ban:<ip>` key with a 1-hour TTL.
+ *
+ * Fails open: any Redis error is swallowed so auth handling is never blocked
+ * by a Redis outage (mirrors account-lockout.ts).
+ *
+ * @returns true when the IP is banned as a result of this attempt.
+ */
+export async function recordUnauthorizedAttempt(ip: string): Promise<boolean> {
+  if (!ip || ip === 'unknown') return false
+
+  try {
+    const redis = getRedisClient()
+    const key = unauthorizedKey(ip)
+    const count = await redis.incr(key)
+
+    if (count === 1) {
+      await redis.expire(key, IP_BAN_WINDOW_SECONDS)
+    }
+
+    if (count >= IP_BAN_THRESHOLD) {
+      await redis.set(banKey(ip), String(Date.now()), { ex: IP_BAN_DURATION_SECONDS })
+      return true
+    }
+
+    return false
+  } catch {
+    // Fail open on Redis errors.
+    return false
+  }
+}
+
+/**
+ * Returns true when the given IP is currently banned.
+ * Fails open (returns false) on Redis errors.
+ */
+export async function isIpBanned(ip: string): Promise<boolean> {
+  if (!ip || ip === 'unknown') return false
+
+  try {
+    const redis = getRedisClient()
+    const value = await redis.get(banKey(ip))
+    return value !== null && value !== undefined
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Returns the number of seconds remaining on an IP ban, or 0 when the IP
+ * is not banned. Fails open (returns 0) on Redis errors.
+ */
+export async function banRemainingSeconds(ip: string): Promise<number> {
+  if (!ip || ip === 'unknown') return 0
+
+  try {
+    const redis = getRedisClient()
+    const ttl = await redis.ttl(banKey(ip))
+    return typeof ttl === 'number' && ttl > 0 ? ttl : 0
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * Manually remove an IP ban (admin action). Also clears the 401 counter so
+ * the IP starts fresh. Fails open on Redis errors.
+ */
+export async function unbanIp(ip: string): Promise<void> {
+  if (!ip) return
+
+  try {
+    const redis = getRedisClient()
+    await redis.del(banKey(ip))
+    await redis.del(unauthorizedKey(ip))
+  } catch {
+    // Fail open on Redis errors.
+  }
+}
+
+export interface BannedIpEntry {
+  ip: string
+  remainingSeconds: number
+}
+
+/**
+ * List all currently banned IPs along with their remaining ban duration.
+ * Uses SCAN over `ip:ban:*` so it is safe for large keyspaces.
+ * Fails open (returns an empty list) on Redis errors.
+ */
+export async function listBannedIps(): Promise<BannedIpEntry[]> {
+  try {
+    const redis = getRedisClient()
+    const entries: BannedIpEntry[] = []
+    let cursor = '0'
+
+    do {
+      const [nextCursor, keys] = await redis.scan(cursor, {
+        match: `${IP_BAN_KEY_PREFIX}*`,
+        count: 100,
+      })
+      cursor = nextCursor
+
+      for (const key of keys) {
+        const ip = key.slice(IP_BAN_KEY_PREFIX.length)
+        const ttl = await redis.ttl(key)
+        entries.push({
+          ip,
+          remainingSeconds: typeof ttl === 'number' && ttl > 0 ? ttl : 0,
+        })
+      }
+    } while (cursor !== '0')
+
+    return entries
+  } catch {
+    return []
   }
 }
