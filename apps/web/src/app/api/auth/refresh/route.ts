@@ -3,6 +3,11 @@ import { createClient } from '@supabase/supabase-js'
 import { z } from 'zod'
 import { createHash, randomUUID } from 'crypto'
 import { env } from '@/env'
+import { getClientIp } from '@/lib/get-client-ip'
+import {
+  checkRefreshIpRateLimit,
+  checkRefreshTokenRateLimit,
+} from '@/lib/rate-limit'
 
 const RefreshSchema = z.object({ refresh_token: z.string().trim().min(1) })
 
@@ -63,12 +68,46 @@ async function notifyUser(
   }
 }
 
+function rateLimitResponse(
+  result: { allowed: boolean; limit: number; remaining: number; resetAt: number }
+): NextResponse {
+  const retryAfter = Math.max(1, Math.ceil((result.resetAt - Date.now()) / 1000))
+  return NextResponse.json(
+    { error: 'Too Many Requests' },
+    {
+      status: 429,
+      headers: {
+        'Retry-After': String(retryAfter),
+        'X-RateLimit-Limit': String(result.limit),
+        'X-RateLimit-Remaining': String(Math.max(0, result.remaining)),
+        'X-RateLimit-Reset': String(Math.ceil(result.resetAt / 1000)),
+      },
+    }
+  )
+}
+
 /** POST /api/auth/refresh — rotate refresh token and return new token pair */
 export async function POST(req: NextRequest) {
+  // Rate limit by client IP: 10 refresh attempts per 15 minutes.
+  const ip = getClientIp(req)
+  const ipLimit = await checkRefreshIpRateLimit(ip)
+  if (!ipLimit.allowed) {
+    return rateLimitResponse(ipLimit)
+  }
+
   const body = await req.json().catch(() => null)
   const parsed = RefreshSchema.safeParse(body)
   if (!parsed.success) {
     return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 })
+  }
+
+  const presentedToken = parsed.data.refresh_token
+  const presentedHash = hashToken(presentedToken)
+
+  // Rate limit by refresh token: 20 refresh attempts per hour.
+  const tokenLimit = await checkRefreshTokenRateLimit(presentedHash)
+  if (!tokenLimit.allowed) {
+    return rateLimitResponse(tokenLimit)
   }
 
   const supabase = createClient(
@@ -76,9 +115,6 @@ export async function POST(req: NextRequest) {
     env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
     { auth: { persistSession: false } }
   )
-
-  const presentedToken = parsed.data.refresh_token
-  const presentedHash = hashToken(presentedToken)
 
   // Look up the presented refresh token.
   const { data: existing, error: lookupError } = await supabase

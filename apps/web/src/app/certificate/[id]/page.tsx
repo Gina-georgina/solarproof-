@@ -21,6 +21,8 @@ import { TransferHistoryTimeline } from '@/components/transfer-history-timeline'
 import { TransferHistoryTimelineSkeleton } from '@/components/skeleton'
 import { CertificateQRCode } from '@/components/certificate-qr-code'
 import { PrintButton } from '@/components/print-button'
+import { SplitCertificateButton } from '@/components/split-certificate-button'
+import { IrecExportButton } from '@/components/irec-export-button'
 
 // ---------------------------------------------------------------------------
 // Data fetching (server-side, no auth required)
@@ -77,6 +79,8 @@ export default async function CertificatePage({
 
   const expiresAt: string | null = cert.expires_at ?? null
   const isExpired = expiresAt ? new Date(expiresAt).getTime() < Date.now() : false
+  const isSplit = Boolean(cert.split_at ?? cert.split_into ?? cert.parent_certificate_id)
+  const canSplit = !cert.retired && !isSplit && !isExpired
 
   const steps: ChainStep[] = [
     {
@@ -159,6 +163,11 @@ export default async function CertificatePage({
               <FlameKindling className="h-3.5 w-3.5" aria-hidden="true" />
               Retired
             </span>
+          ) : isSplit ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-100 px-3 py-1 text-xs font-medium text-blue-700 dark:bg-blue-900/30 dark:text-blue-400">
+              <Award className="h-3.5 w-3.5" aria-hidden="true" />
+              Split · {Number(cert.kwh).toFixed(3)} kWh
+            </span>
           ) : isExpired ? (
             <span className="inline-flex items-center gap-1.5 rounded-full bg-red-100 px-3 py-1 text-xs font-medium text-red-700 dark:bg-red-900/30 dark:text-red-400">
               <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
@@ -226,9 +235,34 @@ export default async function CertificatePage({
               {cert.anchor_tx_hash ?? '—'}
             </dd>
           </div>
+          {cert.gs1_link && (
+            <div className="sm:col-span-2">
+              <dt className="text-xs font-medium uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                GS1 Digital Link
+              </dt>
+              <dd className="break-all">
+                <a
+                  href={cert.gs1_link}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-mono text-xs text-blue-600 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-yellow-400 rounded dark:text-blue-400"
+                >
+                  {cert.gs1_link}
+                  <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                </a>
+                <div className="mt-1">
+                  <CopyableText
+                    value={cert.gs1_link}
+                    displayValue="Copy GS1 URI"
+                    className="text-xs text-gray-500 dark:text-gray-400"
+                  />
+                </div>
+              </dd>
+            </div>
+          )}
         </dl>
         <div className="print-qr shrink-0 self-center sm:self-start">
-          <CertificateQRCode certificateId={id} />
+          <CertificateQRCode certificateId={id} gs1Link={cert.gs1_link ?? undefined} />
         </div>
       </section>
 
@@ -254,6 +288,21 @@ export default async function CertificatePage({
         >
           Dashboard
         </Link>
+        <SplitCertificateButton
+          certificateId={id}
+          kwh={Number(cert.kwh)}
+          disabled={!canSplit}
+          disabledReason={
+            cert.retired
+              ? 'Retired certificates cannot be split'
+              : isSplit
+                ? 'This certificate has already been split'
+                : isExpired
+                  ? 'Expired certificates cannot be split'
+                  : undefined
+          }
+        />
+        <IrecExportButton certificateId={id} anchored={Boolean(cert.anchor_tx_hash)} />
         <PrintButton />
       </div>
     </div>

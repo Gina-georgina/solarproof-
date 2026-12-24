@@ -22,6 +22,7 @@ export interface NotificationPreferences {
   webhook_enabled: boolean;
   email_address?: string | null;
   webhook_url?: string | null;
+  preferred_locale?: string | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -111,6 +112,7 @@ interface EmailPayload {
   subject: string;
   body: string;
   data?: Record<string, unknown> | null;
+  locale?: string | null;
 }
 
 interface WebhookPayload {
@@ -187,9 +189,47 @@ const EVENT_TITLES: Record<CertificateEventType, string> = {
   retired: 'Certificate retired',
 };
 
-const METER_EVENT_TITLES: Record<MeterHealthEventType, string> = {
-  meter_silent: 'Meter stopped reporting',
-};
+// ---------------------------------------------------------------------------
+// Locale resolution
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_LOCALE = 'en';
+export const SUPPORTED_LOCALES = ['en', 'fr'] as const;
+export type SupportedLocale = (typeof SUPPORTED_LOCALES)[number];
+
+/**
+ * Normalizes a locale string (e.g. "fr-CA", "FR") to a supported locale,
+ * falling back to English when the value is missing or unsupported.
+ */
+export function resolveLocale(locale?: string | null): SupportedLocale {
+  if (!locale || typeof locale !== 'string') return DEFAULT_LOCALE;
+  const base = locale.trim().toLowerCase().split(/[-_]/)[0];
+  return (SUPPORTED_LOCALES as readonly string[]).includes(base)
+    ? (base as SupportedLocale)
+    : DEFAULT_LOCALE;
+}
+
+/**
+ * Resolves the operator's preferred locale from the cooperative settings.
+ * Falls back to English when the setting is absent or unreadable.
+ */
+export async function resolveCooperativeLocale(
+  cooperative_id: string,
+): Promise<SupportedLocale> {
+  try {
+    const supabase = getClient();
+    const { data, error } = await supabase
+      .from('cooperatives')
+      .select('preferred_locale')
+      .eq('id', cooperative_id)
+      .maybeSingle<{ preferred_locale?: string | null }>();
+
+    if (error || !data) return DEFAULT_LOCALE;
+    return resolveLocale(data.preferred_locale);
+  } catch {
+    return DEFAULT_LOCALE;
+  }
+}
 
 function buildNotificationContent(
   eventType: CertificateEventType,
@@ -293,6 +333,12 @@ export async function emitCertificateEvent(
   const deliveriesToInsert: Array<Record<string, unknown>> = [];
 
   if (preferences.email_enabled && preferences.email_address) {
+    // Resolve the operator's preferred locale for email rendering.
+    const locale = resolveLocale(
+      preferences.preferred_locale ??
+        (await resolveCooperativeLocale(cooperative_id)),
+    );
+
     deliveriesToInsert.push({
       notification_id: notification?.id ?? null,
       cooperative_id,
@@ -309,6 +355,7 @@ export async function emitCertificateEvent(
         data: payload,
         event_type,
         certificate_id,
+        locale,
       },
     });
   }
@@ -524,11 +571,18 @@ export async function processDelivery(
 
   try {
     if (delivery.channel === 'email') {
+      // Prefer the locale captured at queue time; otherwise resolve from the
+      // cooperative's preferred_locale setting.
+      const locale = resolveLocale(
+        payload.locale ?? (await resolveCooperativeLocale(delivery.cooperative_id)),
+      );
+
       await sendEmail({
         to: payload.to,
         subject: payload.subject,
         body: payload.body,
         data: payload.data ?? null,
+        locale,
       });
     } else if (delivery.channel === 'webhook') {
       await fireWebhook({

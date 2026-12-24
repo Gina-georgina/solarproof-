@@ -45,6 +45,28 @@ const SEEDED_READING = {
 const SEEDED_JOB_ID = 'job-seeded-0001';
 const SEEDED_CERTIFICATE_ID = 'CERT-SEEDED-0001';
 
+const CHAIN_OF_CUSTODY_STEPS = [
+  'meter-registered',
+  'reading-signed',
+  'reading-verified',
+  'certificate-issued',
+];
+
+const SEEDED_CERTIFICATE = {
+  id: SEEDED_CERTIFICATE_ID,
+  certificate_id: SEEDED_CERTIFICATE_ID,
+  reading_id: SEEDED_READING.id,
+  meter_id: SEEDED_METER.id,
+  cooperative_id: SEEDED_COOPERATIVE.id,
+  energy_kwh: SEEDED_READING.energyKwh,
+  issued_at: '2024-01-15T12:05:00.000Z',
+  chain_of_custody: CHAIN_OF_CUSTODY_STEPS.map((step) => ({
+    step,
+    status: 'pass',
+    timestamp: '2024-01-15T12:05:00.000Z',
+  })),
+};
+
 const SUPABASE_URL_PATTERN = /https?:\/\/[^/]*supabase[^/]*\/.*/i;
 const SUPABASE_REST_PATTERN = /\/rest\/v1\//i;
 const STELLAR_RPC_PATTERN = /\/rpc\/?$|\/soroban\/?$|horizon|stellar/i;
@@ -132,17 +154,7 @@ async function installMocks(page: Page) {
 
     // Certificates table
     if (path.includes('/certificates')) {
-      return fulfillJson(route, [
-        {
-          id: SEEDED_CERTIFICATE_ID,
-          certificate_id: SEEDED_CERTIFICATE_ID,
-          reading_id: SEEDED_READING.id,
-          meter_id: SEEDED_METER.id,
-          cooperative_id: SEEDED_COOPERATIVE.id,
-          energy_kwh: SEEDED_READING.energyKwh,
-          issued_at: '2024-01-15T12:05:00.000Z',
-        },
-      ]);
+      return fulfillJson(route, [SEEDED_CERTIFICATE]);
     }
 
     // Default: empty list
@@ -202,6 +214,22 @@ async function installMocks(page: Page) {
     });
   });
 
+  // ---- Readings submission endpoint ----------------------------------------
+  await page.route(/\/api\/readings(\/|\?|$)/i, async (route) => {
+    if (route.request().method() === 'POST') {
+      return fulfillJson(
+        route,
+        {
+          reading: SEEDED_READING,
+          jobId: SEEDED_JOB_ID,
+          job: { id: SEEDED_JOB_ID, status: 'pending' },
+        },
+        201,
+      );
+    }
+    return fulfillJson(route, [SEEDED_READING]);
+  });
+
   // ---- Job polling endpoint ------------------------------------------------
   await page.route(/\/api\/jobs\/[^/]+/i, async (route) => {
     return fulfillJson(route, {
@@ -212,20 +240,24 @@ async function installMocks(page: Page) {
     });
   });
 
+  // ---- Certificates list / detail endpoints --------------------------------
+  await page.route(/\/api\/certificates(\/|\?|$)/i, async (route) => {
+    const url = new URL(route.request().url());
+    const segments = url.pathname.split('/').filter(Boolean);
+    const last = segments[segments.length - 1];
+
+    if (last && last !== 'certificates') {
+      return fulfillJson(route, SEEDED_CERTIFICATE);
+    }
+    return fulfillJson(route, [SEEDED_CERTIFICATE]);
+  });
+
   // ---- Certificate verification endpoint -----------------------------------
   await page.route(/\/api\/verify(\/|\?|$)/i, async (route) => {
     return fulfillJson(route, {
       valid: true,
       certificateId: SEEDED_CERTIFICATE_ID,
-      certificate: {
-        id: SEEDED_CERTIFICATE_ID,
-        certificate_id: SEEDED_CERTIFICATE_ID,
-        reading_id: SEEDED_READING.id,
-        meter_id: SEEDED_METER.id,
-        cooperative_id: SEEDED_COOPERATIVE.id,
-        energy_kwh: SEEDED_READING.energyKwh,
-        issued_at: '2024-01-15T12:05:00.000Z',
-      },
+      certificate: SEEDED_CERTIFICATE,
     });
   });
 }
@@ -322,5 +354,86 @@ test.describe('Reading to certificate happy path', () => {
 
     // Sanity check: the verify page reports the certificate as valid.
     await expect(page.getByText(/valid|verified/i).first()).toBeVisible();
+  });
+
+  test('@smoke reading → job → certificate list → certificate detail chain of custody', async ({
+    page,
+  }) => {
+    // ---------------------------------------------------------------------
+    // Step 1: Seed cooperative + meter via the API
+    // ---------------------------------------------------------------------
+    const meterResponse = await page.request.post('/api/meters', {
+      data: {
+        serialNumber: SEEDED_METER.serialNumber,
+        cooperativeId: SEEDED_COOPERATIVE.id,
+        devicePublicKey: SEEDED_METER.devicePublicKey,
+      },
+    });
+    expect(meterResponse.ok()).toBeTruthy();
+
+    // ---------------------------------------------------------------------
+    // Step 2: Submit a signed reading via the API
+    // ---------------------------------------------------------------------
+    const readingResponse = await page.request.post('/api/readings', {
+      data: {
+        meterId: SEEDED_METER.id,
+        energyKwh: SEEDED_READING.energyKwh,
+        timestamp: SEEDED_READING.timestamp,
+        signature: SEEDED_READING.signature,
+      },
+    });
+    expect(readingResponse.ok()).toBeTruthy();
+
+    const readingBody = await readingResponse.json();
+    const jobId: string = readingBody?.jobId ?? readingBody?.job?.id ?? SEEDED_JOB_ID;
+    expect(jobId).toBeTruthy();
+
+    // ---------------------------------------------------------------------
+    // Step 3: Poll /api/jobs/[id] until status === 'completed'
+    // ---------------------------------------------------------------------
+    await expect
+      .poll(
+        async () => {
+          const response = await page.request.get(`/api/jobs/${jobId}`);
+          if (!response.ok()) {
+            return null;
+          }
+          const body = await response.json();
+          return body?.status ?? null;
+        },
+        { timeout: 15_000, intervals: [500, 1000, 2000] },
+      )
+      .toBe('completed');
+
+    // ---------------------------------------------------------------------
+    // Step 4: Navigate to /certificates and confirm the new certificate
+    // ---------------------------------------------------------------------
+    await page.goto('/certificates');
+
+    await expect(page.getByText(SEEDED_CERTIFICATE_ID)).toBeVisible({
+      timeout: 15_000,
+    });
+
+    // ---------------------------------------------------------------------
+    // Step 5: Click through to the certificate detail page
+    // ---------------------------------------------------------------------
+    await page.getByText(SEEDED_CERTIFICATE_ID).first().click();
+
+    await expect(page).toHaveURL(
+      new RegExp(`/certificates/${SEEDED_CERTIFICATE_ID}`, 'i'),
+      { timeout: 15_000 },
+    );
+
+    // ---------------------------------------------------------------------
+    // Step 6: Verify every chain-of-custody step shows 'pass'
+    // ---------------------------------------------------------------------
+    for (const step of CHAIN_OF_CUSTODY_STEPS) {
+      const row = page
+        .locator('[data-testid="chain-of-custody-step"], tr, li')
+        .filter({ hasText: step })
+        .first();
+      await expect(row).toBeVisible({ timeout: 15_000 });
+      await expect(row).toContainText(/pass/i);
+    }
   });
 });

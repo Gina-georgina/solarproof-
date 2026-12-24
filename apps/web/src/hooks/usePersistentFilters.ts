@@ -8,6 +8,20 @@ export interface DashboardFilters {
   meterIds: string[];
   certificateStatus: string | null;
   pageSize?: number;
+  /** Certificate search text (`q` query param). */
+  q?: string | null;
+  /** Certificate date-range start (`date_from` query param). */
+  date_from?: string | null;
+  /** Certificate date-range end (`date_to` query param). */
+  date_to?: string | null;
+  /** Single meter serial-number filter (`meter_id` query param). */
+  meter_id?: string | null;
+  /** Certificate status filter (`status` query param). */
+  status?: string | null;
+  /** Minimum kWh filter (`min_kwh` query param). */
+  min_kwh?: number | null;
+  /** Maximum kWh filter (`max_kwh` query param). */
+  max_kwh?: number | null;
 }
 
 export const DEFAULT_DASHBOARD_FILTERS: DashboardFilters = {
@@ -18,7 +32,19 @@ export const DEFAULT_DASHBOARD_FILTERS: DashboardFilters = {
   meterIds: [],
   certificateStatus: null,
   pageSize: undefined,
+  q: null,
+  date_from: null,
+  date_to: null,
+  meter_id: null,
+  status: null,
+  min_kwh: null,
+  max_kwh: null,
 };
+
+/** Optional certificate-specific filter fields persisted alongside the base shape. */
+const OPTIONAL_STRING_FIELDS = ['q', 'date_from', 'date_to', 'meter_id', 'status'] as const;
+const OPTIONAL_NUMBER_FIELDS = ['min_kwh', 'max_kwh'] as const;
+=======
 
 const STORAGE_KEY_PREFIX = 'solaproof:filters:';
 const DEBOUNCE_MS = 300;
@@ -65,7 +91,50 @@ function isValidFilters(value: unknown): value is DashboardFilters {
     candidate.pageSize === undefined ||
     candidate.pageSize === null ||
     (typeof candidate.pageSize === 'number' && Number.isFinite(candidate.pageSize));
-  return fromOk && toOk && meterIdsOk && statusOk && pageSizeOk;
+  const optionalStringsOk = OPTIONAL_STRING_FIELDS.every((field) => {
+    const value = candidate[field];
+    return value === undefined || value === null || typeof value === 'string';
+  });
+  const optionalNumbersOk = OPTIONAL_NUMBER_FIELDS.every((field) => {
+    const value = candidate[field];
+    return (
+      value === undefined ||
+      value === null ||
+      (typeof value === 'number' && Number.isFinite(value))
+    );
+  });
+  return (
+    fromOk &&
+    toOk &&
+    meterIdsOk &&
+    statusOk &&
+    pageSizeOk &&
+    optionalStringsOk &&
+    optionalNumbersOk
+  );
+}
+
+function pickOptionalCertificateFields(
+  source: Record<string, unknown>,
+): Partial<DashboardFilters> {
+  const picked: Partial<DashboardFilters> = {};
+  for (const field of OPTIONAL_STRING_FIELDS) {
+    const value = source[field];
+    if (value === undefined || value === null || typeof value === 'string') {
+      (picked as Record<string, unknown>)[field] = value ?? null;
+    }
+  }
+  for (const field of OPTIONAL_NUMBER_FIELDS) {
+    const value = source[field];
+    if (
+      value === undefined ||
+      value === null ||
+      (typeof value === 'number' && Number.isFinite(value))
+    ) {
+      (picked as Record<string, unknown>)[field] = value ?? null;
+    }
+  }
+  return picked;
 }
 
 function readStoredFilters<T extends DashboardFilters>(
@@ -87,6 +156,7 @@ function readStoredFilters<T extends DashboardFilters>(
     }
     return {
       ...defaults,
+      ...pickOptionalCertificateFields(parsed as unknown as Record<string, unknown>),
       dateRange: {
         from: parsed.dateRange.from,
         to: parsed.dateRange.to,
@@ -209,6 +279,7 @@ export function usePersistentFilters<T extends DashboardFilters = DashboardFilte
       const resolved = typeof next === 'function' ? next(prev) : next;
       return {
         ...resolved,
+        ...pickOptionalCertificateFields(resolved as unknown as Record<string, unknown>),
         dateRange: {
           from: resolved.dateRange.from,
           to: resolved.dateRange.to,
@@ -224,6 +295,7 @@ export function usePersistentFilters<T extends DashboardFilters = DashboardFilte
       const next: T = {
         ...prev,
         ...patch,
+        ...pickOptionalCertificateFields(patch as unknown as Record<string, unknown>),
         dateRange: patch.dateRange
           ? {
               from: patch.dateRange.from,

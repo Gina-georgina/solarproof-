@@ -41,8 +41,45 @@ function extractJti(token: string): string | null {
   }
 }
 
+/**
+ * Decode the `exp` claim (seconds since epoch) from a JWT without verifying
+ * the signature. Returns `null` when the claim is missing or malformed.
+ */
+function extractExp(token: string): number | null {
+  try {
+    const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString())
+    return typeof payload.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp : null
+  } catch {
+    return null
+  }
+}
+
 // Revocation cache TTL (seconds) — minimizes DB queries on hot auth paths.
 const REVOCATION_CACHE_TTL = 30
+
+// Maximum access-token lifetime (seconds). Used as the DB `expires_at` offset
+// and as the defensive fallback TTL when a token's `exp` claim is unavailable.
+const MAX_ACCESS_TOKEN_LIFETIME_SECONDS = 15 * 60
+
+// Defensive fallback TTL (seconds) for revoked-token Redis keys when the
+// token's expiry cannot be determined. Never write a key without an expiry.
+const REVOCATION_KEY_FALLBACK_TTL = MAX_ACCESS_TOKEN_LIFETIME_SECONDS
+
+/**
+ * Expected key-count ceiling for the `revoked_token:*` Redis keyspace (#860).
+ *
+ * Every revoked JTI key is written with a TTL equal to the token's remaining
+ * lifetime (capped at MAX_ACCESS_TOKEN_LIFETIME_SECONDS), so the number of
+ * live keys is bounded by:
+ *
+ *   max concurrent revoked tokens = peak token issuance rate × max token lifetime
+ *
+ * With a 15-minute max access-token lifetime, the ceiling is
+ * `peak revocations per second × 900`. E.g. at 10 revocations/sec the ceiling
+ * is ~9,000 keys. Keys self-expire; no manual cleanup job is required.
+ */
+export const REVOKED_TOKEN_KEY_CEILING_FORMULA =
+  'peak token issuance rate × max token lifetime (15 min)'
 
 function revocationCacheKey(jti: string): string {
   return `revoked_token:${jti}`
@@ -98,17 +135,44 @@ async function isRevoked(jti: string): Promise<boolean> {
 }
 
 /**
+ * Compute the remaining lifetime (seconds) of an access token, clamped to
+ * `[1, MAX_ACCESS_TOKEN_LIFETIME_SECONDS]`. Falls back to the defensive
+ * fallback TTL when the `exp` claim is missing or already in the past.
+ */
+function remainingTokenTtlSeconds(accessToken: string): number {
+  const exp = extractExp(accessToken)
+  if (exp === null) return REVOCATION_KEY_FALLBACK_TTL
+  const remaining = Math.floor(exp - Date.now() / 1000)
+  if (!Number.isFinite(remaining) || remaining <= 0) return REVOCATION_KEY_FALLBACK_TTL
+  return Math.min(remaining, MAX_ACCESS_TOKEN_LIFETIME_SECONDS)
+}
+
+/**
  * Add a token's JTI to the revocation list.
- * expires_at is set to now + 15 minutes (access token max lifetime).
+ *
+ * The DB row's `expires_at` is set to the token's expiry (capped at the
+ * 15-minute max access-token lifetime). The Redis revocation key is written
+ * with an explicit TTL equal to the token's remaining lifetime so revoked
+ * keys self-expire and cannot accumulate unboundedly (#860). If the expiry
+ * cannot be determined, a defensive fallback TTL is applied — no code path
+ * writes a `revoked_token:*` key without an expiry.
  */
 export async function revokeToken(accessToken: string): Promise<void> {
   const jti = extractJti(accessToken)
   if (!jti) return
+
+  const ttlSeconds = remainingTokenTtlSeconds(accessToken)
   const db = createServiceClient()
-  const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString()
+  const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString()
   await db.from('revoked_tokens').upsert({ jti, expires_at: expiresAt })
-  // Invalidate/refresh the cache so logout takes effect immediately.
-  await setCachedRevocation(jti, true)
+
+  // Write the revocation key with an explicit TTL so it self-expires with the
+  // token. Failures are swallowed — the DB remains the source of truth.
+  try {
+    await redis.set(revocationCacheKey(jti), '1', { ex: ttlSeconds })
+  } catch {
+    // Ignore cache write failures.
+  }
 }
 
 // Cookie name that /api/auth/login sets with the access token.
@@ -220,6 +284,158 @@ export async function requireAuth(
  */
 export function isAuthError(result: unknown): result is NextResponse {
   return result instanceof NextResponse
+}
+
+// ---------------------------------------------------------------------------
+// Public API keys (issue #871)
+//
+// Third-party developers (auditors, marketplaces) need read-only access to
+// certificate data without an operator account. Public API keys are prefixed
+// with `pk_`, stored hashed (SHA-256) in the `api_keys` table, and are limited
+// to a fixed set of read-only scopes.
+// ---------------------------------------------------------------------------
+
+/** Prefix identifying a public (non-operator) API key. */
+export const PUBLIC_API_KEY_PREFIX = 'pk_'
+
+/** Scopes a public API key may hold. All are read-only. */
+export const PUBLIC_API_KEY_SCOPES = [
+  'certificates:read',
+  'verify:read',
+] as const
+
+export type PublicApiKeyScope = (typeof PUBLIC_API_KEY_SCOPES)[number]
+
+/** Rate limit applied to every public API key (requests per minute). */
+export const PUBLIC_API_KEY_RATE_LIMIT_PER_MINUTE = 100
+
+/**
+ * Map of read-only endpoint paths to the scope required to access them.
+ * Public API keys are only accepted on these paths.
+ */
+const PUBLIC_API_KEY_ROUTE_SCOPES: Record<string, PublicApiKeyScope> = {
+  '/api/v1/certificates': 'certificates:read',
+  '/api/v1/verify': 'verify:read',
+}
+
+export interface PublicApiKeyContext {
+  keyId: string
+  cooperativeId: string
+  scopes: PublicApiKeyScope[]
+}
+
+export interface ApiKeyRecord {
+  id: string
+  cooperative_id: string
+  key_hash: string
+  scopes: string[] | null
+  revoked_at: string | null
+  expires_at: string | null
+}
+
+/** Hash a raw public API key for at-rest storage/lookup (SHA-256, hex). */
+export function hashApiKey(rawKey: string): string {
+  return createHash('sha256').update(rawKey).digest('hex')
+}
+
+/** Generate a cryptographically random raw public API key. */
+export function generatePublicApiKey(): string {
+  return `${PUBLIC_API_KEY_PREFIX}${randomBytes(24).toString('base64url')}`
+}
+
+/**
+ * Extract a raw public API key from the Authorization header, if present.
+ * Returns `null` when the header is absent or does not carry a `pk_` key.
+ */
+export function extractPublicApiKey(req: NextRequest): string | null {
+  const authHeader = req.headers.get('authorization') ?? ''
+  if (!authHeader.startsWith('Bearer ')) return null
+  const token = authHeader.slice(7).trim()
+  return token.startsWith(PUBLIC_API_KEY_PREFIX) ? token : null
+}
+
+/**
+ * Determine the scope required for a request path, if the path is one that
+ * public API keys may access. Returns `null` for any other path.
+ */
+export function requiredScopeForPath(pathname: string): PublicApiKeyScope | null {
+  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname
+  return PUBLIC_API_KEY_ROUTE_SCOPES[normalized] ?? null
+}
+
+/**
+ * Authenticate a public API key and enforce read-only scope access.
+ *
+ * - Only GET requests to the documented read-only endpoints are permitted.
+ * - The key must exist, be unrevoked, unexpired, and hold the scope required
+ *   by the request path.
+ *
+ * Returns a `PublicApiKeyContext` on success, or a `NextResponse` error.
+ */
+export async function requirePublicApiKey(
+  req: NextRequest
+): Promise<PublicApiKeyContext | NextResponse> {
+  const rawKey = extractPublicApiKey(req)
+  if (!rawKey) {
+    return NextResponse.json({ error: 'Missing API key' }, { status: 401 })
+  }
+
+  if (req.method !== 'GET') {
+    return NextResponse.json(
+      { error: 'API keys are read-only' },
+      { status: 403 }
+    )
+  }
+
+  const requiredScope = requiredScopeForPath(req.nextUrl.pathname)
+  if (!requiredScope) {
+    return NextResponse.json(
+      { error: 'API key is not permitted for this endpoint' },
+      { status: 403 }
+    )
+  }
+
+  const db = createServiceClient()
+  const { data, error } = await db
+    .from('api_keys')
+    .select('id, cooperative_id, key_hash, scopes, revoked_at, expires_at')
+    .eq('key_hash', hashApiKey(rawKey))
+    .maybeSingle()
+
+  if (error || !data) {
+    return NextResponse.json({ error: 'Invalid API key' }, { status: 401 })
+  }
+
+  const record = data as ApiKeyRecord
+
+  if (record.revoked_at) {
+    await auditLog({
+      action: 'auth.revoked_api_key',
+      metadata: { keyId: record.id, path: req.nextUrl.pathname },
+    })
+    return NextResponse.json({ error: 'API key has been revoked' }, { status: 401 })
+  }
+
+  if (record.expires_at && new Date(record.expires_at).getTime() <= Date.now()) {
+    return NextResponse.json({ error: 'API key has expired' }, { status: 401 })
+  }
+
+  const granted = (record.scopes ?? []).filter((scope): scope is PublicApiKeyScope =>
+    (PUBLIC_API_KEY_SCOPES as readonly string[]).includes(scope)
+  )
+
+  if (!granted.includes(requiredScope)) {
+    return NextResponse.json(
+      { error: `API key lacks required scope: ${requiredScope}` },
+      { status: 403 }
+    )
+  }
+
+  return {
+    keyId: record.id,
+    cooperativeId: record.cooperative_id,
+    scopes: granted,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -390,4 +606,86 @@ export async function revokeSessionFamily(familyId: string): Promise<void> {
     .update({ revoked_at: new Date().toISOString() })
     .eq('family_id', familyId)
     .is('revoked_at', null)
+}
+
+// ---------------------------------------------------------------------------
+// MFA / Authenticator Assurance Level helpers (issue #905)
+//
+// Supabase tracks the assurance level of an access token in its `aal` claim
+// (`aal1` = single factor, `aal2` = MFA satisfied). The claim is only trusted
+// after Supabase has verified the token via getUser().
+// ---------------------------------------------------------------------------
+
+export type SessionAal = 'aal1' | 'aal2'
+
+/**
+ * Read the `aal` claim from a JWT without verifying the signature.
+ * Returns `null` when the claim is missing or malformed.
+ */
+function extractAalClaim(token: string): SessionAal | null {
+  try {
+    const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString())
+    if (payload.aal === 'aal1' || payload.aal === 'aal2') return payload.aal
+    return null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Resolve the session assurance level for an access token.
+ *
+ * Verifies the token with Supabase first (so a forged `aal2` claim is never
+ * trusted), then reads the `aal` claim. Defaults to `aal1` when the claim is
+ * absent, which fails closed for MFA-protected operations.
+ */
+export async function getSessionAal(accessToken: string): Promise<SessionAal> {
+  const client = createUserClient(accessToken)
+  const { data, error } = await client.auth.getUser()
+  if (error || !data.user) return 'aal1'
+  return extractAalClaim(accessToken) ?? 'aal1'
+}
+
+/**
+ * Whether the user has at least one verified TOTP factor enrolled.
+ * Uses the service-role client so it works regardless of the caller's AAL.
+ */
+export async function hasVerifiedTotpFactor(userId: string): Promise<boolean> {
+  const db = createServiceClient()
+  const { data, error } = await db.auth.admin.mfa.listFactors({ userId })
+  if (error || !data) return false
+  const factors = (data as { factors?: Array<{ factor_type?: string; status?: string }> }).factors ?? []
+  return factors.some(
+    (factor) => factor.factor_type === 'totp' && factor.status === 'verified'
+  )
+}
+
+/**
+ * Guard for routes that require an MFA-elevated session (AAL2).
+ *
+ * Returns the authenticated context when the caller's session is at AAL2,
+ * otherwise a 403 `NextResponse` (with `mfa_required` when the user has a
+ * verified TOTP factor but has not completed the challenge yet).
+ */
+export async function requireAal2(
+  req: NextRequest
+): Promise<AuthContext | NextResponse> {
+  const auth = await requireAuth(req)
+  if (isAuthError(auth)) return auth
+
+  const aal = await getSessionAal(auth.accessToken)
+  if (aal === 'aal2') return auth
+
+  const mfaEnabled = await hasVerifiedTotpFactor(auth.user.id)
+  if (mfaEnabled) {
+    return NextResponse.json(
+      { error: 'MFA verification required', code: 'mfa_required' },
+      { status: 403 }
+    )
+  }
+
+  return NextResponse.json(
+    { error: 'This action requires two-factor authentication to be enabled', code: 'aal2_required' },
+    { status: 403 }
+  )
 }

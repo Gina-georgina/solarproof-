@@ -137,6 +137,7 @@ export default function VerifyPage() {
   const [copied, setCopied] = useState(false)
   const [embedCopied, setEmbedCopied] = useState(false)
   const [downloadError, setDownloadError] = useState<string | null>(null)
+  const [downloadingAudit, setDownloadingAudit] = useState(false)
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null)
   const [turnstileError, setTurnstileError] = useState<string | null>(null)
   const [turnstileReady, setTurnstileReady] = useState(false)
@@ -153,6 +154,7 @@ export default function VerifyPage() {
     setCopied(false)
     setEmbedCopied(false)
     setDownloadError(null)
+    setDownloadingAudit(false)
     setTurnstileToken(null)
     setTurnstileError(null)
     if (turnstileWidgetId.current && window.turnstile) {
@@ -228,11 +230,20 @@ export default function VerifyPage() {
   }, [kiosk, resetKiosk])
 
   async function handleDownloadAudit() {
-    if (!result) return
+    if (!result || downloadingAudit) return
     const certId = result.certificate.id
     setDownloadError(null)
+    setDownloadingAudit(true)
     try {
-      const res = await fetch(`/api/audit-log/export?certificate_id=${encodeURIComponent(certId)}`)
+      const today = new Date().toISOString().slice(0, 10)
+      const startDate = '2020-01-01'
+      const endDate = today
+      const params = new URLSearchParams({
+        certificate_id: certId,
+        start_date: startDate,
+        end_date: endDate,
+      })
+      const res = await fetch(`/api/audit-log/export?${params.toString()}`)
       if (!res.ok) {
         const body = await res.json().catch(() => ({}))
         const msg = body.error ?? 'Export failed. Please try again.'
@@ -241,19 +252,22 @@ export default function VerifyPage() {
         return
       }
       const blob = await res.blob()
-      const today = new Date().toISOString().slice(0, 10)
-      const filename = `solarproof-audit-${certId}-${today}.csv`
+      const filename = `audit-trail-${certId}-${startDate}-${endDate}.csv`
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = url
       a.download = filename
+      document.body.appendChild(a)
       a.click()
+      a.remove()
       URL.revokeObjectURL(url)
       pushToast({ variant: 'success', title: 'Audit trail downloaded', description: filename })
     } catch {
       const msg = 'Network error — could not download audit trail.'
       setDownloadError(msg)
       pushToast({ variant: 'error', title: 'Download failed', description: msg })
+    } finally {
+      setDownloadingAudit(false)
     }
   }
 
@@ -622,16 +636,19 @@ export default function VerifyPage() {
           {/* Download audit trail */}
           <div className="flex flex-col gap-2">
             <button
+              type="button"
               onClick={handleDownloadAudit}
+              disabled={downloadingAudit}
+              aria-busy={downloadingAudit}
               aria-label={`Download audit trail for certificate ${result.certificate.id} as CSV`}
               className={
                 kiosk
-                  ? 'inline-flex min-h-[56px] items-center gap-2 self-start rounded-xl border border-gray-300 bg-white px-6 py-3 text-lg font-semibold text-gray-700 hover:bg-gray-50 focus:outline-none focus-visible:ring-4 focus-visible:ring-yellow-400 focus-visible:ring-offset-2 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300 dark:hover:bg-gray-800'
-                  : 'inline-flex items-center gap-2 self-start rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-yellow-400 focus:ring-offset-2 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300 dark:hover:bg-gray-800'
+                  ? 'inline-flex min-h-[56px] items-center gap-2 self-start rounded-xl border border-gray-300 bg-white px-6 py-3 text-lg font-semibold text-gray-700 hover:bg-gray-50 focus:outline-none focus-visible:ring-4 focus-visible:ring-yellow-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300 dark:hover:bg-gray-800'
+                  : 'inline-flex items-center gap-2 self-start rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-yellow-400 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300 dark:hover:bg-gray-800'
               }
             >
               <Download className={kiosk ? 'h-5 w-5' : 'h-4 w-4'} aria-hidden="true" />
-              Download audit trail
+              {downloadingAudit ? 'Preparing CSV…' : 'Download audit trail'}
             </button>
             {downloadError && (
               <p role="alert" className="text-xs text-red-600 dark:text-red-400">

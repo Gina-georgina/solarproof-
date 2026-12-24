@@ -26,7 +26,24 @@ cd apps/contracts && stellar contract build
 DEPLOYER_SECRET_KEY=<secret> bash scripts/deploy-testnet.sh
 ```
 
-The script writes contract IDs to `scripts/deployments/testnet.json`.
+The script writes contract IDs to `scripts/deployments/testnet.json` and, as
+`NEXT_PUBLIC_*_ID` variables, to the gitignored `.env.contracts.local` in the repo
+root. Copy them into the web app's env file (replace any existing `*_ID` lines):
+
+```bash
+cat .env.contracts.local >> apps/web/.env.local
+```
+
+### Automated deployment (CI)
+
+On contract changes pushed to `develop`, `deploy-testnet-on-develop.yml` deploys the
+contracts and sets `ENERGY_TOKEN_ID`, `AUDIT_REGISTRY_ID` and `COMMUNITY_GOVERNANCE_ID`
+as variables on the GitHub `testnet` environment. Its integration test job reads them
+from there.
+
+**One-time setup:** add an `ENV_VARS_TOKEN` secret to the `testnet` environment: a
+fine-grained PAT for this repository with **Environments: read and write**. The default
+`GITHUB_TOKEN` cannot write environment variables, so the job fails without it.
 
 ```bash
 # 3. Initialize each contract
@@ -42,7 +59,7 @@ stellar contract invoke --id $GOV_ID --source deployer --network testnet \
   -- initialize --admin $ADMIN --quorum 51 --voting_period_ledgers 17280
 
 # 4. Update docs/deployments.md with the new contract IDs
-# 5. Set contract IDs in .env.local (see docs/DEPLOYMENT.md §2d)
+# 5. Copy .env.contracts.local into apps/web/.env.local (see docs/DEPLOYMENT.md §2d)
 ```
 
 ---

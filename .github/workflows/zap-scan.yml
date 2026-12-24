@@ -18,6 +18,27 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Verify Content-Security-Policy header is present
+        env:
+          TARGET_URL: ${{ github.event.inputs.target_url || 'https://staging.solarproof.example.com' }}
+        run: |
+          set -euo pipefail
+          headers="$(curl -sS -D - -o /dev/null "$TARGET_URL")"
+          csp="$(printf '%s\n' "$headers" | grep -i '^content-security-policy:' || true)"
+          if [ -z "$csp" ]; then
+            echo "::error::Missing Content-Security-Policy header on $TARGET_URL"
+            exit 1
+          fi
+          echo "Found CSP header: $csp"
+          if ! printf '%s\n' "$csp" | grep -qi "default-src 'self'"; then
+            echo "::error::CSP header does not include default-src 'self'"
+            exit 1
+          fi
+          if ! printf '%s\n' "$csp" | grep -qi 'report-uri /api/csp-report'; then
+            echo "::error::CSP header does not include report-uri /api/csp-report"
+            exit 1
+          fi
+
       - name: ZAP Full Active Scan
         uses: zaproxy/action-full-scan@v0.11.0
         with:

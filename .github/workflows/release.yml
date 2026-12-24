@@ -38,6 +38,61 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Report remote cache hit rate
+        shell: bash
+        env:
+          TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+          TURBO_TEAM: ${{ secrets.TURBO_TEAM }}
+        run: |
+          set -euo pipefail
+
+          # First run on a branch/PR is expected to miss the cache; only warn afterwards.
+          is_first_run=false
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.run_number }}" = "1" ]; then
+            is_first_run=true
+          fi
+
+          report() {
+            local pipeline="$1"
+            local task="$2"
+            local json_file="$3"
+
+            local hits misses total rate
+            hits=$(jq '[.tasks[] | select(.cache.status == "HIT")] | length' "$json_file")
+            misses=$(jq '[.tasks[] | select(.cache.status == "MISS")] | length' "$json_file")
+            total=$((hits + misses))
+
+            if [ "$total" -eq 0 ]; then
+              echo "### Turborepo cache: \`$pipeline\` ($task)" >> "$GITHUB_STEP_SUMMARY"
+              echo "No cacheable tasks were executed." >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              return
+            fi
+
+            rate=$(awk -v h="$hits" -v t="$total" 'BEGIN { printf "%.1f", (h / t) * 100 }')
+
+            {
+              echo "### Turborepo cache: \`$pipeline\` ($task)"
+              echo ""
+              echo "| Pipeline | Task | Cache hits | Cache misses | Hit rate |"
+              echo "| --- | --- | --- | --- | --- |"
+              echo "| $pipeline | $task | $hits | $misses | ${rate}% |"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            if [ "$is_first_run" = "false" ] && awk -v r="$rate" 'BEGIN { exit !(r < 50) }'; then
+              echo "::warning title=Turborepo cache hit rate below 50%::Pipeline '$pipeline' ($task) had a ${rate}% remote cache hit rate ($hits hits / $misses misses). Check TURBO_TOKEN and TURBO_TEAM configuration."
+            fi
+          }
+
+          for pipeline in web contracts; do
+            for task in build test; do
+              json_file="turbo-${pipeline}-${task}.json"
+              pnpm turbo run "$task" --filter="$pipeline" --dry=json > "$json_file"
+              report "$pipeline" "$task" "$json_file"
+            done
+          done
+
   docker:
     name: Build and Push Docker Image
     runs-on: ubuntu-latest
@@ -76,6 +131,61 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Report remote cache hit rate
+        shell: bash
+        env:
+          TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+          TURBO_TEAM: ${{ secrets.TURBO_TEAM }}
+        run: |
+          set -euo pipefail
+
+          # First run on a branch/PR is expected to miss the cache; only warn afterwards.
+          is_first_run=false
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.run_number }}" = "1" ]; then
+            is_first_run=true
+          fi
+
+          report() {
+            local pipeline="$1"
+            local task="$2"
+            local json_file="$3"
+
+            local hits misses total rate
+            hits=$(jq '[.tasks[] | select(.cache.status == "HIT")] | length' "$json_file")
+            misses=$(jq '[.tasks[] | select(.cache.status == "MISS")] | length' "$json_file")
+            total=$((hits + misses))
+
+            if [ "$total" -eq 0 ]; then
+              echo "### Turborepo cache: \`$pipeline\` ($task)" >> "$GITHUB_STEP_SUMMARY"
+              echo "No cacheable tasks were executed." >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              return
+            fi
+
+            rate=$(awk -v h="$hits" -v t="$total" 'BEGIN { printf "%.1f", (h / t) * 100 }')
+
+            {
+              echo "### Turborepo cache: \`$pipeline\` ($task)"
+              echo ""
+              echo "| Pipeline | Task | Cache hits | Cache misses | Hit rate |"
+              echo "| --- | --- | --- | --- | --- |"
+              echo "| $pipeline | $task | $hits | $misses | ${rate}% |"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            if [ "$is_first_run" = "false" ] && awk -v r="$rate" 'BEGIN { exit !(r < 50) }'; then
+              echo "::warning title=Turborepo cache hit rate below 50%::Pipeline '$pipeline' ($task) had a ${rate}% remote cache hit rate ($hits hits / $misses misses). Check TURBO_TOKEN and TURBO_TEAM configuration."
+            fi
+          }
+
+          for pipeline in web contracts; do
+            for task in build test; do
+              json_file="turbo-${pipeline}-${task}.json"
+              pnpm turbo run "$task" --filter="$pipeline" --dry=json > "$json_file"
+              report "$pipeline" "$task" "$json_file"
+            done
+          done
+
       - name: Apply image retention policy (keep last 20 tags)
         uses: actions/delete-package-versions@v5
         with:
@@ -86,3 +196,128 @@ jobs:
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Report remote cache hit rate
+        shell: bash
+        env:
+          TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+          TURBO_TEAM: ${{ secrets.TURBO_TEAM }}
+        run: |
+          set -euo pipefail
+
+          # First run on a branch/PR is expected to miss the cache; only warn afterwards.
+          is_first_run=false
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.run_number }}" = "1" ]; then
+            is_first_run=true
+          fi
+
+          report() {
+            local pipeline="$1"
+            local task="$2"
+            local json_file="$3"
+
+            local hits misses total rate
+            hits=$(jq '[.tasks[] | select(.cache.status == "HIT")] | length' "$json_file")
+            misses=$(jq '[.tasks[] | select(.cache.status == "MISS")] | length' "$json_file")
+            total=$((hits + misses))
+
+            if [ "$total" -eq 0 ]; then
+              echo "### Turborepo cache: \`$pipeline\` ($task)" >> "$GITHUB_STEP_SUMMARY"
+              echo "No cacheable tasks were executed." >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              return
+            fi
+
+            rate=$(awk -v h="$hits" -v t="$total" 'BEGIN { printf "%.1f", (h / t) * 100 }')
+
+            {
+              echo "### Turborepo cache: \`$pipeline\` ($task)"
+              echo ""
+              echo "| Pipeline | Task | Cache hits | Cache misses | Hit rate |"
+              echo "| --- | --- | --- | --- | --- |"
+              echo "| $pipeline | $task | $hits | $misses | ${rate}% |"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            if [ "$is_first_run" = "false" ] && awk -v r="$rate" 'BEGIN { exit !(r < 50) }'; then
+              echo "::warning title=Turborepo cache hit rate below 50%::Pipeline '$pipeline' ($task) had a ${rate}% remote cache hit rate ($hits hits / $misses misses). Check TURBO_TOKEN and TURBO_TEAM configuration."
+            fi
+          }
+
+          for pipeline in web contracts; do
+            for task in build test; do
+              json_file="turbo-${pipeline}-${task}.json"
+              pnpm turbo run "$task" --filter="$pipeline" --dry=json > "$json_file"
+              report "$pipeline" "$task" "$json_file"
+            done
+          done
+
+  cache-metrics:
+    name: Turborepo Remote Cache Metrics
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Report remote cache hit rate
+        shell: bash
+        env:
+          TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+          TURBO_TEAM: ${{ secrets.TURBO_TEAM }}
+        run: |
+          set -euo pipefail
+
+          # First run on a branch/PR is expected to miss the cache; only warn afterwards.
+          is_first_run=false
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.run_number }}" = "1" ]; then
+            is_first_run=true
+          fi
+
+          report() {
+            local pipeline="$1"
+            local task="$2"
+            local json_file="$3"
+
+            local hits misses total rate
+            hits=$(jq '[.tasks[] | select(.cache.status == "HIT")] | length' "$json_file")
+            misses=$(jq '[.tasks[] | select(.cache.status == "MISS")] | length' "$json_file")
+            total=$((hits + misses))
+
+            if [ "$total" -eq 0 ]; then
+              echo "### Turborepo cache: \`$pipeline\` ($task)" >> "$GITHUB_STEP_SUMMARY"
+              echo "No cacheable tasks were executed." >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              return
+            fi
+
+            rate=$(awk -v h="$hits" -v t="$total" 'BEGIN { printf "%.1f", (h / t) * 100 }')
+
+            {
+              echo "### Turborepo cache: \`$pipeline\` ($task)"
+              echo ""
+              echo "| Pipeline | Task | Cache hits | Cache misses | Hit rate |"
+              echo "| --- | --- | --- | --- | --- |"
+              echo "| $pipeline | $task | $hits | $misses | ${rate}% |"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            if [ "$is_first_run" = "false" ] && awk -v r="$rate" 'BEGIN { exit !(r < 50) }'; then
+              echo "::warning title=Turborepo cache hit rate below 50%::Pipeline '$pipeline' ($task) had a ${rate}% remote cache hit rate ($hits hits / $misses misses). Check TURBO_TOKEN and TURBO_TEAM configuration."
+            fi
+          }
+
+          for pipeline in web contracts; do
+            for task in build test; do
+              json_file="turbo-${pipeline}-${task}.json"
+              pnpm turbo run "$task" --filter="$pipeline" --dry=json > "$json_file"
+              report "$pipeline" "$task" "$json_file"
+            done
+          done

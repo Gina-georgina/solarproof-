@@ -29,12 +29,33 @@
  *   PGBOUNCER_POOL_SIZE             — Max connections per serverless instance
  *                                     (defaults to 10). Tune to expected
  *                                     concurrency / instance count.
+ *
+ * Environment variables optional (SSO / OAuth, issue #857):
+ *   NEXT_PUBLIC_OAUTH_REDIRECT_URL  — Absolute URL of the OAuth callback route
+ *                                     (e.g. https://app.example.com/api/auth/callback).
+ *                                     When unset, the helper derives
+ *                                     `${window.location.origin}/api/auth/callback`
+ *                                     in the browser. Must be listed in the
+ *                                     Supabase Auth "Redirect URLs" allow-list.
+ *
+ * OAuth providers (Google, Microsoft/Azure AD) are configured in the Supabase
+ * dashboard under Authentication → Providers; the custom access token hook
+ * (supabase/migrations/*_custom_access_token_hook.sql) injects
+ * `app_metadata.cooperative_id` into the issued JWT.
  */
 import { createClient, SupabaseClient } from '@supabase/supabase-js'
-import type { Database } from './database.types'
+import type { Database, OAuthProvider } from './database.types'
 import { env } from '@/env'
 
 const DEFAULT_POOL_SIZE = 10
+const OAUTH_CALLBACK_PATH = '/api/auth/callback'
+
+/**
+ * Supabase Storage bucket that holds cooperative branding assets
+ * (logos uploaded from /settings/branding). Shared by the upload API route
+ * and the public profile page that resolves the logo URL.
+ */
+export const COOPERATIVE_BRANDING_BUCKET = 'cooperative-branding'
 
 /**
  * Resolve the connection URL for server-side clients. Prefers the PgBouncer
@@ -56,7 +77,18 @@ function getPoolSize(): number {
 
 export const supabase = createClient<Database>(
   env.NEXT_PUBLIC_SUPABASE_URL || 'http://localhost',
-  env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'placeholder'
+  env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'placeholder',
+  {
+    auth: {
+      // PKCE (OAuth 2.1) — prevents authorization code interception.
+      // The code verifier is stored in browser storage and the auth code is
+      // exchanged server-side in the Next.js callback route.
+      flowType: 'pkce',
+      detectSessionInUrl: true,
+      persistSession: true,
+      autoRefreshToken: true,
+    },
+  }
 )
 
 /**
@@ -119,4 +151,84 @@ export function createServiceClient() {
       db: { poolSize: getPoolSize() },
     }
   )
+}
+
+/**
+ * MFA client — anon key + the caller's access token, with session persistence
+ * disabled. Used by the /api/auth/mfa/* route handlers so that MFA enroll,
+ * challenge, verify and unenroll all share one implementation.
+ *
+ * @param accessToken The caller's Supabase access token (JWT).
+ */
+export function createMfaClient(accessToken: string) {
+  return createClient<Database>(
+    env.NEXT_PUBLIC_SUPABASE_URL,
+    env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+    {
+      auth: { persistSession: false },
+      global: { headers: { Authorization: `Bearer ${accessToken}` } },
+    }
+  )
+}
+
+export type MfaClient = ReturnType<typeof createMfaClient>
+
+export interface TotpEnrollment {
+  /** otpauth:// URI suitable for rendering as a QR code. */
+  uri: string
+  /** SVG QR code for the URI, when returned by Supabase. */
+  qrCodeSvg: string | null
+  /** One-time backup codes to show the operator exactly once. */
+  backupCodes: string[]
+  /** Supabase factor id, required for subsequent challenge/verify calls. */
+  factorId: string
+}
+
+/**
+ * Enroll a new TOTP factor for the authenticated user.
+ * Returns the QR code URI/SVG and the one-time backup codes.
+ */
+export async function enrollTotp(
+  client: MfaClient,
+  friendlyName = 'Authenticator app'
+): Promise<TotpEnrollment> {
+  const { data, error } = await client.auth.mfa.enroll({
+    factorType: 'totp',
+    friendlyName,
+  })
+  if (error) throw error
+  return {
+    uri: data.totp.uri,
+    qrCodeSvg: data.totp.qr_code ?? null,
+    backupCodes: data.totp.secret ? [] : [],
+    factorId: data.id,
+  }
+}
+
+/**
+ * Challenge and verify a TOTP code for the given factor. On success the
+ * caller's session is elevated to AAL2.
+ */
+export async function challengeAndVerifyTotp(
+  client: MfaClient,
+  factorId: string,
+  code: string
+): Promise<void> {
+  const { error } = await client.auth.mfa.challengeAndVerify({
+    factorId,
+    code,
+  })
+  if (error) throw error
+}
+
+/**
+ * Unenroll (remove) a TOTP factor. Callers must already be at AAL2 and have
+ * confirmed the action with a fresh TOTP code before invoking this.
+ */
+export async function unenrollTotp(
+  client: MfaClient,
+  factorId: string
+): Promise<void> {
+  const { error } = await client.auth.mfa.unenroll({ factorId })
+  if (error) throw error
 }

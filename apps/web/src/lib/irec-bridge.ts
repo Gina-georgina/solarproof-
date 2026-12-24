@@ -1,11 +1,19 @@
 import { logger } from '@/lib/logger'
 
+export type EnergyType = 'solar' | 'wind' | 'hydro' | 'biomass'
+
 export interface IRecRetirementPayload {
   beneficiary: string
   volumeWh: number
   vintageStart: string
   vintageEnd: string
   notes: string
+  /**
+   * Energy source of the underlying generation (solar, wind, hydro, biomass).
+   * Forwarded to the I-REC registry so the issued EAC records the correct
+   * energy type. Optional for backwards compatibility; defaults to 'solar'.
+   */
+  energyType?: EnergyType
   /**
    * Certificate validity period start (ISO 8601). Optional.
    * Forwarded to the I-REC registry so it can validate the certificate
@@ -62,6 +70,7 @@ export async function triggerIRecRetirement(payload: IRecRetirementPayload, corr
     //   body: JSON.stringify({
     //     beneficiary: payload.beneficiary,
     //     volumeWh: payload.volumeWh,
+    //     energyType: payload.energyType ?? 'solar',
     //     vintage: { start: payload.vintageStart, end: payload.vintageEnd },
     //     validity: { start: payload.validityStart, end: payload.validityEnd },
     //     notes: payload.notes,
@@ -75,6 +84,7 @@ export async function triggerIRecRetirement(payload: IRecRetirementPayload, corr
     log.info('irec.bridge.retirement_success', {
       beneficiary: payload.beneficiary,
       volumeWh: payload.volumeWh,
+      energyType: payload.energyType ?? 'solar',
       validityStart: payload.validityStart,
       validityEnd: payload.validityEnd,
     })

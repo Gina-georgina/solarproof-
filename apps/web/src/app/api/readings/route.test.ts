@@ -83,6 +83,19 @@ async function makeBody(privKey: Uint8Array, overrides: Record<string, unknown> 
   }
 }
 
+/**
+ * Normalizes volatile fields (generated IDs, timestamps, request ids) so that
+ * inline snapshots stay stable across runs.
+ */
+function normalizeResponse(body: unknown): unknown {
+  if (body === null || typeof body !== 'object') return body
+  const clone = JSON.parse(JSON.stringify(body)) as Record<string, unknown>
+  for (const key of ['reading_id', 'job_id', 'certificate_id', 'request_id', 'timestamp', 'created_at']) {
+    if (key in clone) clone[key] = `<${key}>`
+  }
+  return clone
+}
+
 function makeRequest(body: unknown, apiKey = 'mk_test_api_key') {
   return {
     json: () => Promise.resolve(body),
@@ -132,6 +145,7 @@ describe('POST /api/readings', () => {
     expect(body).toHaveProperty('error')
     expect(body).toHaveProperty('code')
     expect(typeof body.error).toBe('string')
+    expect(normalizeResponse(body)).toMatchInlineSnapshot()
   })
 
   it('returns 400 when meter_id is missing', async () => {
@@ -141,6 +155,7 @@ describe('POST /api/readings', () => {
     expect(body).toHaveProperty('error')
     expect(body).toHaveProperty('code')
     expect(body).toHaveProperty('details')
+    expect(normalizeResponse(body)).toMatchInlineSnapshot()
   })
 
   it('returns 400 when meter_id is not a UUID', async () => {
@@ -187,6 +202,50 @@ describe('POST /api/readings', () => {
     expect((await POST(makeRequest({ meter_id: METER_ID, kwh: KWH, timestamp: Math.floor(Date.now() / 1000), signature_hex: 'a'.repeat(128) }))).status).toBe(400)
   })
 
+  // ── metadata validation (#803) ─────────────────────────────────────────────
+
+  it.each([
+    ['metadata is a string', 'firmware 1.0'],
+    ['metadata is an array', []],
+    ['metadata is null', null],
+    ['firmware_version is a number', { firmware_version: 12 }],
+    ['latitude is out of range', { location_lat: 91, location_lon: 0 }],
+    ['longitude is a string', { location_lat: 0, location_lon: '10' }],
+    ['latitude is given without longitude', { location_lat: 10 }],
+    ['metadata has unknown fields', { firmware_version: '1', serial: 'x' }],
+  ])('returns 400 when %s', async (_label, metadata) => {
+    const { privKey } = await makeKeypair()
+    const res = await POST(makeRequest(await makeBody(privKey, { metadata })))
+    expect(res.status).toBe(400)
+    const body = await res.json()
+    expect(body.code).toBe('VALIDATION')
+    expect(JSON.stringify(body.details)).toContain('metadata')
+  })
+
+  it('persists valid metadata in readings.metadata', async () => {
+    const { privKey, pubKeyHex } = await makeKeypair()
+    mockDb({ id: METER_ID, pubkey_hex: pubKeyHex, cooperative_id: 'coop-1', api_key: 'mk_test_api_key' })
+    const metadata = { firmware_version: '1.4.2', hardware_model: 'SP-Meter-3', location_lat: -1.29, location_lon: 36.82 }
+
+    const res = await POST(makeRequest(await makeBody(privKey, { metadata })))
+    expect(res.status).toBe(202)
+
+    const db = vi.mocked(createServiceClient).mock.results[0].value as { from: (t: string) => { insert: ReturnType<typeof vi.fn> } }
+    const insert = db.from('readings').insert
+    expect(insert).toHaveBeenCalledWith(expect.objectContaining({ metadata }))
+  })
+
+  it('stores null metadata when none is supplied', async () => {
+    const { privKey, pubKeyHex } = await makeKeypair()
+    mockDb({ id: METER_ID, pubkey_hex: pubKeyHex, cooperative_id: 'coop-1', api_key: 'mk_test_api_key' })
+
+    const res = await POST(makeRequest(await makeBody(privKey)))
+    expect(res.status).toBe(202)
+
+    const db = vi.mocked(createServiceClient).mock.results[0].value as { from: (t: string) => { insert: ReturnType<typeof vi.fn> } }
+    expect(db.from('readings').insert).toHaveBeenCalledWith(expect.objectContaining({ metadata: null }))
+  })
+
   // ── 404 for unknown meter ──────────────────────────────────────────────────
 
   it('returns 404 when meter is not found', async () => {
@@ -214,6 +273,7 @@ describe('POST /api/readings', () => {
     }))
 
     expect(response.status).toBe(403)
+    expect(normalizeResponse(await response.json())).toMatchInlineSnapshot()
   })
 
   // ── 401 for invalid signature ──────────────────────────────────────────────
@@ -224,7 +284,9 @@ describe('POST /api/readings', () => {
     mockDb({ id: METER_ID, pubkey_hex: pubKeyHex, cooperative_id: 'coop-1', api_key: 'mk_test_api_key' })
     const res = await POST(makeRequest(await makeBody(wrongKey)))
     expect(res.status).toBe(401)
-    expect((await res.json()).error).toMatch(/invalid meter signature/i)
+    const body = await res.json()
+    expect(body.error).toMatch(/invalid meter signature/i)
+    expect(normalizeResponse(body)).toMatchInlineSnapshot()
   })
 
   it('returns 401 when signature_hex is all zeros', async () => {
@@ -244,6 +306,7 @@ describe('POST /api/readings', () => {
     const json = await res.json()
     expect(json.reading_id).toBeDefined()
     expect(json.job_id).toBeDefined()
+    expect(normalizeResponse(json)).toMatchInlineSnapshot()
   })
 
   it('enqueues anchor_and_mint job with correct reading hash', async () => {
@@ -269,7 +332,9 @@ describe('POST /api/readings', () => {
     mockDb({ id: METER_ID, pubkey_hex: pubKeyHex, cooperative_id: 'coop-1', api_key: 'mk_test_api_key' })
     const res = await POST(makeRequest(await makeBody(privKey), null as unknown as string))
     expect(res.status).toBe(401)
-    expect((await res.json()).error).toMatch(/api key/i)
+    const body = await res.json()
+    expect(body.error).toMatch(/api key/i)
+    expect(normalizeResponse(body)).toMatchInlineSnapshot()
   })
 
   it('returns 401 when x-api-key is wrong', async () => {
@@ -295,6 +360,54 @@ describe('POST /api/readings', () => {
       const body = await res.json()
       expect(typeof body.error).toBe('string')
       expect(typeof body.code).toBe('string')
+      expect(normalizeResponse(body)).toMatchInlineSnapshot()
     }
+  })
+
+  // ── free-tier quota enforcement ────────────────────────────────────────────
+
+  it('returns 402 when the free-tier monthly reading quota is exceeded', async () => {
+    const { privKey, pubKeyHex } = await makeKeypair()
+    mockDb({
+      id: METER_ID,
+      pubkey_hex: pubKeyHex,
+      cooperative_id: 'coop-1',
+      api_key: 'mk_test_api_key',
+      cooperative_plan: 'free',
+      monthly_reading_count: 100,
+    })
+    const res = await POST(makeRequest(await makeBody(privKey)))
+    expect(res.status).toBe(402)
+    const body = await res.json()
+    expect(body.code).toBe('quota_exceeded')
+    expect(normalizeResponse(body)).toMatchInlineSnapshot()
+  })
+
+  it('allows readings under the free-tier monthly quota', async () => {
+    const { privKey, pubKeyHex } = await makeKeypair()
+    mockDb({
+      id: METER_ID,
+      pubkey_hex: pubKeyHex,
+      cooperative_id: 'coop-1',
+      api_key: 'mk_test_api_key',
+      cooperative_plan: 'free',
+      monthly_reading_count: 99,
+    })
+    const res = await POST(makeRequest(await makeBody(privKey)))
+    expect(res.status).toBe(202)
+  })
+
+  it('does not enforce a monthly quota on paid plans', async () => {
+    const { privKey, pubKeyHex } = await makeKeypair()
+    mockDb({
+      id: METER_ID,
+      pubkey_hex: pubKeyHex,
+      cooperative_id: 'coop-1',
+      api_key: 'mk_test_api_key',
+      cooperative_plan: 'paid',
+      monthly_reading_count: 100_000,
+    })
+    const res = await POST(makeRequest(await makeBody(privKey)))
+    expect(res.status).toBe(202)
   })
 })

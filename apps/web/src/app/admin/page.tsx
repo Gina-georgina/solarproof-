@@ -34,11 +34,25 @@ function authHeaders(token: string) {
   return { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
 }
 
-async function fetchOperators(token: string): Promise<Operator[]> {
-  const res = await fetch('/api/admin/operators', { headers: authHeaders(token) })
+interface OperatorsPage {
+  data: Operator[]
+  next_cursor: string | null
+  total: number
+}
+
+async function fetchOperators(token: string, cursor?: string | null): Promise<OperatorsPage> {
+  const params = new URLSearchParams()
+  if (cursor) params.set('cursor', cursor)
+  const qs = params.toString()
+  const res = await fetch(`/api/admin/operators${qs ? `?${qs}` : ''}`, { headers: authHeaders(token) })
   if (res.status === 401) throw new Error('Unauthorized')
   if (!res.ok) throw new Error('Failed to load operators')
-  return res.json().then((d) => d.data)
+  const json = await res.json()
+  return {
+    data: json.data ?? [],
+    next_cursor: json.next_cursor ?? null,
+    total: json.total ?? 0,
+  }
 }
 
 async function fetchStats(token: string): Promise<Stats> {
@@ -111,15 +125,23 @@ export default function AdminPage() {
   }, [drawerOpen])
 
   const {
-    data: operators,
+    data: operatorsPages,
     isLoading: opsLoading,
     error: opsError,
-  } = useQuery({
+    hasNextPage,
+    fetchNextPage,
+    isFetchingNextPage,
+  } = useInfiniteQuery({
     queryKey: ['admin', 'operators', token],
-    queryFn: () => fetchOperators(token),
+    queryFn: ({ pageParam }) => fetchOperators(token, pageParam),
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage) => lastPage.next_cursor ?? undefined,
     enabled: authed,
     retry: false,
   })
+
+  const operators = operatorsPages?.pages.flatMap((p) => p.data) ?? []
+  const totalOperators = operatorsPages?.pages[0]?.total ?? 0
 
   const {
     data: stats,
