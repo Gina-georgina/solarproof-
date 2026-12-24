@@ -1,5 +1,9 @@
+'use client'
+
 import Link from 'next/link'
+import { useState } from 'react'
 import { Sun, Shield, Search, Zap } from 'lucide-react'
+import { signInWithOAuth } from '@/lib/supabase'
 
 const features = [
   {
@@ -30,6 +34,22 @@ const steps = [
 ]
 
 export default function HomePage() {
+  const [oauthError, setOauthError] = useState<string | null>(null)
+  const [pendingProvider, setPendingProvider] = useState<'google' | 'azure' | null>(null)
+
+  async function handleOAuth(provider: 'google' | 'azure') {
+    setOauthError(null)
+    setPendingProvider(provider)
+    try {
+      await signInWithOAuth(provider, `${window.location.origin}/dashboard`)
+    } catch (err) {
+      setOauthError(
+        err instanceof Error ? err.message : 'Unable to start sign-in. Please try again.'
+      )
+      setPendingProvider(null)
+    }
+  }
+
   return (
     <div className="mx-auto max-w-5xl px-4 py-12 sm:py-20">
       {/* Hero */}
@@ -61,6 +81,51 @@ export default function HomePage() {
           </Link>
         </div>
       </header>
+
+      {/* Sign in */}
+      <section
+        aria-labelledby="signin-heading"
+        className="mx-auto mb-12 max-w-md rounded-xl border border-gray-200 bg-white p-6 dark:border-gray-800 dark:bg-gray-900 sm:mb-16"
+      >
+        <h2
+          id="signin-heading"
+          className="mb-4 text-center text-lg font-semibold text-gray-900 dark:text-gray-100"
+        >
+          Sign in
+        </h2>
+        <div className="flex flex-col gap-3">
+          <button
+            type="button"
+            onClick={() => handleOAuth('google')}
+            disabled={pendingProvider !== null}
+            className="w-full rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-gray-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800 dark:focus:ring-offset-gray-950"
+          >
+            {pendingProvider === 'google' ? 'Redirecting to Google…' : 'Sign in with Google'}
+          </button>
+          <button
+            type="button"
+            onClick={() => handleOAuth('azure')}
+            disabled={pendingProvider !== null}
+            className="w-full rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-gray-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800 dark:focus:ring-offset-gray-950"
+          >
+            {pendingProvider === 'azure' ? 'Redirecting to Microsoft…' : 'Sign in with Microsoft'}
+          </button>
+        </div>
+        {oauthError && (
+          <p role="alert" className="mt-3 text-center text-sm text-red-600 dark:text-red-400">
+            {oauthError}
+          </p>
+        )}
+        <p className="mt-4 text-center text-xs text-gray-500 dark:text-gray-500">
+          Prefer email and password?{' '}
+          <Link
+            href="/login"
+            className="font-medium text-yellow-600 underline hover:text-yellow-700 dark:text-yellow-400 dark:hover:text-yellow-300"
+          >
+            Use email sign-in
+          </Link>
+        </p>
+      </section>
 
       {/* Feature cards */}
       <section aria-labelledby="features-heading">

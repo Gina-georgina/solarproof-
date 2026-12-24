@@ -4,10 +4,18 @@
  * Abuse protection rules (documented):
  *   POST /api/readings — 10 requests / 60 s per IP
  *   GET  /api/verify   — 30 requests / 60 s per IP
+ *   POST /api/auth/refresh — 10 requests / 15 min per IP
+ *   POST /api/auth/refresh — 20 requests / 60 min per refresh token
  *
  * In production, replace the in-memory store with an edge KV store
  * (e.g. Upstash Redis / Vercel KV) so limits are enforced across all
  * serverless instances.
+ *
+ * Failure mode (fail open): when the Redis-backed limiter is unreachable
+ * (connection refused, timeout, missing config), rate limiting degrades to
+ * allow-all rather than block-all so a cache outage cannot take down the
+ * public API. A warning is logged once per failure window. The in-memory
+ * limiter below remains the local/dev implementation and is unaffected.
  */
 
 interface Bucket {
@@ -31,6 +39,84 @@ export interface RateLimitResult {
   resetAt: number
 }
 
+/** Result returned when the limiter backend is unavailable (fail open). */
+export const FAIL_OPEN_RATE_LIMIT_RESULT: RateLimitResult = {
+  allowed: true,
+  remaining: Number.POSITIVE_INFINITY,
+  resetAt: 0,
+}
+
+let lastFailOpenWarningAt = 0
+const FAIL_OPEN_WARNING_INTERVAL_MS = 60_000
+
+/**
+ * Log a warning that the rate-limit backend is unavailable and that requests
+ * are being allowed through (fail open). Throttled to avoid log spam during
+ * an outage.
+ */
+export function logRateLimitFailOpen(reason: unknown): void {
+  const now = Date.now()
+  if (now - lastFailOpenWarningAt < FAIL_OPEN_WARNING_INTERVAL_MS) return
+  lastFailOpenWarningAt = now
+  console.warn(
+    '[rate-limit] Redis backend unavailable — failing open (allow-all). ' +
+      'Rate limits are NOT being enforced until the backend recovers.',
+    reason instanceof Error ? reason.message : reason,
+  )
+}
+
+/**
+ * Reset the fail-open warning throttle. Intended for tests.
+ */
+export function resetRateLimitFailOpenState(): void {
+  lastFailOpenWarningAt = 0
+}
+
+/**
+ * Optional Redis-backed limiter hook. When configured (e.g. via
+ * `RATE_LIMIT_REDIS_URL`), it is consulted before the in-memory store.
+ * Any error thrown by the hook is treated as backend unavailability and
+ * results in fail-open (allow-all) behaviour.
+ */
+export type RedisRateLimitChecker = (
+  key: string,
+  limit: number,
+  windowMs: number,
+) => Promise<RateLimitResult>
+
+let redisChecker: RedisRateLimitChecker | null = null
+
+/**
+ * Register (or clear, with `null`) the Redis-backed rate-limit checker.
+ * Intended for wiring the production KV/Redis store and for tests.
+ */
+export function setRedisRateLimitChecker(checker: RedisRateLimitChecker | null): void {
+  redisChecker = checker
+}
+
+/**
+ * Async rate-limit check that prefers the Redis-backed limiter when one is
+ * registered and falls back to the in-memory store otherwise.
+ *
+ * If the Redis checker throws (e.g. Redis container stopped / unreachable),
+ * this fails open: the request is allowed and a throttled warning is logged.
+ */
+export async function checkRateLimitAsync(
+  key: string,
+  limit: number,
+  windowMs: number,
+): Promise<RateLimitResult> {
+  if (redisChecker) {
+    try {
+      return await redisChecker(key, limit, windowMs)
+    } catch (err) {
+      logRateLimitFailOpen(err)
+      return { ...FAIL_OPEN_RATE_LIMIT_RESULT }
+    }
+  }
+  return checkRateLimit(key, limit, windowMs)
+}
+
 /** Verify endpoint policy for authenticated / verified callers: 30 requests / 60 s per IP. */
 export const VERIFY_RATE_LIMIT = {
   limit: 30,
@@ -52,6 +138,18 @@ export function checkVerifyRateLimit(ip: string): RateLimitResult {
 }
 
 /**
+ * Async variant of {@link checkVerifyRateLimit} that uses the Redis-backed
+ * limiter when available and fails open on backend failure.
+ */
+export async function checkVerifyRateLimitAsync(ip: string): Promise<RateLimitResult> {
+  return checkRateLimitAsync(
+    `ip:verify:${ip}`,
+    VERIFY_RATE_LIMIT.limit,
+    VERIFY_RATE_LIMIT.windowMs,
+  )
+}
+
+/**
  * Rate-limit helper for unverified callers of the public verifier.
  * Uses a distinct key (`ip:verify:unverified:<ip>`) so the stricter
  * unverified tier never collides with the authenticated tier.
@@ -62,6 +160,168 @@ export function checkUnverifiedVerifyRateLimit(ip: string): RateLimitResult {
     VERIFY_UNVERIFIED_RATE_LIMIT.limit,
     VERIFY_UNVERIFIED_RATE_LIMIT.windowMs,
   )
+}
+
+/** Refresh endpoint policy per IP: 10 refresh attempts / 15 min per IP. */
+export const REFRESH_IP_RATE_LIMIT = {
+  limit: 10,
+  windowMs: 15 * 60_000,
+} as const
+
+/** Refresh endpoint policy per refresh token: 20 refresh attempts / 60 min per token. */
+export const REFRESH_TOKEN_RATE_LIMIT = {
+  limit: 20,
+  windowMs: 60 * 60_000,
+} as const
+
+/**
+ * Rate-limit helper for the auth refresh endpoint, keyed by client IP.
+ * Uses the key `ip:refresh:<ip>` so it never collides with other routes.
+ */
+export function checkRefreshIpRateLimit(ip: string): RateLimitResult {
+  return checkRateLimit(`ip:refresh:${ip}`, REFRESH_IP_RATE_LIMIT.limit, REFRESH_IP_RATE_LIMIT.windowMs)
+}
+
+/**
+ * Rate-limit helper for the auth refresh endpoint, keyed by a hash of the
+ * presented refresh token (never the raw token). Uses the key
+ * `token:refresh:<hash>` so it never collides with the IP-scoped bucket.
+ */
+export function checkRefreshTokenRateLimit(tokenHash: string): RateLimitResult {
+  return checkRateLimit(
+    `token:refresh:${tokenHash}`,
+    REFRESH_TOKEN_RATE_LIMIT.limit,
+    REFRESH_TOKEN_RATE_LIMIT.windowMs,
+  )
+}
+
+/**
+ * Async variant of {@link checkUnverifiedVerifyRateLimit} that uses the
+ * Redis-backed limiter when available and fails open on backend failure.
+ */
+export async function checkUnverifiedVerifyRateLimitAsync(ip: string): Promise<RateLimitResult> {
+  return checkRateLimitAsync(
+    `ip:verify:unverified:${ip}`,
+    VERIFY_UNVERIFIED_RATE_LIMIT.limit,
+    VERIFY_UNVERIFIED_RATE_LIMIT.windowMs,
+  )
+}
+
+/**
+ * Login endpoint policy: 10 attempts / 15 minutes per IP.
+ */
+export const LOGIN_RATE_LIMIT = {
+  limit: 10,
+  windowMs: 15 * 60_000,
+} as const
+
+const LOGIN_KEY_PREFIX = 'ip:login:'
+
+function loginKey(ip: string): string {
+  return `${LOGIN_KEY_PREFIX}${ip}`
+}
+
+/**
+ * Lazily resolve the Redis connection so tests can mock the module before
+ * the client is created. Returns null when Redis is unavailable.
+ */
+async function getLoginRedis(): Promise<{
+  incr: (key: string) => Promise<number>
+  expire: (key: string, seconds: number) => Promise<number>
+  ttl: (key: string) => Promise<number>
+  del: (key: string) => Promise<number>
+} | null> {
+  try {
+    const mod = await import('./redis')
+    const conn = mod.getRedisConnection?.()
+    if (!conn) return null
+    return conn as unknown as {
+      incr: (key: string) => Promise<number>
+      expire: (key: string, seconds: number) => Promise<number>
+      ttl: (key: string) => Promise<number>
+      del: (key: string) => Promise<number>
+    }
+  } catch {
+    return null
+  }
+}
+
+export interface LoginRateLimitResult extends RateLimitResult {
+  /** Seconds until the client may retry (0 when allowed). */
+  retryAfter: number
+}
+
+/**
+ * Atomically increments the per-IP login attempt counter and ensures the
+ * 15-minute TTL is set. Returns whether the attempt is allowed along with
+ * the remaining attempts and a Retry-After value derived from the key TTL.
+ */
+export async function checkLoginRateLimit(ip: string): Promise<LoginRateLimitResult> {
+  const key = loginKey(ip)
+  const windowSeconds = Math.ceil(LOGIN_RATE_LIMIT.windowMs / 1000)
+  const redis = await getLoginRedis()
+
+  if (!redis) {
+    // Fall back to the in-memory limiter when Redis is unavailable.
+    const result = checkRateLimit(key, LOGIN_RATE_LIMIT.limit, LOGIN_RATE_LIMIT.windowMs)
+    const retryAfter = result.allowed
+      ? 0
+      : Math.max(1, Math.ceil((result.resetAt - Date.now()) / 1000))
+    return { ...result, retryAfter }
+  }
+
+  const count = await redis.incr(key)
+  if (count === 1) {
+    await redis.expire(key, windowSeconds)
+  }
+
+  const ttl = await redis.ttl(key)
+  const effectiveTtl = ttl > 0 ? ttl : windowSeconds
+  const allowed = count <= LOGIN_RATE_LIMIT.limit
+  const remaining = Math.max(0, LOGIN_RATE_LIMIT.limit - count)
+  const resetAt = Date.now() + effectiveTtl * 1000
+
+  return {
+    allowed,
+    remaining,
+    resetAt,
+    retryAfter: allowed ? 0 : Math.max(1, effectiveTtl),
+  }
+}
+
+/**
+ * Records a failed login attempt for the given IP, incrementing the counter
+ * and (re)applying the 15-minute TTL on first write.
+ */
+export async function recordLoginFailure(ip: string): Promise<void> {
+  const key = loginKey(ip)
+  const windowSeconds = Math.ceil(LOGIN_RATE_LIMIT.windowMs / 1000)
+  const redis = await getLoginRedis()
+
+  if (!redis) {
+    checkRateLimit(key, LOGIN_RATE_LIMIT.limit, LOGIN_RATE_LIMIT.windowMs)
+    return
+  }
+
+  const count = await redis.incr(key)
+  if (count === 1) {
+    await redis.expire(key, windowSeconds)
+  }
+}
+
+/**
+ * Clears the login attempt counter for the given IP after a successful login.
+ */
+export async function resetLoginRateLimit(ip: string): Promise<void> {
+  const key = loginKey(ip)
+  const redis = await getLoginRedis()
+
+  if (!redis) {
+    store.delete(key)
+    return
+  }
+
+  await redis.del(key)
 }
 
 /**
@@ -103,6 +363,24 @@ export function checkVerifyRateLimitForRequest(
 
   const ip = getClientIp(req)
   return options.verified ? checkVerifyRateLimit(ip) : checkUnverifiedVerifyRateLimit(ip)
+}
+
+/**
+ * Async variant of {@link checkVerifyRateLimitForRequest} that uses the
+ * Redis-backed limiter when available and fails open on backend failure.
+ */
+export async function checkVerifyRateLimitForRequestAsync(
+  req: Request,
+  options: { verified: boolean },
+): Promise<RateLimitResult> {
+  if (hasAdminToken(req)) {
+    return { allowed: true, remaining: Number.POSITIVE_INFINITY, resetAt: 0 }
+  }
+
+  const ip = getClientIp(req)
+  return options.verified
+    ? checkVerifyRateLimitAsync(ip)
+    : checkUnverifiedVerifyRateLimitAsync(ip)
 }
 
 /**

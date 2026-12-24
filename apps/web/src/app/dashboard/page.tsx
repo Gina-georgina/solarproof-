@@ -20,6 +20,9 @@ import { AccessibleLegend } from '@/components/accessible-chart-legend'
 import { StatCardSkeleton, ChartSkeleton, TableRowSkeleton } from '@/components/skeleton'
 import { useState, useMemo, memo, useEffect } from 'react'
 import { useRealtimeReadings } from '@/hooks/use-realtime-readings'
+import { useRealtimeCertificates } from '@/hooks/use-realtime-certificates'
+import { useToast } from '@/components/toast-provider'
+import { OnboardingWizard } from '@/components/onboarding-wizard'
 import { ErrorBoundary } from '@/components/error-boundary'
 import { usePersistentFilters } from '@/hooks/use-persistent-filters'
 
@@ -377,7 +380,27 @@ export default function DashboardPage() {
   }, [range, granularity])
 
   const { isConnected, error: wsError } = useRealtimeReadings()
+  const { pushToast } = useToast()
+  const [onboardingOpen, setOnboardingOpen] = useState(false)
   const queryClient = useQueryClient()
+
+  useRealtimeCertificates({
+    onEvent: (event) => {
+      const variant =
+        event.event_type === 'failed'
+          ? 'error'
+          : event.event_type === 'verified'
+            ? 'success'
+            : 'info'
+      const label = event.event_type.charAt(0).toUpperCase() + event.event_type.slice(1)
+      pushToast({
+        variant,
+        title: `Certificate ${label.toLowerCase()}`,
+        message: event.message ?? `Certificate ${event.certificate_id} was ${event.event_type}.`,
+      })
+      queryClient.invalidateQueries({ queryKey: ['notifications'] })
+    },
+  })
   const router = useRouter()
   const searchParams = useSearchParams()
 
@@ -566,6 +589,14 @@ export default function DashboardPage() {
             className="rounded-lg border border-gray-200 px-3 py-1.5 text-xs font-medium text-gray-600 hover:bg-gray-50 dark:border-gray-800 dark:text-gray-400 dark:hover:bg-gray-900"
           >
             Clear filters
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setOnboardingOpen(true)}
+            className="rounded-lg bg-yellow-400 px-3 py-1.5 text-xs font-semibold text-gray-900 hover:bg-yellow-300"
+          >
+            Get started
           </button>
 
           <div className="h-6 w-px bg-gray-200 dark:bg-gray-800" />
@@ -1014,6 +1045,8 @@ export default function DashboardPage() {
             : `Showing readings ${rangeStart} to ${rangeEnd} of ${totalReadings}. Page ${page} of ${totalPages}.`}
         </p>
       </section>
+
+      <OnboardingWizard open={onboardingOpen} onClose={() => setOnboardingOpen(false)} />
     </div>
     </WalletGate>
   )

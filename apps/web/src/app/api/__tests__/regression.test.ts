@@ -205,6 +205,7 @@ describe('regression issue_29: input validation on API routes', () => {
     expect(res.status).toBe(400)
     const body = await res.json()
     expect(body.error).toBeDefined()
+    expect(body).toMatchInlineSnapshot()
   })
 
   it('test_issue_29_readings_rejects_negative_kwh', async () => {
@@ -212,6 +213,7 @@ describe('regression issue_29: input validation on API routes', () => {
       makeReadingRequest({ meter_id: METER_ID, kwh: -1, timestamp: TIMESTAMP, signature_hex: 'a'.repeat(128) })
     )
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_29_readings_rejects_zero_kwh', async () => {
@@ -219,6 +221,7 @@ describe('regression issue_29: input validation on API routes', () => {
       makeReadingRequest({ meter_id: METER_ID, kwh: 0, timestamp: TIMESTAMP, signature_hex: 'a'.repeat(128) })
     )
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_29_readings_rejects_missing_timestamp', async () => {
@@ -226,6 +229,7 @@ describe('regression issue_29: input validation on API routes', () => {
       makeReadingRequest({ meter_id: METER_ID, kwh: KWH, signature_hex: 'a'.repeat(128) })
     )
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_29_readings_rejects_short_signature', async () => {
@@ -233,6 +237,7 @@ describe('regression issue_29: input validation on API routes', () => {
       makeReadingRequest({ meter_id: METER_ID, kwh: KWH, timestamp: TIMESTAMP, signature_hex: 'deadbeef' })
     )
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_29_readings_rejects_non_uuid_meter_id', async () => {
@@ -240,6 +245,7 @@ describe('regression issue_29: input validation on API routes', () => {
       makeReadingRequest({ meter_id: 'not-a-uuid', kwh: KWH, timestamp: TIMESTAMP, signature_hex: 'a'.repeat(128) })
     )
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_29_readings_rejects_non_json_body', async () => {
@@ -249,6 +255,7 @@ describe('regression issue_29: input validation on API routes', () => {
     } as unknown as Parameters<typeof postReading>[0]
     const res = await postReading(req)
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_29_meters_rejects_missing_name', async () => {
@@ -260,6 +267,7 @@ describe('regression issue_29: input validation on API routes', () => {
       })
     )
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_29_meters_rejects_wrong_length_pubkey', async () => {
@@ -272,6 +280,7 @@ describe('regression issue_29: input validation on API routes', () => {
       })
     )
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_351_meters_enforces_individual_limit', async () => {
@@ -286,6 +295,7 @@ describe('regression issue_29: input validation on API routes', () => {
     expect(res.status).toBe(403)
     const json = await res.json()
     expect(json.error).toMatch(/limited to 1 meter/i)
+    expect(json).toMatchInlineSnapshot()
   })
 
   it('test_issue_29_validation_runs_before_db_access', async () => {
@@ -294,6 +304,7 @@ describe('regression issue_29: input validation on API routes', () => {
       makeReadingRequest({ meter_id: METER_ID, kwh: -99, timestamp: TIMESTAMP, signature_hex: 'a'.repeat(128) })
     )
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
     // createServiceClient should not have been called
     expect(createServiceClient).not.toHaveBeenCalled()
   })
@@ -317,6 +328,7 @@ describe('regression issue_49: Stellar account existence check before minting', 
 
     expect(res.status).toBe(201)
     expect(mintCertificates).toHaveBeenCalledWith('GADMIN123', KWH)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_49_returns_500_when_account_does_not_exist', async () => {
@@ -342,6 +354,7 @@ describe('regression issue_49: Stellar account existence check before minting', 
     expect(json.error).toMatch(/does not exist/i)
     expect(json.reading_id).toBeDefined()
     expect(json.anchor_tx_hash).toBeDefined()
+    expect(json).toMatchInlineSnapshot()
   })
 
   it('test_issue_49_returns_500_when_trustline_missing', async () => {
@@ -364,6 +377,7 @@ describe('regression issue_49: Stellar account existence check before minting', 
     expect(res.status).toBe(500)
     const json = await res.json()
     expect(json.error).toMatch(/trustline/i)
+    expect(json).toMatchInlineSnapshot()
   })
 
   it('test_issue_49_missing_cooperative_address_fails_gracefully', async () => {
@@ -383,6 +397,7 @@ describe('regression issue_49: Stellar account existence check before minting', 
     expect(res.status).toBe(500)
     const json = await res.json()
     expect(json.error).toBeDefined()
+    expect(json).toMatchInlineSnapshot()
   })
 })
 
@@ -410,6 +425,7 @@ describe('regression issue_73: reading deduplication at API layer', () => {
     expect(res.status).toBe(409)
     const json = await res.json()
     expect(json.error).toMatch(/already anchored/i)
+    expect(json).toMatchInlineSnapshot()
   })
 
   it('test_issue_73_duplicate_error_includes_reading_id', async () => {
@@ -433,6 +449,7 @@ describe('regression issue_73: reading deduplication at API layer', () => {
     expect(res.status).toBe(409)
     const json = await res.json()
     expect(json.reading_id).toBeDefined()
+    expect(json).toMatchInlineSnapshot()
   })
 
   it('test_issue_73_unique_readings_are_not_rejected', async () => {
@@ -450,6 +467,7 @@ describe('regression issue_73: reading deduplication at API layer', () => {
 
     // A fresh reading must succeed
     expect(res.status).toBe(201)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_73_duplicate_keyword_in_error_triggers_409', async () => {
@@ -470,6 +488,7 @@ describe('regression issue_73: reading deduplication at API layer', () => {
     const res = await postReading(makeReadingRequest(body))
 
     expect(res.status).toBe(409)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 })
 
@@ -546,6 +565,18 @@ describe('regression issue_101: GET /api/v1/health', () => {
     expect(body).toHaveProperty('ts')
     expect(body).toHaveProperty('checks')
     expect(['ok', 'degraded', 'error']).toContain(body.status)
+    // Normalize volatile fields (timestamps, latencies) before snapshotting
+    const normalized = {
+      ...body,
+      ts: expect.any(String),
+      checks: Object.fromEntries(
+        Object.entries(body.checks as Record<string, Record<string, unknown>>).map(([k, v]) => [
+          k,
+          { ...v, latency_ms: expect.any(Number) },
+        ])
+      ),
+    }
+    expect(normalized).toMatchInlineSnapshot()
   })
 
   it('test_issue_101_health_checks_has_required_keys', async () => {
@@ -562,6 +593,7 @@ describe('regression issue_101: GET /api/v1/health', () => {
     expect(res.status).toBe(503)
     const body = await res.json()
     expect(body.status).toBe('error')
+    expect({ ...body, ts: expect.any(String) }).toMatchInlineSnapshot()
   })
 })
 
@@ -588,6 +620,14 @@ describe('regression issue_101: GET /api/v1/certificates', () => {
     const body = await res.json()
     expect(body).toHaveProperty('data')
     expect(Array.isArray(body.data)).toBe(true)
+    // Normalize volatile issued_at timestamp before snapshotting
+    expect({
+      ...body,
+      data: (body.data as Array<Record<string, unknown>>).map((row) => ({
+        ...row,
+        issued_at: expect.any(String),
+      })),
+    }).toMatchInlineSnapshot()
   })
 
   it('test_issue_101_certificates_400_on_invalid_limit', async () => {
@@ -595,6 +635,7 @@ describe('regression issue_101: GET /api/v1/certificates', () => {
     const req = makeRequest('/api/v1/certificates', { searchParams: { limit: '0' } })
     const res = await getCerts(req)
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_101_certificates_400_on_invalid_status_filter', async () => {
@@ -602,6 +643,7 @@ describe('regression issue_101: GET /api/v1/certificates', () => {
     const req = makeRequest('/api/v1/certificates', { searchParams: { status: 'invalid' } })
     const res = await getCerts(req)
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_101_certificates_response_has_next_cursor', async () => {
@@ -612,6 +654,7 @@ describe('regression issue_101: GET /api/v1/certificates', () => {
     const body = await res.json()
     // next_cursor may be null but must be present in the response
     expect(Object.prototype.hasOwnProperty.call(body, 'next_cursor')).toBe(true)
+    expect(body).toMatchInlineSnapshot()
   })
 })
 
@@ -624,12 +667,14 @@ describe('regression issue_101: GET /api/v1/verify', () => {
     expect(res.status).toBe(400)
     const body = await res.json()
     expect(body).toHaveProperty('error')
+    expect(body).toMatchInlineSnapshot()
   })
 
   it('test_issue_101_verify_400_when_id_not_uuid_or_hex', async () => {
     const req = makeRequest('/api/v1/verify', { searchParams: { id: 'not-valid' } })
     const res = await getVerify(req)
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_101_verify_accepts_uuid_format_schema', () => {
@@ -676,6 +721,7 @@ describe('regression issue_101: GET /api/v1/audit-log', () => {
     const res = await getAuditLog(req)
     const text = await res.text()
     expect(text).toMatch(/operator_id|action|resource_id/i)
+    expect(text).toMatchInlineSnapshot()
   })
 
   it('test_issue_101_audit_log_400_on_invalid_query_param', async () => {
@@ -740,6 +786,7 @@ describe('regression issue_101: GET /api/v1/meters (auth required)', () => {
     expect(res.status).toBe(200)
     const body = await res.json()
     expect(Array.isArray(body)).toBe(true)
+    expect(body).toMatchInlineSnapshot()
   })
 })
 
@@ -755,6 +802,7 @@ describe('regression issue_101: GET /api/v1/readings (auth required)', () => {
     const req = makeRequest('/api/v1/readings', { searchParams: { limit: '-1' } })
     const res = await getReadings(req)
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_101_readings_get_returns_pagination_shape', async () => {
@@ -782,6 +830,7 @@ describe('regression issue_101: GET /api/v1/readings (auth required)', () => {
     // At minimum must be a valid JSON response
     const body = await res.json()
     expect(typeof body).toBe('object')
+    expect(body).toMatchInlineSnapshot()
   })
 })
 
@@ -795,6 +844,7 @@ describe('regression issue_101: POST /api/v1/readings — schema contract', () =
     expect(res.status).toBe(400)
     const body = await res.json()
     expect(body).toHaveProperty('error')
+    expect(body).toMatchInlineSnapshot()
   })
 
   it('test_issue_101_readings_post_400_missing_nonce', async () => {
@@ -802,6 +852,7 @@ describe('regression issue_101: POST /api/v1/readings — schema contract', () =
       makeReadingRequest({ meter_id: METER_ID, kwh: 5.0, timestamp: TIMESTAMP, signature_hex: 'a'.repeat(128) })
     )
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_101_readings_post_400_kwh_too_large', async () => {
@@ -815,6 +866,7 @@ describe('regression issue_101: POST /api/v1/readings — schema contract', () =
       })
     )
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_101_readings_post_400_timestamp_in_milliseconds', async () => {
@@ -828,6 +880,7 @@ describe('regression issue_101: POST /api/v1/readings — schema contract', () =
       })
     )
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_101_readings_post_400_signature_wrong_length', async () => {
@@ -841,6 +894,7 @@ describe('regression issue_101: POST /api/v1/readings — schema contract', () =
       })
     )
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_101_readings_post_400_signature_non_hex', async () => {
@@ -854,6 +908,7 @@ describe('regression issue_101: POST /api/v1/readings — schema contract', () =
       })
     )
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 })
 
@@ -864,18 +919,21 @@ describe('regression issue_101: POST /api/v1/meters — schema contract', () => 
     mockMeterDb()
     const res = await postMeter(makeMeterRequest({ name: 'M', serial_number: 'SN', pubkey_hex: 'short' }))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_101_meters_post_400_name_missing', async () => {
     mockMeterDb()
     const res = await postMeter(makeMeterRequest({ serial_number: 'SN', pubkey_hex: 'a'.repeat(64) }))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 
   it('test_issue_101_meters_post_400_serial_missing', async () => {
     mockMeterDb()
     const res = await postMeter(makeMeterRequest({ name: 'M', pubkey_hex: 'a'.repeat(64) }))
     expect(res.status).toBe(400)
+    expect(await res.json()).toMatchInlineSnapshot()
   })
 })
 

@@ -3,8 +3,52 @@ import { z } from 'zod'
 import { createServiceClient } from '@/lib/supabase'
 import { mintCertificates } from '@/lib/stellar'
 import { mintEvmNft } from '@/lib/bridge'
+import { getRedis } from '@/lib/redis'
 
 const MAX_PAGE_SIZE = 100
+const CERTIFICATES_CACHE_TTL_SECONDS = 30
+const CERTIFICATES_CACHE_PREFIX = 'certificates:list:'
+
+/**
+ * Builds a deterministic cache key from the cooperative id and the normalized
+ * query parameters. Undefined/empty values are omitted so equivalent requests
+ * (e.g. `?limit=20` vs no `limit`) map to the same key.
+ */
+export function buildCertificatesCacheKey(
+  cooperativeId: string,
+  params: Record<string, unknown>
+): string {
+  const normalized = Object.keys(params)
+    .filter((key) => params[key] !== undefined && params[key] !== null && params[key] !== '')
+    .sort()
+    .map((key) => `${key}=${String(params[key])}`)
+    .join('&')
+  return `${CERTIFICATES_CACHE_PREFIX}${cooperativeId}:${normalized}`
+}
+
+/**
+ * Invalidates all cached certificate list responses for a cooperative.
+ * Cache failures are swallowed so callers never fail because of Redis.
+ */
+export async function invalidateCertificatesCache(cooperativeId: string): Promise<void> {
+  try {
+    const redis = getRedis()
+    if (!redis) return
+    const pattern = `${CERTIFICATES_CACHE_PREFIX}${cooperativeId}:*`
+    if (typeof redis.scanIterator === 'function') {
+      const keys: string[] = []
+      for await (const key of redis.scanIterator({ MATCH: pattern, COUNT: 100 })) {
+        keys.push(typeof key === 'string' ? key : String(key))
+      }
+      if (keys.length > 0) await redis.del(keys)
+    } else if (typeof redis.keys === 'function') {
+      const keys = await redis.keys(pattern)
+      if (keys.length > 0) await redis.del(keys)
+    }
+  } catch {
+    // Redis unavailable — cache will expire naturally via TTL
+  }
+}
 
 // Allowlist for free-text search input. Supabase's `.or()` builds a raw
 // PostgREST filter string, so any interpolated value must be strictly
@@ -107,6 +151,33 @@ export async function GET(req: NextRequest) {
     max_kwh: maxKwh,
   } = parsedQuery.data
 
+  const cooperativeId = searchParams.get('cooperative_id') ?? 'all'
+  const cacheKey = buildCertificatesCacheKey(cooperativeId, {
+    limit,
+    cursor,
+    page,
+    q,
+    status,
+    date_from: dateFrom,
+    date_to: dateTo,
+    min_kwh: minKwh,
+    max_kwh: maxKwh,
+  })
+
+  // Try Redis cache first; any failure degrades transparently to Supabase.
+  try {
+    const redis = getRedis()
+    if (redis) {
+      const cached = await redis.get(cacheKey)
+      if (cached) {
+        const payload = typeof cached === 'string' ? JSON.parse(cached) : cached
+        return NextResponse.json(payload, { headers: { 'X-Cache': 'HIT' } })
+      }
+    }
+  } catch {
+    // Cache read failed — fall through to Supabase
+  }
+
   const db = createServiceClient()
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -170,12 +241,26 @@ export async function GET(req: NextRequest) {
     meter_id: Array.isArray(readings) ? readings[0]?.meter_id : readings?.meter_id ?? null,
   }))
 
-  return NextResponse.json({
+  const responseBody = {
     data: normalized,
     next_cursor,
     has_more: hasMore,
     total: count ?? 0,
-  })
+  }
+
+  // Populate cache (best-effort; failures must not affect the response).
+  try {
+    const redis = getRedis()
+    if (redis) {
+      await redis.set(cacheKey, JSON.stringify(responseBody), {
+        EX: CERTIFICATES_CACHE_TTL_SECONDS,
+      })
+    }
+  } catch {
+    // Cache write failed — response still returned normally
+  }
+
+  return NextResponse.json(responseBody, { headers: { 'X-Cache': 'MISS' } })
 }
 
 const IssueSchema = z.object({
@@ -183,6 +268,200 @@ const IssueSchema = z.object({
   reading_ids: z.array(z.string().uuid()).min(1),
   energy_type: z.enum(ENERGY_TYPES).optional(),
 })
+
+const SplitSchema = z.object({
+  parts: z.number().int().min(2).max(100),
+})
+
+/**
+ * POST /api/certificates/:id/split
+ *
+ * Fractionalises a certificate into `parts` equal child certificates, each
+ * carrying `kwh / parts`. The original certificate is marked as split (it is
+ * NOT retired) and a `split` entry is recorded in `transfer_history`.
+ *
+ * On-chain: one mint call per fractional amount. If any mint fails, the
+ * database changes are rolled back and the split is marked as failed.
+ */
+export async function POST(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  const { id } = await params
+
+  if (!z.string().uuid().safeParse(id).success) {
+    return NextResponse.json({ error: 'Invalid certificate id' }, { status: 400 })
+  }
+
+  let body: unknown
+  try {
+    body = await req.json()
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
+  }
+
+  const parsed = SplitSchema.safeParse(body)
+  if (!parsed.success) {
+    return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 })
+  }
+
+  const { parts } = parsed.data
+  const db = createServiceClient()
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const { data: cert, error: certError } = await (db as any)
+    .from('certificates')
+    .select(
+      'id, kwh, retired, status, split_at, cooperative_id, owner_id, recipient_id, metadata, reading_id'
+    )
+    .eq('id', id)
+    .single()
+
+  if (certError || !cert) {
+    return NextResponse.json({ error: 'Certificate not found' }, { status: 404 })
+  }
+
+  if (cert.retired) {
+    return NextResponse.json(
+      { error: 'Retired certificates cannot be split' },
+      { status: 409 }
+    )
+  }
+
+  if (cert.status === 'split' || cert.split_at) {
+    return NextResponse.json(
+      { error: 'Certificate has already been split' },
+      { status: 409 }
+    )
+  }
+
+  const kwhPerPart = Number(cert.kwh) / parts
+
+  // Mark the original as split (not retired) and create the child rows.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const { data: children, error: insertError } = await (db as any)
+    .from('certificates')
+    .insert(
+      Array.from({ length: parts }, () => ({
+        kwh: kwhPerPart,
+        cooperative_id: cert.cooperative_id,
+        owner_id: cert.owner_id ?? null,
+        recipient_id: cert.recipient_id ?? null,
+        metadata: cert.metadata ?? null,
+        reading_id: cert.reading_id ?? null,
+        parent_certificate_id: cert.id,
+        retired: false,
+      }))
+    )
+    .select('id, kwh')
+
+  if (insertError || !children) {
+    return NextResponse.json(
+      { error: insertError?.message ?? 'Failed to create fractional certificates' },
+      { status: 500 }
+    )
+  }
+
+  const childRows = children as Array<{ id: string; kwh: number }>
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const { error: updateError } = await (db as any)
+    .from('certificates')
+    .update({
+      status: 'split',
+      split_at: new Date().toISOString(),
+      split_into: parts,
+    })
+    .eq('id', cert.id)
+
+  if (updateError) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (db as any)
+      .from('certificates')
+      .delete()
+      .in('id', childRows.map((c) => c.id))
+    return NextResponse.json({ error: updateError.message }, { status: 500 })
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const { error: historyError } = await (db as any).from('transfer_history').insert({
+    certificate_id: cert.id,
+    event_type: 'split',
+    from_owner: cert.owner_id ?? null,
+    to_owner: cert.owner_id ?? null,
+    metadata: {
+      parts,
+      kwh_per_part: kwhPerPart,
+      child_ids: childRows.map((c) => c.id),
+    },
+  })
+
+  if (historyError) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (db as any)
+      .from('certificates')
+      .update({ status: null, split_at: null, split_into: null })
+      .eq('id', cert.id)
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (db as any)
+      .from('certificates')
+      .delete()
+      .in('id', childRows.map((c) => c.id))
+    return NextResponse.json({ error: historyError.message }, { status: 500 })
+  }
+
+  // On-chain: one mint call per fractional amount.
+  const mintedHashes: Array<{ id: string; mint_tx_hash: string }> = []
+  try {
+    for (const child of childRows) {
+      const [minted] = await mintCertificates({
+        cooperativeId: cert.cooperative_id,
+        readingIds: cert.reading_id ? [cert.reading_id] : [],
+        kwh: child.kwh,
+      })
+      if (!minted) throw new Error('Mint returned no certificate')
+      mintedHashes.push({ id: child.id, mint_tx_hash: minted.mint_tx_hash })
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Mint failed'
+    // Roll back the split and mark it as failed.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (db as any)
+      .from('certificates')
+      .update({ status: 'split_failed', split_at: null, split_into: null })
+      .eq('id', cert.id)
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (db as any)
+      .from('certificates')
+      .delete()
+      .in('id', childRows.map((c) => c.id))
+    return NextResponse.json({ error: message }, { status: 502 })
+  }
+
+  for (const { id: childId, mint_tx_hash } of mintedHashes) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const { error: mintUpdateError } = await (db as any)
+      .from('certificates')
+      .update({ mint_tx_hash })
+      .eq('id', childId)
+    if (mintUpdateError) {
+      return NextResponse.json({ error: mintUpdateError.message }, { status: 500 })
+    }
+  }
+
+  return NextResponse.json(
+    {
+      data: childRows.map((child) => ({
+        ...child,
+        mint_tx_hash:
+          mintedHashes.find((m) => m.id === child.id)?.mint_tx_hash ?? null,
+      })),
+      parent_id: cert.id,
+      parts,
+    },
+    { status: 201 }
+  )
+}
 
 /**
  * POST /api/v1/certificates
@@ -432,9 +711,13 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    // The certificates table is part of the Supabase Realtime publication, so
+    // this UPDATE is broadcast to the `cooperative:<cooperative_id>` channel.
+    // cooperative_id is included in the payload so the channel filter matches.
     const { error: updateError } = await db
       .from('certificates')
       .update({
+        cooperative_id: cooperativeId,
         evm_token_id: evmTokenId,
         evm_tx_hash: evmTxHash,
         evm_issuance_status: evmStatus,
@@ -455,5 +738,10 @@ export async function POST(req: NextRequest) {
     })
   }
 
+  // Invalidate cached certificate lists for this cooperative after minting
+  await invalidateCertificatesCache(cooperativeId)
+
+  // Issuance INSERTs into `certificates` are published via Supabase Realtime
+  // and broadcast to the matching `cooperative:<cooperative_id>` channel.
   return NextResponse.json({ data: results }, { status: 201 })
 }

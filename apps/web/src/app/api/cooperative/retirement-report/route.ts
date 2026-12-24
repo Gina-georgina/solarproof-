@@ -2,8 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { requireAuth } from '@/lib/auth';
 import { db } from '@/lib/db';
-import { certificates, readings, meters } from '@/lib/schema';
+import { certificates, readings, meters, cooperatives } from '@/lib/schema';
 import { and, eq, gte, lt, sql } from 'drizzle-orm';
+
+const DEFAULT_CO2_FACTOR_KG_PER_KWH = 0.233;
 
 const dateString = z
   .string()
@@ -161,6 +163,17 @@ export async function GET(req: NextRequest) {
   const reportLabel =
     date_from && date_to ? `${date_from}_to_${date_to}` : (month as string);
 
+  // Per-cooperative CO2 conversion factor (kg CO2 avoided per kWh produced).
+  const [cooperative] = await db
+    .select({ co2Factor: cooperatives.co2FactorKgPerKwh })
+    .from(cooperatives)
+    .where(eq(cooperatives.id, cooperativeId))
+    .limit(1);
+  const co2FactorKgPerKwh =
+    cooperative?.co2Factor != null && Number.isFinite(Number(cooperative.co2Factor))
+      ? Number(cooperative.co2Factor)
+      : DEFAULT_CO2_FACTOR_KG_PER_KWH;
+
   const rows = await db
     .select({
       certificateId: certificates.id,
@@ -212,10 +225,15 @@ export async function GET(req: NextRequest) {
     kwhRetired: Number(Number(row.kwhRetired ?? 0).toFixed(3)),
   }));
 
+  const totalKwhProduced = Number(
+    perMeter.reduce((sum, m) => sum + m.totalKwhProduced, 0).toFixed(3)
+  );
+  const co2AvoidedKg = Number((totalKwhProduced * co2FactorKgPerKwh).toFixed(3));
+
   const productionSummary = {
-    totalKwhProduced: Number(
-      perMeter.reduce((sum, m) => sum + m.totalKwhProduced, 0).toFixed(3)
-    ),
+    totalKwhProduced,
+    co2AvoidedKg,
+    co2FactorKgPerKwh,
     certificatesIssued: perMeter.reduce((sum, m) => sum + m.certificatesIssued, 0),
     certificatesRetired: perMeter.reduce((sum, m) => sum + m.certificatesRetired, 0),
     kwhRetired: Number(perMeter.reduce((sum, m) => sum + m.kwhRetired, 0).toFixed(3)),
@@ -224,7 +242,16 @@ export async function GET(req: NextRequest) {
 
   if (format === 'csv') {
     const lines: string[] = [];
-    lines.push(['section', 'meter_id', 'meter_name', 'total_kwh_produced', 'certificates_issued', 'certificates_retired', 'kwh_retired'].join(','));
+    lines.push([
+      'section',
+      'meter_id',
+      'meter_name',
+      'total_kwh_produced',
+      'co2_avoided_kg',
+      'certificates_issued',
+      'certificates_retired',
+      'kwh_retired',
+    ].join(','));
     for (const m of perMeter) {
       lines.push(
         [
@@ -232,6 +259,7 @@ export async function GET(req: NextRequest) {
           csvEscape(m.meterId),
           csvEscape(m.meterName),
           csvEscape(m.totalKwhProduced),
+          csvEscape(Number((m.totalKwhProduced * co2FactorKgPerKwh).toFixed(3))),
           csvEscape(m.certificatesIssued),
           csvEscape(m.certificatesRetired),
           csvEscape(m.kwhRetired),
@@ -244,11 +272,14 @@ export async function GET(req: NextRequest) {
         csvEscape(''),
         csvEscape(''),
         csvEscape(productionSummary.totalKwhProduced),
+        csvEscape(productionSummary.co2AvoidedKg),
         csvEscape(productionSummary.certificatesIssued),
         csvEscape(productionSummary.certificatesRetired),
         csvEscape(productionSummary.kwhRetired),
       ].join(',')
     );
+    lines.push('');
+    lines.push(['co2_factor_kg_per_kwh', csvEscape(co2FactorKgPerKwh)].join(','));
     lines.push('');
     lines.push(['certificate_id', 'kwh', 'retired_at', 'retired_by'].join(','));
     for (const row of rows) {
@@ -280,6 +311,10 @@ export async function GET(req: NextRequest) {
     pdfLines.push(
       `Total kWh produced: ${productionSummary.totalKwhProduced}`
     );
+    pdfLines.push(
+      `Estimated CO2 avoided: ${productionSummary.co2AvoidedKg} kg ` +
+        `(factor ${co2FactorKgPerKwh} kg/kWh)`
+    );
     pdfLines.push(`Certificates issued: ${productionSummary.certificatesIssued}`);
     pdfLines.push(`Certificates retired: ${productionSummary.certificatesRetired}`);
     pdfLines.push(`kWh retired: ${productionSummary.kwhRetired}`);
@@ -289,19 +324,21 @@ export async function GET(req: NextRequest) {
       pdfLines.push('No production data for the selected period.');
     } else {
       for (const m of perMeter) {
+        const meterCo2 = Number((m.totalKwhProduced * co2FactorKgPerKwh).toFixed(3));
         pdfLines.push(
           `${m.meterName ?? m.meterId}: produced ${m.totalKwhProduced} kWh, ` +
+            `CO2 avoided ${meterCo2} kg, ` +
             `issued ${m.certificatesIssued}, retired ${m.certificatesRetired} ` +
             `(${m.kwhRetired} kWh)`
         );
       }
     }
-    const pdf = buildPdf(`Retirement Report ${reportLabel}`, pdfLines);
+    const pdf = buildPdf(`Sustainability Report ${reportLabel}`, pdfLines);
     return new NextResponse(pdf, {
       status: 200,
       headers: {
         'Content-Type': 'application/pdf',
-        'Content-Disposition': `attachment; filename="retirement-report-${reportLabel}.pdf"`,
+        'Content-Disposition': `attachment; filename="sustainability-report-${reportLabel}.pdf"`,
       },
     });
   }
@@ -344,6 +381,8 @@ export async function GET(req: NextRequest) {
     dateFrom: date_from ?? null,
     dateTo: date_to ?? null,
     cooperativeId,
+    co2FactorKgPerKwh,
+    co2AvoidedKg,
     productionSummary,
     totalKwhRetired: Number(totalKwh.toFixed(3)),
     certificateCount: certificateIds.length,

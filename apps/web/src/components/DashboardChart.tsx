@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import dynamic from 'next/dynamic'
 import { Wifi, WifiOff, Radio } from 'lucide-react'
 import { ErrorBoundary } from '@/components/error-boundary'
 
@@ -59,6 +59,21 @@ async function fetchRecentReadings(): Promise<ChartPoint[]> {
 }
 
 type ConnectionStatus = 'connecting' | 'live' | 'polling' | 'error'
+
+// Recharts is heavy; load it on demand so it stays out of the initial bundle.
+// The fixed-height fallback matches the chart region (h-72 / 18rem) to avoid layout shift.
+const LazyAreaChart = dynamic(
+  () => import('@/components/DashboardChartArea').then((m) => m.DashboardChartArea),
+  {
+    ssr: false,
+    loading: () => (
+      <div
+        className="h-72 min-h-[18rem] w-full animate-pulse rounded bg-gray-100 dark:bg-gray-800"
+        aria-hidden="true"
+      />
+    ),
+  },
+)
 
 function DashboardChartContent() {
   const [data, setData] = useState<ChartPoint[]>([])
@@ -151,9 +166,13 @@ function DashboardChartContent() {
   }
 
   const { icon, label, color } = statusConfig[status]
+  const totalEnergy = data.reduce((sum, point) => sum + point.energy, 0)
   const dataSummary = data.length
-    ? `${data.length} recent readings from ${data[0].label} to ${data[data.length - 1].label}. Latest value: ${data[data.length - 1].energy.toFixed(3)} kWh.`
+    ? `${data.length} recent readings from ${data[0].label} to ${data[data.length - 1].label}. Total: ${totalEnergy.toFixed(3)} kWh. Latest value: ${data[data.length - 1].energy.toFixed(3)} kWh.`
     : 'No readings loaded yet.'
+  const chartAriaLabel = data.length
+    ? `Energy generation last 30 days: ${totalEnergy.toFixed(3)} kWh across ${data.length} readings.`
+    : 'Energy generation last 30 days: no readings loaded yet.'
   const updateMode = status === 'live'
     ? 'Updates in real time from the meter feed.'
     : status === 'polling'
@@ -254,82 +273,49 @@ function DashboardChartContent() {
         {/* Keyboard-navigable chart region */}
         {!showDataTable && (
           <>
+            <style>{`
+              @media (forced-colors: active) {
+                .dashboard-chart-region {
+                  border: 1px solid CanvasText;
+                  background: Canvas;
+                  forced-color-adjust: none;
+                }
+                .dashboard-chart-region svg {
+                  forced-color-adjust: none;
+                }
+                .dashboard-chart-region .recharts-cartesian-grid line {
+                  stroke: CanvasText;
+                }
+                .dashboard-chart-region .recharts-cartesian-axis-tick-value {
+                  fill: CanvasText;
+                }
+                .dashboard-chart-region .recharts-area-area,
+                .dashboard-chart-region .recharts-area-curve {
+                  stroke: Highlight;
+                  fill: Highlight;
+                }
+                .dashboard-chart-legend-swatch {
+                  border: 1px solid CanvasText;
+                  forced-color-adjust: none;
+                }
+              }
+            `}</style>
             <div
               ref={chartRegionRef}
-              className="h-72 min-h-[18rem] w-full focus:outline-none focus:ring-2 focus:ring-yellow-400 focus:ring-offset-2 rounded"
+              className="dashboard-chart-region h-72 min-h-[18rem] w-full focus:outline-none focus:ring-2 focus:ring-yellow-400 focus:ring-offset-2 rounded"
               role="img"
-              aria-labelledby="live-generation-title"
+              aria-label={chartAriaLabel}
               aria-describedby="live-generation-desc live-generation-legend"
               tabIndex={data.length ? 0 : -1}
-              aria-label={data.length ? `Energy chart. Use arrow keys to navigate ${data.length} data points.` : 'Energy chart, no data loaded yet.'}
               onKeyDown={handleChartKeyDown}
               onBlur={() => setFocusedIndex(null)}
             >
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={seriesData} margin={{ top: 10, right: 0, left: 0, bottom: 0 }}>
-                  <defs>
-                    {ENERGY_TYPES.map((type) => (
-                      <linearGradient key={`gradient-${type}`} id={`energyGradient-${type}`} x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor={ENERGY_TYPE_COLORS[type]} stopOpacity={0.4} />
-                        <stop offset="95%" stopColor={ENERGY_TYPE_COLORS[type]} stopOpacity={0.05} />
-                      </linearGradient>
-                    ))}
-                    {/* Pattern fills act as a secondary differentiator alongside color */}
-                    {ENERGY_TYPES.map((type) => (
-                      <pattern
-                        key={`pattern-${type}`}
-                        id={`energyPattern-${type}`}
-                        width="8"
-                        height="8"
-                        patternUnits="userSpaceOnUse"
-                        patternTransform="rotate(45)"
-                      >
-                        <rect width="8" height="8" fill={ENERGY_TYPE_COLORS[type]} fillOpacity={0.12} />
-                        <line x1="0" y1="0" x2="0" y2="8" stroke={ENERGY_TYPE_COLORS[type]} strokeWidth={2} strokeOpacity={0.55} />
-                      </pattern>
-                    ))}
-                  </defs>
-                  <CartesianGrid stroke="#e5e7eb" strokeDasharray="3 3" vertical={false} />
-                  <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fill: CHART_COLORS.axis }} />
-                  <YAxis axisLine={false} tickLine={false} tick={{ fill: CHART_COLORS.axis }} />
-                  <Tooltip wrapperStyle={{ borderRadius: 12, border: 'none', boxShadow: '0 10px 30px rgba(15, 23, 42, 0.08)' }} />
-                  {ENERGY_TYPES.map((type) => (
-                    <Area
-                      key={type}
-                      type="monotone"
-                      dataKey={type}
-                      stroke={ENERGY_TYPE_COLORS[type]}
-                      fill={`url(#energyGradient-${type})`}
-                      strokeWidth={3}
-                      isAnimationActive={false}
-                      connectNulls={false}
-                      name={`${ENERGY_TYPE_LABELS[type]} (kWh)`}
-                    />
-                  ))}
-                  {ENERGY_TYPES.map((type) => (
-                    <Area
-                      key={`${type}-pattern`}
-                      type="monotone"
-                      dataKey={type}
-                      stroke="none"
-                      fill={`url(#energyPattern-${type})`}
-                      strokeWidth={0}
-                      isAnimationActive={false}
-                      connectNulls={false}
-                      name={`${ENERGY_TYPE_LABELS[type]} pattern`}
-                      legendType="none"
-                      tooltipType="none"
-                      activeDot={false}
-                      dot={false}
-                    />
-                  ))}
-                </AreaChart>
-              </ResponsiveContainer>
+              <LazyAreaChart data={data} colors={CHART_COLORS} />
             </div>
 
             {/* Visually hidden data table fallback for screen readers */}
             <div className="sr-only">
-              <table>
+              <table aria-describedby="live-generation-desc">
                 <caption>Energy readings — kilowatt-hours by time</caption>
                 <thead>
                   <tr>
@@ -381,7 +367,7 @@ function DashboardChartContent() {
             >
               {legendItems.map((item, idx) => (
                 <div key={item.value} className="flex items-center gap-1.5">
-                  <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" className="inline-block">
+                  <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" className="dashboard-chart-legend-swatch inline-block">
                     <defs>
                       <pattern id={`legendEnergyPattern-${idx}`} width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
                         <rect width="6" height="6" fill={item.color} fillOpacity={0.12} />
@@ -446,3 +432,5 @@ export function DashboardChart() {
     </ErrorBoundary>
   )
 }
+
+export default DashboardChart

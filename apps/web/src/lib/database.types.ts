@@ -4,9 +4,52 @@ export interface Database {
   public: {
     Tables: {
       cooperatives: {
-        Row: { id: string; name: string; admin_address: string; created_at: string; suspended: boolean; account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean; onboarding_steps: Json | null }
-        Insert: { name: string; admin_address: string; suspended?: boolean; account_type?: 'individual' | 'cooperative'; evm_nft_enabled?: boolean; onboarding_steps?: Json | null }
-        Update: Partial<{ name: string; admin_address: string; suspended: boolean; account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean; onboarding_steps: Json | null }>
+        Row: {
+          id: string; name: string; admin_address: string; created_at: string; suspended: boolean
+          account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean
+          plan: 'free' | 'paid'
+          stripe_customer_id: string | null
+          stripe_subscription_id: string | null
+          stripe_subscription_status: string | null
+          current_period_end: string | null
+        }
+        Insert: {
+          name: string; admin_address: string; suspended?: boolean
+          account_type?: 'individual' | 'cooperative'; evm_nft_enabled?: boolean
+          plan?: 'free' | 'paid'
+          stripe_customer_id?: string | null
+          stripe_subscription_id?: string | null
+          stripe_subscription_status?: string | null
+          current_period_end?: string | null
+        }
+        Update: Partial<{
+          name: string; admin_address: string; suspended: boolean
+          account_type: 'individual' | 'cooperative'; evm_nft_enabled: boolean
+          plan: 'free' | 'paid'
+          stripe_customer_id: string | null
+          stripe_subscription_id: string | null
+          stripe_subscription_status: string | null
+          current_period_end: string | null
+        }>
+        Relationships: []
+      }
+      cooperative_members: {
+        Row: { cooperative_id: string; user_id: string; role: 'admin' | 'viewer'; invited_by: string | null; created_at: string }
+        Insert: { cooperative_id: string; user_id: string; role: 'admin' | 'viewer'; invited_by?: string | null }
+        Update: Partial<{ role: 'admin' | 'viewer' }>
+        Relationships: []
+      }
+      cooperative_invitations: {
+        Row: {
+          id: string; cooperative_id: string; email: string; role: 'admin' | 'viewer'; token_hash: string
+          invited_by: string; expires_at: string; accepted_at: string | null; accepted_by: string | null
+          revoked_at: string | null; created_at: string
+        }
+        Insert: {
+          cooperative_id: string; email: string; role: 'admin' | 'viewer'; token_hash: string
+          invited_by: string; expires_at: string
+        }
+        Update: Partial<{ accepted_at: string | null; accepted_by: string | null; revoked_at: string | null }>
         Relationships: []
       }
       proposals: {
@@ -35,19 +78,19 @@ export interface Database {
           name: string; pubkey_hex: string; active: boolean; created_at: string
           api_key: string; meter_group: string | null; tags: string[]
           revoked_at: string | null; revocation_reason: string | null
-          energy_type: 'solar' | 'wind' | 'hydro' | 'biomass'
+          location_lat: number | null; location_lon: number | null
         }
         Insert: {
           cooperative_id: string; serial_number: string; name: string; pubkey_hex: string
           active: boolean; api_key?: string; meter_group?: string | null; tags?: string[]
           revoked_at?: string | null; revocation_reason?: string | null
-          energy_type?: 'solar' | 'wind' | 'hydro' | 'biomass'
+          location_lat?: number | null; location_lon?: number | null
         }
         Update: Partial<{
           cooperative_id: string; serial_number: string; name: string; pubkey_hex: string
           active: boolean; api_key: string; meter_group: string | null; tags: string[]
           revoked_at: string | null; revocation_reason: string | null
-          energy_type: 'solar' | 'wind' | 'hydro' | 'biomass'
+          location_lat: number | null; location_lon: number | null
         }>
         Relationships: []
       }
@@ -58,6 +101,7 @@ export interface Database {
           anchor_tx_hash: string | null; mint_tx_hash: string | null
           anchored: boolean; minted: boolean
           mint_diagnosis: Json | null
+          metadata: Json | null
         }
         Insert: {
           meter_id: string; kwh: number; timestamp: string
@@ -65,6 +109,7 @@ export interface Database {
           anchor_tx_hash?: string | null; mint_tx_hash?: string | null
           anchored: boolean; minted: boolean
           mint_diagnosis?: Json | null
+          metadata?: Json | null
         }
         Update: Partial<{
           meter_id: string; kwh: number; timestamp: string
@@ -93,6 +138,8 @@ export interface Database {
           erc1888_issuance_status: 'pending' | 'issued' | 'failed' | null
           erc1888_tx_hash: string | null
           erc1888_issued_at: string | null
+          erc1888_last_error: string | null
+          erc1888_attempts: number
           evm_token_id: string | null
           evm_tx_hash: string | null
           evm_issuance_status: 'pending' | 'issued' | 'failed' | null
@@ -110,6 +157,8 @@ export interface Database {
           erc1888_issuance_status?: 'pending' | 'issued' | 'failed' | null
           erc1888_tx_hash?: string | null
           erc1888_issued_at?: string | null
+          erc1888_last_error?: string | null
+          erc1888_attempts?: number
           evm_token_id?: string | null
           evm_tx_hash?: string | null
           evm_issuance_status?: 'pending' | 'issued' | 'failed' | null
@@ -128,6 +177,8 @@ export interface Database {
           erc1888_issuance_status: 'pending' | 'issued' | 'failed' | null
           erc1888_tx_hash: string | null
           erc1888_issued_at: string | null
+          erc1888_last_error: string | null
+          erc1888_attempts: number
           evm_token_id: string | null
           evm_tx_hash: string | null
           evm_issuance_status: 'pending' | 'issued' | 'failed' | null

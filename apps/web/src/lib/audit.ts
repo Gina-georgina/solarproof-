@@ -10,6 +10,8 @@ export type AuditAction =
   | 'meter.register'
   | 'meter.deactivate'
   | 'meter.revoke'
+  | 'cooperative.invite'
+  | 'cooperative.invite_revoke'
   | 'auth.revoked_token'
   | 'secret.rotate'
   | 'secret.rotation_alert'

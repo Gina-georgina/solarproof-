@@ -331,3 +331,66 @@ export async function mintCertificates(
 
   return submitTx(tx, minter, correlationId)
 }
+
+/**
+ * Split a total stroop amount into `parts` equal integer parts, distributing
+ * any remainder stroops to the first part so no stroops are lost.
+ *
+ * @param totalStroops - Total amount in stroops (integer).
+ * @param parts - Number of parts to split into (>= 1).
+ * @returns Array of `parts` stroop amounts summing exactly to `totalStroops`.
+ */
+export function splitStroops(totalStroops: number, parts: number): number[] {
+  if (!Number.isInteger(parts) || parts < 1) {
+    throw new Error(`Invalid parts count: ${parts}`)
+  }
+  const base = Math.floor(totalStroops / parts)
+  const remainder = totalStroops - base * parts
+  return Array.from({ length: parts }, (_, i) => (i === 0 ? base + remainder : base))
+}
+
+/**
+ * Mint fractional energy certificates by issuing `parts` separate mint calls
+ * for equal fractional amounts of `kwhPerPart` (total = kwhPerPart * parts).
+ *
+ * Each fractional amount is converted to stroops and any rounding remainder
+ * is added to the first part so the total minted equals the original amount.
+ * Reuses the same retry / circuit-breaker behaviour as `mintCertificates`.
+ *
+ * @param recipientAddress - Stellar G-address that will receive the tokens.
+ * @param kwhPerPart - Energy amount per part in kilowatt-hours.
+ * @param parts - Number of fractional certificates to mint (2–100).
+ * @param correlationId - Optional trace ID for logs and error messages.
+ * @returns Array of Stellar transaction hashes, one per mint call.
+ * @throws {CircuitOpenError} When the Stellar RPC circuit breaker is open.
+ * @throws {StellarTimeoutError} When an RPC call exceeds the timeout.
+ */
+export async function mintFractionalCertificates(
+  recipientAddress: string,
+  kwhPerPart: number,
+  parts: number,
+  correlationId = crypto.randomUUID()
+): Promise<string[]> {
+  if (!Number.isInteger(parts) || parts < 2 || parts > 100) {
+    throw new Error(`Invalid parts count: ${parts} (must be an integer between 2 and 100)`)
+  }
+
+  const totalStroops = kwhToStroops(kwhPerPart) * parts
+  const partStroops = splitStroops(totalStroops, parts)
+
+  const minter = Keypair.fromSecret(env.MINTER_SECRET_KEY!)
+  const server = getServer()
+  const contract = new Contract(env.NEXT_PUBLIC_ENERGY_TOKEN_ID)
+
+  const hashes: string[] = []
+  for (const stroops of partStroops) {
+    const account = await rpcCall(() => server.getAccount(minter.publicKey()), correlationId)
+    const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK_PASSPHRASE })
+      .addOperation(contract.call('mint', addressToScVal(recipientAddress), amountToScVal(stroops)))
+      .setTimeout(30)
+      .build()
+    hashes.push(await submitTx(tx, minter, correlationId))
+  }
+
+  return hashes
+}

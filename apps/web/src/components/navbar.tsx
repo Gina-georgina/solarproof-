@@ -1,8 +1,8 @@
 'use client'
 
 import Link from 'next/link'
-import { usePathname } from 'next/navigation'
-import { Sun, Moon, Menu, X, Wallet, LogOut, Copy, Check } from 'lucide-react'
+import { usePathname, useRouter } from 'next/navigation'
+import { Sun, Moon, Monitor, Menu, X, Wallet, LogOut, Copy, Check } from 'lucide-react'
 import { useTheme } from 'next-themes'
 import { useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
@@ -41,6 +41,13 @@ interface CooperativeMeResponse {
 
 const network = env.NEXT_PUBLIC_STELLAR_NETWORK
 
+const themeModes = ['light', 'dark', 'system'] as const
+type ThemeMode = (typeof themeModes)[number]
+
+function themeModeLabel(mode: ThemeMode): string {
+  return mode === 'light' ? 'Light' : mode === 'dark' ? 'Dark' : 'System'
+}
+
 function NetworkBadge() {
   const t = useTranslations('nav')
   const isMainnet = network === 'mainnet'
@@ -74,7 +81,7 @@ function NetworkBadge() {
 
 export function WalletStatus() {
   const t = useTranslations('nav')
-  const { address, connected, loading, connect, disconnect } = useWallet()
+  const { address, connected, loading, connect, disconnect, walletType } = useWallet()
   const [open, setOpen] = useState(false)
   const [copied, setCopied] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -154,20 +161,29 @@ export function WalletStatus() {
   }
 
   if (connected && address) {
+    const truncated = `${address.slice(0, 6)}…${address.slice(-4)}`
+    const walletLabel =
+      walletType === 'walletconnect'
+        ? 'WalletConnect'
+        : walletType === 'freighter'
+          ? 'Freighter'
+          : 'Wallet'
     return (
       <div ref={containerRef} className="relative hidden md:block">
         <button
           type="button"
           data-testid="wallet-status-connected"
+          data-wallet-type={walletType ?? undefined}
           onClick={() => setOpen((o) => !o)}
           aria-haspopup="menu"
           aria-expanded={open}
-          aria-label={`Wallet connected: ${address}. Open wallet menu`}
+          aria-label={`Wallet connected via ${walletLabel}: ${address}. Open wallet menu`}
+          title={address}
           className="flex items-center gap-1.5 rounded-md border border-gray-200 px-3 py-1.5 transition-colors hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-800"
         >
           <span aria-hidden="true" className="h-2 w-2 rounded-full bg-green-500" />
           <span className="font-mono text-xs font-medium text-gray-700 dark:text-gray-300">
-            {address.slice(0, 4)}…{address.slice(-4)}
+            {truncated}
           </span>
         </button>
 
@@ -175,8 +191,19 @@ export function WalletStatus() {
           <div
             role="menu"
             data-testid="wallet-dropdown"
-            className="absolute end-0 z-50 mt-1 w-44 rounded-md border border-gray-200 bg-white py-1 shadow-lg dark:border-gray-700 dark:bg-gray-900"
+            className="absolute end-0 z-50 mt-1 w-52 rounded-md border border-gray-200 bg-white py-1 shadow-lg dark:border-gray-700 dark:bg-gray-900"
           >
+            <div className="border-b border-gray-100 px-3 py-2 dark:border-gray-800">
+              <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400 dark:text-gray-500">
+                {walletLabel}
+              </p>
+              <p
+                className="mt-0.5 truncate font-mono text-xs text-gray-700 dark:text-gray-300"
+                title={address}
+              >
+                {truncated}
+              </p>
+            </div>
             <button
               type="button"
               role="menuitem"
@@ -206,7 +233,7 @@ export function WalletStatus() {
   }
 
   return (
-    <div className="hidden md:block">
+    <div className="relative hidden md:block">
       <button
         type="button"
         data-testid="wallet-status-disconnected"
@@ -218,7 +245,10 @@ export function WalletStatus() {
         {t('connectWallet')}
       </button>
       {error && (
-        <p role="alert" className="mt-1 text-xs text-red-600 dark:text-red-400">
+        <p
+          role="alert"
+          className="absolute end-0 top-full z-50 mt-1 w-56 rounded-md border border-red-200 bg-red-50 px-2 py-1 text-xs text-red-600 shadow-sm dark:border-red-900/40 dark:bg-red-900/20 dark:text-red-400"
+        >
           {error}
         </p>
       )}
@@ -231,12 +261,19 @@ export function Navbar({ locale }: NavbarProps) {
   const pathname = usePathname()
   const router = useRouter()
   const queryClient = useQueryClient()
-  const { resolvedTheme, setTheme } = useTheme()
+  const { resolvedTheme, setTheme, theme } = useTheme()
   const [mounted, setMounted] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
   const menuButtonRef = useRef<HTMLButtonElement>(null)
-  const { address, connected, loading: walletLoading, connect, disconnect } = useWallet()
+  const {
+    address,
+    connected,
+    loading: walletLoading,
+    connect,
+    disconnect,
+    walletType,
+  } = useWallet()
 
   // Cooperative switcher state
   const [cooperatives, setCooperatives] = useState<Cooperative[]>([])
@@ -554,7 +591,17 @@ export function Navbar({ locale }: NavbarProps) {
                         <span aria-hidden="true" className="h-2 w-2 rounded-full bg-green-500" />
                         Wallet connected
                       </p>
-                      <p className="mt-1 font-mono text-sm text-gray-900 dark:text-gray-100">{address.slice(0, 4)}…{address.slice(-4)}</p>
+                      <p
+                        className="mt-1 font-mono text-sm text-gray-900 dark:text-gray-100"
+                        title={address}
+                      >
+                        {address.slice(0, 6)}…{address.slice(-4)}
+                      </p>
+                      {walletType && (
+                        <p className="mt-0.5 text-[11px] text-gray-500 dark:text-gray-400">
+                          {walletType === 'walletconnect' ? 'WalletConnect' : 'Freighter'}
+                        </p>
+                      )}
                       <div className="mt-2 flex items-center gap-2">
                         <CopyButton value={address} label={t('copyWalletAddress', { address })} iconSize={12} />
                         <button

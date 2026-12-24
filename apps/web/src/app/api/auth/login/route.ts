@@ -11,6 +11,12 @@ import {
 } from '@/lib/account-lockout'
 import { sendLockoutEmail } from '@/lib/email'
 import { hashRefreshToken, storeRefreshToken } from '@/lib/refresh-token-store'
+import { getClientIp } from '@/lib/rate-limit'
+import {
+  checkLoginRateLimit,
+  recordLoginFailure,
+  resetLoginRateLimit,
+} from '@/lib/login-rate-limit'
 
 const LoginSchema = z.object({
   email: z.string().trim().email(),
@@ -43,6 +49,22 @@ export async function POST(req: NextRequest) {
 
   const { email, password } = parsed.data
 
+  // ── Per-IP login rate limit (issue #903) ──────────────────────────────────
+  const ip = getClientIp(req)
+  const rateLimit = await checkLoginRateLimit(ip)
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      {
+        error: 'Too many login attempts. Please try again later.',
+        retry_after_seconds: rateLimit.retryAfterSeconds,
+      },
+      {
+        status: 429,
+        headers: { 'Retry-After': String(rateLimit.retryAfterSeconds) },
+      }
+    )
+  }
+
   // ── Account lockout check (issue #115) ────────────────────────────────────
   const locked = await isAccountLocked(email)
   if (locked) {
@@ -65,6 +87,9 @@ export async function POST(req: NextRequest) {
 
   const { data, error } = await supabase.auth.signInWithPassword({ email, password })
   if (error || !data.session) {
+    // Record per-IP failure (issue #903)
+    await recordLoginFailure(ip)
+
     // Record failure; lock if threshold reached
     const justLocked = await recordFailedAttempt(email)
     if (justLocked) {
@@ -76,8 +101,9 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid credentials' }, { status: 401 })
   }
 
-  // Successful login — reset failure counter
+  // Successful login — reset failure counters
   await resetFailedAttempts(email)
+  await resetLoginRateLimit(ip)
 
   // ── Start a new refresh-token session family (issue #770) ─────────────────
   // Every login begins a fresh family; the issued refresh token is the root

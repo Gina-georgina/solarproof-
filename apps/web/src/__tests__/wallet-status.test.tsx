@@ -113,6 +113,23 @@ describe('WalletStatus - connected state', () => {
     ).not.toBeInTheDocument();
   });
 
+  it('exposes the full address in a tooltip on hover', async () => {
+    installMockFreighter({
+      connected: true,
+      address: FULL_ADDRESS,
+    });
+
+    render(<WalletStatus />);
+
+    const address = await screen.findByTestId('wallet-status-address');
+    expect(address).toHaveAttribute('title', FULL_ADDRESS);
+
+    fireEvent.mouseEnter(address);
+
+    const tooltip = await screen.findByRole('tooltip');
+    expect(tooltip).toHaveTextContent(FULL_ADDRESS);
+  });
+
   it('updates reactively within 500ms of a connect event', async () => {
     const mock = installMockFreighter({ connected: false });
 
@@ -220,5 +237,65 @@ describe('WalletStatus - dropdown interactions', () => {
       expect(clipboardWriteText).toHaveBeenCalledTimes(1);
     });
     expect(clipboardWriteText).toHaveBeenCalledWith(FULL_ADDRESS);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Wallet type support (Freighter + WalletConnect)
+// ---------------------------------------------------------------------------
+describe('WalletStatus - wallet type support', () => {
+  it('shows the truncated address for a Freighter connection', async () => {
+    installMockFreighter({
+      connected: true,
+      address: FULL_ADDRESS,
+      walletType: 'freighter',
+    });
+
+    render(<WalletStatus />);
+
+    const address = await screen.findByTestId('wallet-status-address');
+    expect(address).toHaveTextContent(TRUNCATED_ADDRESS);
+    expect(screen.getByTestId('wallet-status-dot')).toBeInTheDocument();
+  });
+
+  it('shows the truncated address for a WalletConnect connection', async () => {
+    installMockFreighter({
+      connected: true,
+      address: FULL_ADDRESS,
+      walletType: 'walletconnect',
+    });
+
+    render(<WalletStatus />);
+
+    const address = await screen.findByTestId('wallet-status-address');
+    expect(address).toHaveTextContent(TRUNCATED_ADDRESS);
+    expect(screen.getByTestId('wallet-status-dot')).toBeInTheDocument();
+  });
+
+  it('offers Disconnect in the dropdown for a WalletConnect connection', async () => {
+    installMockFreighter({
+      connected: true,
+      address: FULL_ADDRESS,
+      walletType: 'walletconnect',
+    });
+
+    render(<WalletStatus />);
+
+    const address = await screen.findByTestId('wallet-status-address');
+    fireEvent.click(address);
+
+    const disconnectItem = await screen.findByRole('menuitem', {
+      name: /disconnect/i,
+    });
+    fireEvent.click(disconnectItem);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: /connect wallet/i }),
+      ).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByTestId('wallet-status-address'),
+    ).not.toBeInTheDocument();
   });
 });

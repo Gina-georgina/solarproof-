@@ -226,3 +226,79 @@ When an intentional infrastructure change (e.g., a new caching layer, DB index, 
 2. Update the thresholds in `.github/workflows/load-test.yml` if the acceptance criteria change (error rate > 1 %, P95 > 500 ms by default).
 3. Update the **Baseline results** table above with the new measurements.
 4. Open a PR with both changes and reference the workflow run that produced the results.
+
+## Cursor pagination baseline — GET /api/certificates (Issue #845)
+
+`GET /api/certificates` uses cursor pagination, but had never been exercised against a
+dataset larger than 10 000 rows. This baseline covers a 50 000-row dataset and the
+indexes required to keep cursor pagination fast.
+
+### Test configuration
+
+| Parameter | Value |
+|---|---|
+| Tool | [k6](https://k6.io) |
+| Script | `tests/load/certificates.js` |
+| Dataset | 50 000 certificates seeded in the test DB |
+| Concurrent VUs | 50 |
+| Pages per VU | 10 (cursor pagination, following `nextCursor`) |
+| Target | `GET /api/certificates` |
+
+### Acceptance thresholds
+
+| Metric | Threshold | Rationale |
+|---|---|---|
+| P95 response time | < 200 ms | Cursor pagination must stay fast on a large certificate table |
+| Error rate | < 1 % | Pagination errors (e.g. invalid cursor) are regressions |
+
+These thresholds are enforced by k6 `thresholds` in the scenario, so the k6 process
+exits non-zero when they are violated and the CI step fails.
+
+### Seeding the dataset
+
+```bash
+# Seed 50 000 certificates into the test database
+pnpm tsx scripts/seed-certificates.mjs --count 50000
+```
+
+### Running the load test
+
+```bash
+# Against localhost (app running via `pnpm dev`, seeded test DB)
+k6 run tests/load/certificates.js -e API_URL=http://localhost:3000
+
+# Against staging
+k6 run tests/load/certificates.js \
+  -e API_URL=https://solarproof-staging.vercel.app
+```
+
+### Indexes added for cursor pagination
+
+Cursor pagination orders by `(created_at, id)` and filters with
+`(created_at, id) > (cursor_created_at, cursor_id)`. Without a matching composite
+index, Postgres falls back to a sequential scan plus sort over the whole table,
+which degrades linearly with row count.
+
+| Index | Columns | Purpose |
+|---|---|---|
+| `certificates_created_at_id_idx` | `(created_at DESC, id DESC)` | Supports the default cursor ordering and keyset filter for `GET /api/certificates` |
+| `certificates_meter_id_created_at_id_idx` | `(meter_id, created_at DESC, id DESC)` | Supports cursor pagination when results are filtered by `meter_id` |
+
+Both indexes are created in the migration that accompanies this change and are
+verified with `EXPLAIN (ANALYZE, BUFFERS)` to produce an index scan rather than a
+sequential scan.
+
+### Measured baseline
+
+> Baseline captured on: _not yet recorded — run the scenario against the seeded 50 000-row dataset and fill in below_
+
+| Metric | Result | Threshold | Pass? |
+|---|---|---|---|
+| P50 response time | — ms | — | — |
+| P95 response time | — ms | < 200 ms | — |
+| P99 response time | — ms | — | — |
+| Requests/s | — | — | — |
+| Error rate | — % | < 1 % | — |
+| Total requests (50 VUs × 10 pages) | — | — | — |
+
+_Update this table after each significant change to the certificates query path or its indexes._

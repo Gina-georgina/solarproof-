@@ -57,6 +57,11 @@ describe('GET /api/audit-log/export', () => {
     expect(res.status).toBe(400)
     const body = await res.json()
     expect(body.error).toMatch(/certificate_id is required/i)
+    expect(body).toMatchInlineSnapshot(`
+      {
+        "error": "certificate_id is required",
+      }
+    `)
   })
 
   it('returns 200 with CSV content type when certificate_id is provided', async () => {
@@ -71,6 +76,10 @@ describe('GET /api/audit-log/export', () => {
     const res = await GET(makeRequest({ certificate_id: CERT_ID }))
     const text = await res.text()
     expect(text).toContain('id,operator_id,action,resource_id')
+    const header = text.split(/\r?\n/)[0]
+    expect(header).toMatchInlineSnapshot(
+      `"id,operator_id,action,resource_id,ip_address,metadata,created_at"`,
+    )
   })
 
   it('includes data rows for the certificate', async () => {
@@ -79,6 +88,10 @@ describe('GET /api/audit-log/export', () => {
     const text = await res.text()
     expect(text).toContain('log-1')
     expect(text).toContain('certificate.retire')
+    const dataRow = text.split(/\r?\n/)[1]
+    expect(dataRow).toMatchInlineSnapshot(
+      `"log-1,op-1,certificate.retire,a1b2c3d4-e5f6-7890-abcd-ef1234567890,1.2.3.4,""{""kwh"":10}"",2026-01-01T00:00:00.000Z"`,
+    )
   })
 
   it('returns empty CSV (header only) when no records found', async () => {

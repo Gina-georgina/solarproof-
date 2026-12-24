@@ -44,39 +44,30 @@ create table certificates (
   retired_by text
 );
 
--- Migration 002: GS1 Digital Link, energy type, and onboarding checklist
--- See docs/DATABASE.md for the documented schema.
+-- Realtime: broadcast certificate INSERT/UPDATE events to cooperative-scoped channels.
+-- Clients subscribe with a filter such as:
+--   supabase.channel(`certificates:${cooperativeId}`)
+--     .on('postgres_changes', {
+--       event: '*',
+--       schema: 'public',
+--       table: 'certificates',
+--       filter: `cooperative_id=eq.${cooperativeId}`,
+--     }, handler)
+--     .subscribe();
+-- RLS below ensures only rows for the authenticated user's cooperative are visible,
+-- so broadcasts are scoped to the matching cooperative_id channel.
+alter publication supabase_realtime add table certificates;
 
--- (a) GS1 Digital Link URI for each certificate.
--- Format: https://id.gs1.org/01/<gtin>/21/<cert_id>
--- Nullable: existing rows have no GTIN yet; backfill once a GTIN is assigned
--- (e.g. update certificates set gs1_link = 'https://id.gs1.org/01/' || gtin || '/21/' || id).
-alter table certificates
-  add column if not exists gs1_link text;
+alter table certificates enable row level security;
 
-comment on column certificates.gs1_link is
-  'GS1 Digital Link URI: https://id.gs1.org/01/<gtin>/21/<cert_id>';
-
--- (b) Energy type enum and columns on meters and certificates.
-do $$
-begin
-  if not exists (select 1 from pg_type where typname = 'energy_type') then
-    create type energy_type as enum ('solar', 'wind', 'hydro', 'biomass');
-  end if;
-end
-$$;
-
-alter table meters
-  add column if not exists energy_type energy_type not null default 'solar';
-
-alter table certificates
-  add column if not exists energy_type energy_type not null default 'solar';
-
--- (c) Server-side onboarding checklist completion, per cooperative.
--- Stores the 5 checklist steps as a jsonb object keyed by step id, e.g.
--- {"register_meter": true, "submit_reading": false, ...}
-alter table cooperatives
-  add column if not exists onboarding_steps jsonb not null default '{}'::jsonb;
-
-comment on column cooperatives.onboarding_steps is
-  'Per-cooperative onboarding checklist completion state (5 steps, keyed by step id)';
+create policy "certificates_select_own_cooperative"
+  on certificates
+  for select
+  to authenticated
+  using (
+    cooperative_id = (
+      select cooperative_id
+      from cooperative_members
+      where user_id = auth.uid()
+    )
+  );

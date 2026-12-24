@@ -45,12 +45,25 @@ export async function GET(req: NextRequest) {
   const { data, error } = await db
     .from('cooperatives')
     .select(
-      'id, name, account_type, admin_address, suspended, created_at, onboarding_steps',
+      'id, name, account_type, admin_address, suspended, created_at, plan, stripe_subscription_status, current_period_end',
     )
     .eq('id', auth.cooperativeId)
     .single()
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+
+  // Branding and reporting settings live in cooperative_settings. A missing row
+  // is not an error: the UI falls back to the default SolarProof logo, colour
+  // and CO2 conversion factor.
+  const { data: settings, error: settingsError } = await db
+    .from('cooperative_settings')
+    .select('logo_url, primary_color, co2_conversion_factor')
+    .eq('cooperative_id', auth.cooperativeId)
+    .maybeSingle()
+
+  if (settingsError) {
+    return NextResponse.json({ error: settingsError.message }, { status: 500 })
+  }
 
   // Resolve the list of cooperatives the authenticated user can switch to.
   // Membership is derived from the user's roles in app_metadata; an operator
@@ -81,8 +94,9 @@ export async function GET(req: NextRequest) {
 
   return NextResponse.json({
     ...data,
-    onboarding_steps: onboardingSteps,
-    onboarding_completed: onboardingSteps.length === ONBOARDING_STEPS.length,
+    logo_url: settings?.logo_url ?? null,
+    primary_color: settings?.primary_color ?? null,
+    co2_conversion_factor: settings?.co2_conversion_factor ?? 0.233,
     available_cooperatives: availableCooperatives,
   })
 }

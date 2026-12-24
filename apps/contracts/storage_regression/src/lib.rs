@@ -360,11 +360,12 @@ mod energy_token_tests {
         );
     }
 
-    // ── balance (persistent) entry size ─────────────────────────────────────
+    // ── balance (permanent) entry size ─────────────────────────────────────
 
     /// Balance entry: budget = 52 B baseline + 10% = 58 B.
     ///
-    /// We measure the persistent storage entry for a freshly minted balance.
+    /// We confirm the freshly minted balance entry (a *permanent* ledger entry
+    /// since issue #832) is readable and its accounting is sane.
     #[test]
     fn balance_entry_size_within_budget() {
         let (env, _minter, client) = setup();
@@ -373,15 +374,16 @@ mod energy_token_tests {
 
         // Access via the public balance() view — we only need to confirm the
         // entry exists and verify the contract-level accounting is sane.
-        // Direct persistent size measurement requires internal key access;
-        // instead we verify the total persistent footprint is bounded.
+        // Direct permanent-entry size measurement requires internal key access;
+        // instead we verify the footprint is bounded via the instance blob.
         let balance = client.balance(&recipient);
         assert_eq!(balance, 1_000_000_i128, "balance must reflect mint amount");
 
-        // Indirect size guard: a single balance entry is one persistent ledger
-        // entry.  The total persistent footprint for one minted address must
-        // stay within 58 B.  We approximate by measuring via instance blob
-        // (which is the only directly accessible blob without internal keys).
+        // Indirect size guard: a single balance entry is one permanent ledger
+        // entry (issue #832 — balances never expire).  The footprint for one
+        // minted address must stay within the documented budget (58 B for the
+        // balance entry); we approximate by measuring via the instance blob,
+        // the only directly accessible blob without internal keys.
         let instance_size = instance_blob_size(&env, &client.address);
         assert_within_budget!(
             "energy_token::instance_blob (after one mint)",

@@ -17,173 +17,18 @@ const UNSUBSCRIBE_URL = process.env.NEXT_PUBLIC_APP_URL
   ? `${process.env.NEXT_PUBLIC_APP_URL}/settings?tab=notifications`
   : 'https://solarproof.app/settings?tab=notifications'
 
-/**
- * Supported email locales (#855). Additional locales can be added by extending
- * this union and the template dictionaries below.
- */
-export type EmailLocale = 'en' | 'fr'
-
-export const SUPPORTED_EMAIL_LOCALES: readonly EmailLocale[] = ['en', 'fr']
-export const DEFAULT_EMAIL_LOCALE: EmailLocale = 'en'
-
-/**
- * Normalise an arbitrary locale string (e.g. "fr-CA", "FR", "en_US") to a
- * supported email locale, falling back to English.
- */
-export function resolveEmailLocale(locale?: string | null): EmailLocale {
-  if (!locale) return DEFAULT_EMAIL_LOCALE
-  const base = locale.trim().toLowerCase().split(/[-_]/)[0]
-  return (SUPPORTED_EMAIL_LOCALES as readonly string[]).includes(base)
-    ? (base as EmailLocale)
-    : DEFAULT_EMAIL_LOCALE
-}
-
-/**
- * Resolve the operator's preferred email locale from the
- * `cooperative.preferred_locale` setting, falling back to English.
- */
-export function resolveCooperativeLocale(
-  cooperative?: { preferred_locale?: string | null } | null,
-): EmailLocale {
-  return resolveEmailLocale(cooperative?.preferred_locale)
-}
-
-/**
- * Minimal Handlebars-style template renderer (#855).
- *
- * Supports `{{path.to.value}}` interpolation with HTML escaping by default and
- * `{{{path.to.value}}}` for raw (pre-escaped) output. Keeps the email module
- * dependency-free while providing a real template layer.
- */
-function renderTemplate(template: string, data: Record<string, unknown>): string {
-  const lookup = (path: string): unknown =>
-    path.split('.').reduce<unknown>((acc, key) => {
-      if (acc && typeof acc === 'object' && key in (acc as Record<string, unknown>)) {
-        return (acc as Record<string, unknown>)[key]
-      }
-      return undefined
-    }, data)
-
-  return template
-    .replace(/\{\{\{\s*([\w.]+)\s*\}\}\}/g, (_m, path: string) => {
-      const value = lookup(path)
-      return value === undefined || value === null ? '' : String(value)
-    })
-    .replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_m, path: string) => {
-      const value = lookup(path)
-      return value === undefined || value === null ? '' : escapeHtml(String(value))
-    })
-}
-
-interface LocalisedTemplate {
-  subject: string
-  title: string
-  body: string
-}
-
-const EMAIL_TEMPLATES: Record<EmailLocale, Record<string, LocalisedTemplate>> = {
-  en: {
-    lockout: {
-      subject: 'SolarProof: account temporarily locked',
-      title: 'Account temporarily locked 🔒',
-      body: `
-    <p>We detected multiple consecutive failed login attempts on your account.</p>
-    <p>For your security, your account has been <strong>temporarily locked for 15 minutes</strong>.</p>
-    <p>If this was you, please wait 15 minutes and try again.</p>
-    <p>If you did not make these attempts, we recommend
-      <a href="{{securityUrl}}">changing your password</a>
-      immediately after regaining access.
-    </p>
-    <p>Need help? Contact <a href="mailto:support@solarproof.app">support@solarproof.app</a>.</p>`,
-    },
-    certificate_issued: {
-      subject: 'SolarProof: certificate {{shortId}} issued',
-      title: 'Certificate Issued ✅',
-      body: `
-    <p>A new energy certificate has been issued.</p>
-    <table style="border-collapse:collapse;width:100%">
-      <tr><td style="padding:8px;font-weight:bold">Certificate ID</td><td style="padding:8px;font-family:monospace;font-size:12px">{{certificate_id}}</td></tr>
-      {{#if kwh}}<tr><td style="padding:8px;font-weight:bold">kWh</td><td style="padding:8px">{{kwh}}</td></tr>{{/if}}
-      {{#if tx_hash}}<tr><td style="padding:8px;font-weight:bold">TX</td><td style="padding:8px;font-family:monospace;font-size:12px">{{tx_hash}}</td></tr>{{/if}}
-    </table>`,
-    },
-    certificate_retired: {
-      subject: 'SolarProof: certificate {{shortId}} retired',
-      title: 'Certificate Retired 🏁',
-      body: `
-    <p>An energy certificate has been retired.</p>
-    <table style="border-collapse:collapse;width:100%">
-      <tr><td style="padding:8px;font-weight:bold">Certificate ID</td><td style="padding:8px;font-family:monospace;font-size:12px">{{certificate_id}}</td></tr>
-      {{#if kwh}}<tr><td style="padding:8px;font-weight:bold">kWh</td><td style="padding:8px">{{kwh}}</td></tr>{{/if}}
-      {{#if tx_hash}}<tr><td style="padding:8px;font-weight:bold">Retire TX</td><td style="padding:8px;font-family:monospace;font-size:12px">{{tx_hash}}</td></tr>{{/if}}
-    </table>`,
-    },
-  },
-  fr: {
-    lockout: {
-      subject: 'SolarProof : compte temporairement verrouillé',
-      title: 'Compte temporairement verrouillé 🔒',
-      body: `
-    <p>Nous avons détecté plusieurs tentatives de connexion échouées consécutives sur votre compte.</p>
-    <p>Pour votre sécurité, votre compte a été <strong>temporairement verrouillé pendant 15 minutes</strong>.</p>
-    <p>S'il s'agissait de vous, veuillez patienter 15 minutes puis réessayer.</p>
-    <p>Si vous n'êtes pas à l'origine de ces tentatives, nous vous recommandons de
-      <a href="{{securityUrl}}">changer votre mot de passe</a>
-      immédiatement après avoir retrouvé l'accès.
-    </p>
-    <p>Besoin d'aide ? Contactez <a href="mailto:support@solarproof.app">support@solarproof.app</a>.</p>`,
-    },
-    certificate_issued: {
-      subject: 'SolarProof : certificat {{shortId}} émis',
-      title: 'Certificat émis ✅',
-      body: `
-    <p>Un nouveau certificat d'énergie a été émis.</p>
-    <table style="border-collapse:collapse;width:100%">
-      <tr><td style="padding:8px;font-weight:bold">ID du certificat</td><td style="padding:8px;font-family:monospace;font-size:12px">{{certificate_id}}</td></tr>
-      {{#if kwh}}<tr><td style="padding:8px;font-weight:bold">kWh</td><td style="padding:8px">{{kwh}}</td></tr>{{/if}}
-      {{#if tx_hash}}<tr><td style="padding:8px;font-weight:bold">TX</td><td style="padding:8px;font-family:monospace;font-size:12px">{{tx_hash}}</td></tr>{{/if}}
-    </table>`,
-    },
-    certificate_retired: {
-      subject: 'SolarProof : certificat {{shortId}} retiré',
-      title: 'Certificat retiré 🏁',
-      body: `
-    <p>Un certificat d'énergie a été retiré.</p>
-    <table style="border-collapse:collapse;width:100%">
-      <tr><td style="padding:8px;font-weight:bold">ID du certificat</td><td style="padding:8px;font-family:monospace;font-size:12px">{{certificate_id}}</td></tr>
-      {{#if kwh}}<tr><td style="padding:8px;font-weight:bold">kWh</td><td style="padding:8px">{{kwh}}</td></tr>{{/if}}
-      {{#if tx_hash}}<tr><td style="padding:8px;font-weight:bold">TX de retrait</td><td style="padding:8px;font-family:monospace;font-size:12px">{{tx_hash}}</td></tr>{{/if}}
-    </table>`,
-    },
-  },
-}
-
-/**
- * Render a localised email template (#855) into subject + HTML.
- * Falls back to English when the requested locale or template is missing.
- */
-export function renderLocalisedEmail(
-  templateKey: string,
-  locale: EmailLocale | string | null | undefined,
-  data: Record<string, unknown>,
-): { subject: string; html: string; locale: EmailLocale } {
-  const resolved = resolveEmailLocale(locale)
-  const template =
-    EMAIL_TEMPLATES[resolved]?.[templateKey] ??
-    EMAIL_TEMPLATES[DEFAULT_EMAIL_LOCALE][templateKey]
-  if (!template) {
-    throw new Error(`[email] unknown template: ${templateKey}`)
-  }
-  const subject = renderTemplate(template.subject, data)
-  const title = renderTemplate(template.title, data)
-  const body = renderTemplate(template.body, data)
-  return { subject, html: baseTemplate(title, body, resolved), locale: resolved }
+export interface EmailAttachment {
+  filename: string
+  /** Base64-encoded file contents. */
+  content: string
+  contentType?: string
 }
 
 interface EmailPayload {
   to: string
   subject: string
   html: string
+  attachments?: EmailAttachment[]
 }
 
 async function sendEmail(payload: EmailPayload): Promise<void> {
@@ -200,6 +45,7 @@ async function sendEmail(payload: EmailPayload): Promise<void> {
       to: payload.to,
       subject: payload.subject,
       html: payload.html,
+      ...(payload.attachments?.length ? { attachments: payload.attachments } : {}),
     }),
   })
 
@@ -695,4 +541,27 @@ export async function sendApiKeyExpiryEmail(
       and update your meter's configuration with the new key.</p>
   `)
   await sendEmail({ to, subject: 'SolarProof: meter API key expires in 7 days', html })
+}
+
+/**
+ * Send a cooperative invitation email (#801).
+ *
+ * Best-effort like every other email here: failures are logged by sendEmail and
+ * never thrown, so inviting still succeeds (the admin also gets the link).
+ * The link contains the single-use token and expires after 48 hours.
+ */
+export async function sendInvitationEmail(
+  to: string,
+  params: { cooperative_name: string; role: 'admin' | 'viewer'; invite_url: string; expires_at: string },
+): Promise<void> {
+  const escape = (value: string) =>
+    value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  const html = baseTemplate('You have been invited to SolarProof 🤝', `
+    <p>You have been invited to join <strong>${escape(params.cooperative_name)}</strong> on SolarProof
+      as <strong>${params.role === 'admin' ? 'an admin' : 'a viewer (read-only)'}</strong>.</p>
+    <p><a href="${escape(params.invite_url)}" style="display:inline-block;padding:10px 18px;background:#2563eb;color:#fff;border-radius:6px;text-decoration:none">Accept invitation</a></p>
+    <p>This link expires on <strong>${escape(params.expires_at.slice(0, 16).replace('T', ' '))} UTC</strong> (48 hours after it was sent) and can only be used once.</p>
+    <p>If you were not expecting this invitation you can safely ignore this email.</p>
+  `)
+  await sendEmail({ to, subject: `SolarProof: you've been invited to ${params.cooperative_name}`, html })
 }
